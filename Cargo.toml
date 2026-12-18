@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/magatzem-core",
+    "crates/magatzem-storage",
+    "crates/magatzem-sync",
+    "crates/magatzem-ui",
+    "crates/magatzem-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+[workspace.dependencies]
+chrono = { version = "=0.4.46", default-features = false, features = ["std", "serde"] }
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+magatzem-core = { path = "crates/magatzem-core" }
+magatzem-ui = { path = "crates/magatzem-ui" }
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+thiserror = "=2.0.21"
+uuid = { version = "=1.29.3", default-features = false, features = ["serde"] }

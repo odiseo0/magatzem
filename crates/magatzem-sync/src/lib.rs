@@ -1,0 +1,224 @@
+pub use magatzem_core::{ApiErrorCode, OutboxStatus};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+
+/// Server resolution status for an operation sent via `POST /v1/sync/operations`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncOperationStatus {
+    Applied,
+    Conflict,
+    Rejected,
+}
+
+/// Validation errors for `SyncOperationReceipt` payloads (`docs/api-v1.md` §2.9).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum SyncContractError {
+    #[error("applied receipt requires positive cursor and no error fields")]
+    AppliedReceiptInvalid,
+    #[error("conflict/rejected receipt requires error_code and no cursor")]
+    FailureReceiptInvalid,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSyncOperationReceipt {
+    operation_id: Uuid,
+    status: SyncOperationStatus,
+    cursor: Option<i64>,
+    error_code: Option<ApiErrorCode>,
+    error_message: Option<String>,
+}
+
+/// Validated per-operation receipt returned by `magatzem-api` sync endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSyncOperationReceipt", rename_all = "camelCase")]
+pub struct SyncOperationReceipt {
+    operation_id: Uuid,
+    status: SyncOperationStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<ApiErrorCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+}
+
+impl TryFrom<RawSyncOperationReceipt> for SyncOperationReceipt {
+    type Error = SyncContractError;
+
+    fn try_from(raw: RawSyncOperationReceipt) -> Result<Self, Self::Error> {
+        Self::new(
+            raw.operation_id,
+            raw.status,
+            raw.cursor,
+            raw.error_code,
+            raw.error_message,
+        )
+    }
+}
+
+impl SyncOperationReceipt {
+    /// Constructs a validated sync receipt matching `docs/api-v1.md` §2.9.
+    pub fn new(
+        operation_id: Uuid,
+        status: SyncOperationStatus,
+        cursor: Option<i64>,
+        error_code: Option<ApiErrorCode>,
+        error_message: Option<String>,
+    ) -> Result<Self, SyncContractError> {
+        match status {
+            SyncOperationStatus::Applied => {
+                if !cursor.is_some_and(|c| c > 0)
+                    || error_code.is_some()
+                    || error_message.is_some()
+                {
+                    return Err(SyncContractError::AppliedReceiptInvalid);
+                }
+            }
+            SyncOperationStatus::Conflict | SyncOperationStatus::Rejected => {
+                if cursor.is_some() || error_code.is_none() {
+                    return Err(SyncContractError::FailureReceiptInvalid);
+                }
+            }
+        }
+
+        Ok(Self {
+            operation_id,
+            status,
+            cursor,
+            error_code,
+            error_message,
+        })
+    }
+
+    /// Returns the operation ID.
+    #[must_use]
+    pub const fn operation_id(&self) -> Uuid {
+        self.operation_id
+    }
+
+    /// Returns the server resolution status.
+    #[must_use]
+    pub const fn status(&self) -> SyncOperationStatus {
+        self.status
+    }
+
+    /// Returns the monotonic `sync_change_log` cursor when `status == Applied`.
+    #[must_use]
+    pub const fn cursor(&self) -> Option<i64> {
+        self.cursor
+    }
+
+    /// Returns the error code when `status` is `Conflict` or `Rejected`.
+    #[must_use]
+    pub const fn error_code(&self) -> Option<ApiErrorCode> {
+        self.error_code
+    }
+
+    /// Returns the optional human-readable error message.
+    #[must_use]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error_message.as_deref()
+    }
+
+    /// Returns `true` when the operation must move to «Por revisar» and stop optimistic folding.
+    #[must_use]
+    pub const fn requires_review(&self) -> bool {
+        matches!(
+            self.status,
+            SyncOperationStatus::Conflict | SyncOperationStatus::Rejected
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_error_codes_roundtrip_screaming_snake_case() {
+        let cases = [
+            (ApiErrorCode::InsufficientStock, "\"INSUFFICIENT_STOCK\""),
+            (ApiErrorCode::VersionConflict, "\"VERSION_CONFLICT\""),
+            (
+                ApiErrorCode::BatchRequiredForPositiveAdjustment,
+                "\"BATCH_REQUIRED_FOR_POSITIVE_ADJUSTMENT\"",
+            ),
+            (ApiErrorCode::MediaNotConfirmed, "\"MEDIA_NOT_CONFIRMED\""),
+        ];
+
+        for (code, expected) in cases {
+            let serialized = serde_json::to_string(&code).unwrap();
+            assert_eq!(serialized, expected);
+            let decoded: ApiErrorCode = serde_json::from_str(&serialized).unwrap();
+            assert_eq!(decoded, code);
+        }
+    }
+
+    #[test]
+    fn sync_operation_receipt_enforces_api_v1_contract_invariants() {
+        let applied_json =
+            r#"{"operationId":"019b2d00-0001-7000-8000-000000000001","status":"applied","cursor":1482}"#;
+        let applied: SyncOperationReceipt = serde_json::from_str(applied_json).unwrap();
+        assert!(!applied.requires_review());
+        assert_eq!(applied.cursor(), Some(1482));
+        assert_eq!(serde_json::to_string(&applied).unwrap(), applied_json);
+
+        let conflict_json = r#"{
+            "operationId": "019b2d00-0001-7000-8000-000000000002",
+            "status": "conflict",
+            "errorCode": "INSUFFICIENT_STOCK",
+            "errorMessage": "Saldo insuficiente en servidor"
+        }"#;
+        let conflict: SyncOperationReceipt = serde_json::from_str(conflict_json).unwrap();
+        assert!(conflict.requires_review());
+        assert_eq!(conflict.cursor(), None);
+        assert_eq!(conflict.error_code(), Some(ApiErrorCode::InsufficientStock));
+        assert_eq!(conflict.error_message(), Some("Saldo insuficiente en servidor"));
+
+        let rejected_json = r#"{
+            "operationId": "019b2d00-0001-7000-8000-000000000003",
+            "status": "rejected",
+            "errorCode": "FORBIDDEN_PERMISSION"
+        }"#;
+        let rejected: SyncOperationReceipt = serde_json::from_str(rejected_json).unwrap();
+        assert!(rejected.requires_review());
+        assert_eq!(rejected.error_code(), Some(ApiErrorCode::ForbiddenPermission));
+
+        // Reject invalid applied receipts (missing cursor, cursor <= 0, or errorCode present)
+        assert!(
+            serde_json::from_str::<SyncOperationReceipt>(
+                r#"{"operationId":"019b2d00-0001-7000-8000-000000000001","status":"applied"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SyncOperationReceipt>(
+                r#"{"operationId":"019b2d00-0001-7000-8000-000000000001","status":"applied","cursor":0}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SyncOperationReceipt>(
+                r#"{"operationId":"019b2d00-0001-7000-8000-000000000001","status":"applied","cursor":10,"errorCode":"NOT_FOUND"}"#
+            )
+            .is_err()
+        );
+
+        // Reject invalid conflict/rejected receipts (missing errorCode or cursor present)
+        assert!(
+            serde_json::from_str::<SyncOperationReceipt>(
+                r#"{"operationId":"019b2d00-0001-7000-8000-000000000002","status":"conflict"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<SyncOperationReceipt>(
+                r#"{"operationId":"019b2d00-0001-7000-8000-000000000003","status":"rejected","cursor":5,"errorCode":"NOT_FOUND"}"#
+            )
+            .is_err()
+        );
+    }
+}
