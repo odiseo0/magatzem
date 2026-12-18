@@ -8,9 +8,18 @@ use gpui::{
 use magatzem_core::{CaptureMethod, CountingUnit, ItemKind, WorkspacePermissions};
 use uuid::Uuid;
 
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
+    render_feedback_banner, render_filter_chip, render_page_header, render_status_badge,
+    render_table_header, render_table_shell, render_tech_tag,
+};
 use crate::dashboard::{HidKeyHandler, unit_label_es};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::IconName;
 use crate::restock_view::RestockOrderStatusVm;
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::theme::{
+    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, active_palette, tabular_nums,
+};
 
 /// Active keyboard input field inside [`ReceivingView`], isolating edits from HID barcode scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -99,7 +108,6 @@ pub type SubmitReceiveOrderHandler =
 /// discloses `batch_code` + `expires_at` strictly for `expirable_consumable`, supports HID scanning).
 pub struct ReceivingView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: ReceivingData,
     selected_line: usize,
     focus_field: ReceivingFocusField,
@@ -113,7 +121,6 @@ impl ReceivingView {
     pub fn new(data: ReceivingData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             selected_line: 0,
             focus_field: ReceivingFocusField::None,
@@ -407,347 +414,437 @@ impl Focusable for ReceivingView {
 
 impl Render for ReceivingView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
         let current = self.selected_order().cloned();
 
-        let mut order_pills = div().flex().flex_wrap().gap_2();
+        let mut order_pills = div().flex_shrink_0().flex().flex_wrap().gap_2();
         for ord in &self.data.orders {
             let active = current.as_ref().is_some_and(|c| c.order_id == ord.order_id);
             let oid = ord.order_id;
-            let (icon, st) = ord.status.badge();
-            order_pills = order_pills.child(
-                div()
-                    .id(ElementId::Name(format!("recv-ord-{oid}").into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if active { p.border_active } else { p.border_subtle })
-                    .bg(if active { p.accent_bg } else { p.elevated_bg })
-                    .text_xs()
-                    .text_color(if active { p.accent_fg } else { p.text_primary })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_order(oid, cx);
-                    }))
-                    .child(format!(
-                        "{icon} {st} · {}",
-                        ord.supplier_name.as_deref().unwrap_or("Sin proveedor")
-                    )),
-            );
+            let (_icon, st) = ord.status.badge();
+            order_pills = order_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("recv-ord-{oid}").into()),
+                None,
+                format!(
+                    "{st} · {}",
+                    ord.supplier_name.as_deref().unwrap_or("Sin proveedor")
+                ),
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.select_order(oid, cx);
+                }),
+            ));
         }
 
-        let mut lines_box = div().flex().flex_col().gap_2();
+        let mut table = render_table_shell(p, "recv-lines-table").child(render_table_header(
+            p,
+            "ARTÍCULO · SKU · LOTE FEFO",
+            "SOLICITADO · CONTEO FÍSICO",
+        ));
         let can_confirm = current.as_ref().is_some_and(|o| {
             matches!(
                 o.status,
                 RestockOrderStatusVm::Sent | RestockOrderStatusVm::Receiving
             ) && self.data.permissions.can_use()
         });
+        let total_order_lines = current.as_ref().map_or(0, |o| o.lines.len());
+        let counted_lines = current.as_ref().map_or(0, |o| {
+            o.lines
+                .iter()
+                .filter(|l| l.counted_text.trim().parse::<u32>().is_ok())
+                .count()
+        });
 
         if let Some(ref order) = current {
             let reveal_expected =
                 !order.blind_receiving || order.status == RestockOrderStatusVm::Received;
 
-            for (idx, line) in order.lines.iter().enumerate() {
-                let is_expirable = line.item_kind == ItemKind::ExpirableConsumable;
-                let expected_sel = format!("recv-expected-qty-{idx}");
-                let batch_sel = format!("recv-batch-code-{idx}");
-                let expiry_sel = format!("recv-batch-expiry-{idx}");
-                let discrepancy = line.discrepancy_qty;
+            if order.lines.is_empty() {
+                table = table.child(render_empty_state(
+                    p,
+                    IconName::Truck,
+                    "Orden sin líneas",
+                    None,
+                ));
+            } else {
+                let total_lines = order.lines.len();
+                for (idx, line) in order.lines.iter().enumerate() {
+                    let is_expirable = line.item_kind == ItemKind::ExpirableConsumable;
+                    let expected_sel = format!("recv-expected-qty-{idx}");
+                    let batch_sel = format!("recv-batch-code-{idx}");
+                    let expiry_sel = format!("recv-batch-expiry-{idx}");
+                    let discrepancy = line.discrepancy_qty;
+                    let is_selected = self.selected_line == idx;
+                    let focus_field = self.focus_field;
 
-                lines_box = lines_box.child(
-                    div()
-                        .id(ElementId::Name(format!("recv-line-{idx}").into()))
-                        .p_3()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if self.selected_line == idx {
-                            p.border_active
-                        } else {
-                            p.border_subtle
-                        })
-                        .bg(p.surface_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(line.item_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(p.text_muted)
-                                                .child(format!(
-                                                    "SKU: {} · {}",
-                                                    line.sku.as_deref().unwrap_or("—"),
-                                                    unit_label_es(line.base_unit, 1)
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .font_features(tabular_nums())
-                                        .when(reveal_expected, |el| {
-                                            el.child(
-                                                div()
-                                                    .id(ElementId::Name(expected_sel.clone().into()))
-                                                    .debug_selector(move || expected_sel.clone())
-                                                    .px_2()
-                                                    .py_1()
-                                                    .rounded_sm()
-                                                    .bg(p.elevated_bg)
-                                                    .text_xs()
-                                                    .text_color(p.text_muted)
-                                                    .child(format!(
-                                                        "Solicitado: {}",
-                                                        line.requested_qty
-                                                    )),
-                                            )
-                                        })
-                                        .when(reveal_expected, |el| {
-                                            el.when_some(discrepancy, |el2, d| {
-                                                let icon = if d == 0 { "✓" } else { "▲" };
-                                                el2.child(
-                                                    div()
-                                                        .px_2()
-                                                        .py_1()
-                                                        .rounded_sm()
-                                                        .bg(if d == 0 {
-                                                            p.ok_bg
-                                                        } else {
-                                                            p.warning_bg
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(if d == 0 {
-                                                            p.ok_fg
-                                                        } else {
-                                                            p.warning_fg
-                                                        })
-                                                        .child(format!("{icon} Diferencia: {d:+}")),
-                                                )
-                                            })
-                                        })
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("recv-counted-{idx}").into(),
-                                                ))
-                                                .min_w(px(72.0))
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_2()
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(
-                                                    if self.selected_line == idx
-                                                        && self.focus_field
-                                                            == ReceivingFocusField::CountedQty
-                                                    {
-                                                        p.border_active
-                                                    } else {
-                                                        p.border_subtle
-                                                    },
-                                                )
-                                                .bg(p.elevated_bg)
-                                                .text_sm()
-                                                .text_color(p.text_primary)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.select_line(
-                                                        idx,
-                                                        ReceivingFocusField::CountedQty,
-                                                        cx,
-                                                    );
-                                                    this.focus_handle.focus(window, cx);
-                                                }))
-                                                .child(line.counted_text.clone()),
-                                        ),
-                                ),
-                        )
-                        .when(is_expirable, |el| {
-                            el.child(
+                    table = table.child(
+                        div()
+                            .id(ElementId::Name(format!("recv-line-{idx}").into()))
+                            .flex_shrink_0()
+                            .when(idx + 1 < total_lines, |r| {
+                                r.border_b_1().border_color(p.border_subtle)
+                            })
+                            .bg(if is_selected {
+                                p.elevated_bg
+                            } else {
+                                p.surface_bg
+                            })
+                            .hover(move |s| s.bg(p.elevated_bg))
+                            .overflow_hidden()
+                            .flex()
+                            .items_stretch()
+                            .child(div().w(px(3.0)).flex_shrink_0().bg(if is_selected {
+                                p.accent_bg
+                            } else {
+                                p.surface_bg
+                            }))
+                            .child(
                                 div()
+                                    .flex_1()
+                                    .px_3()
+                                    .py_2p5()
                                     .flex()
-                                    .flex_wrap()
+                                    .flex_col()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id(ElementId::Name(batch_sel.clone().into()))
-                                            .debug_selector(move || batch_sel.clone())
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_2p5()
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(
-                                                if self.selected_line == idx
-                                                    && self.focus_field
-                                                        == ReceivingFocusField::BatchCode
-                                                {
-                                                    p.border_active
-                                                } else {
-                                                    p.border_subtle
-                                                },
-                                            )
-                                            .bg(p.elevated_bg)
-                                            .text_xs()
-                                            .text_color(p.text_primary)
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_line(
-                                                    idx,
-                                                    ReceivingFocusField::BatchCode,
-                                                    cx,
-                                                );
-                                                this.focus_handle.focus(window, cx);
-                                            }))
-                                            .child(if line.batch_code.is_empty() {
-                                                "Lote obligatorio...".to_string()
-                                            } else {
-                                                format!("Lote: {}", line.batch_code)
-                                            }),
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_0p5()
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .text_size(px(TYPE_BODY))
+                                                            .line_height(px(24.0))
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .text_color(p.text_primary)
+                                                            .child(line.item_name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .font_family(FONT_UI)
+                                                            .font_features(tabular_nums())
+                                                            .text_size(px(TYPE_CAPTION))
+                                                            .line_height(px(20.0))
+                                                            .text_color(p.text_muted)
+                                                            .child(format!(
+                                                                "SKU: {} · {}",
+                                                                line.sku
+                                                                    .as_deref()
+                                                                    .unwrap_or("—"),
+                                                                unit_label_es(line.base_unit, 1)
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .font_features(tabular_nums())
+                                                    .when(reveal_expected, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(ElementId::Name(
+                                                                    expected_sel.clone().into(),
+                                                                ))
+                                                                .debug_selector(move || {
+                                                                    expected_sel.clone()
+                                                                })
+                                                                .child(render_tech_tag(
+                                                                    p,
+                                                                    format!(
+                                                                        "Solicitado: {}",
+                                                                        line.requested_qty
+                                                                    ),
+                                                                )),
+                                                        )
+                                                    })
+                                                    .when(reveal_expected, |el| {
+                                                        el.when_some(discrepancy, |el2, d| {
+                                                            let (tone, ic) = if d == 0 {
+                                                                (
+                                                                    StatusTone::Ok,
+                                                                    IconName::CheckCircle,
+                                                                )
+                                                            } else {
+                                                                (
+                                                                    StatusTone::Warning,
+                                                                    IconName::Warning,
+                                                                )
+                                                            };
+                                                            el2.child(render_status_badge(
+                                                                p,
+                                                                tone,
+                                                                ic,
+                                                                format!("Diferencia: {d:+}"),
+                                                            ))
+                                                        })
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .id(ElementId::Name(
+                                                                format!("recv-counted-{idx}")
+                                                                    .into(),
+                                                            ))
+                                                            .min_w(px(76.0))
+                                                            .min_h(px(QUICK_ACTION_MIN_PX))
+                                                            .px_2p5()
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(
+                                                                if is_selected
+                                                                    && self.focus_field
+                                                                        == ReceivingFocusField::CountedQty
+                                                                {
+                                                                    p.border_active
+                                                                } else {
+                                                                    p.border_subtle
+                                                                },
+                                                            )
+                                                            .bg(p.surface_bg)
+                                                            .hover(move |s| {
+                                                                if is_selected
+                                                                    && focus_field
+                                                                        == ReceivingFocusField::CountedQty
+                                                                {
+                                                                    s
+                                                                } else {
+                                                                    s.border_color(p.border_strong)
+                                                                }
+                                                            })
+                                                            .font_family(FONT_DISPLAY)
+                                                            .text_size(px(TYPE_SUBHEADING))
+                                                            .line_height(px(24.0))
+                                                            .font_weight(gpui::FontWeight::BOLD)
+                                                            .text_color(p.text_primary)
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.select_line(
+                                                                        idx,
+                                                                        ReceivingFocusField::CountedQty,
+                                                                        cx,
+                                                                    );
+                                                                    this.focus_handle
+                                                                        .focus(window, cx);
+                                                                },
+                                                            ))
+                                                            .child(line.counted_text.clone()),
+                                                    ),
+                                            ),
                                     )
-                                    .child(
-                                        div()
-                                            .id(ElementId::Name(expiry_sel.clone().into()))
-                                            .debug_selector(move || expiry_sel.clone())
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_2p5()
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(
-                                                if self.selected_line == idx
-                                                    && self.focus_field
-                                                        == ReceivingFocusField::ExpiresAt
-                                                {
-                                                    p.border_active
-                                                } else {
-                                                    p.border_subtle
-                                                },
-                                            )
-                                            .bg(p.elevated_bg)
-                                            .text_xs()
-                                            .font_features(tabular_nums())
-                                            .text_color(p.text_primary)
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.select_line(
-                                                    idx,
-                                                    ReceivingFocusField::ExpiresAt,
-                                                    cx,
-                                                );
-                                                this.focus_handle.focus(window, cx);
-                                            }))
-                                            .child(if line.expires_at.is_empty() {
-                                                "Caducidad AAAA-MM-DD...".to_string()
-                                            } else {
-                                                format!("Vence: {}", line.expires_at)
-                                            }),
-                                    ),
-                            )
-                        }),
-                );
+                                    .when(is_expirable, |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            batch_sel.clone().into(),
+                                                        ))
+                                                        .debug_selector(move || batch_sel.clone())
+                                                        .min_w(px(180.0))
+                                                        .min_h(px(QUICK_ACTION_MIN_PX))
+                                                        .px_2p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(
+                                                            if is_selected
+                                                                && self.focus_field
+                                                                    == ReceivingFocusField::BatchCode
+                                                            {
+                                                                p.border_active
+                                                            } else {
+                                                                p.border_subtle
+                                                            },
+                                                        )
+                                                        .bg(p.surface_bg)
+                                                        .hover(move |s| {
+                                                            if is_selected
+                                                                && focus_field
+                                                                    == ReceivingFocusField::BatchCode
+                                                            {
+                                                                s
+                                                            } else {
+                                                                s.border_color(p.border_strong)
+                                                            }
+                                                        })
+                                                        .font_family(FONT_UI)
+                                                        .font_features(tabular_nums())
+                                                        .text_size(px(TYPE_BODY))
+                                                        .line_height(px(24.0))
+                                                        .text_color(if line.batch_code.is_empty() {
+                                                            p.text_muted
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.select_line(
+                                                                    idx,
+                                                                    ReceivingFocusField::BatchCode,
+                                                                    cx,
+                                                                );
+                                                                this.focus_handle
+                                                                    .focus(window, cx);
+                                                            },
+                                                        ))
+                                                        .child(if line.batch_code.is_empty() {
+                                                            "Lote obligatorio...".to_string()
+                                                        } else {
+                                                            format!("Lote: {}", line.batch_code)
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(ElementId::Name(
+                                                            expiry_sel.clone().into(),
+                                                        ))
+                                                        .debug_selector(move || expiry_sel.clone())
+                                                        .min_w(px(180.0))
+                                                        .min_h(px(QUICK_ACTION_MIN_PX))
+                                                        .px_2p5()
+                                                        .rounded_sm()
+                                                        .border_1()
+                                                        .border_color(
+                                                            if is_selected
+                                                                && self.focus_field
+                                                                    == ReceivingFocusField::ExpiresAt
+                                                            {
+                                                                p.border_active
+                                                            } else {
+                                                                p.border_subtle
+                                                            },
+                                                        )
+                                                        .bg(p.surface_bg)
+                                                        .hover(move |s| {
+                                                            if is_selected
+                                                                && focus_field
+                                                                    == ReceivingFocusField::ExpiresAt
+                                                            {
+                                                                s
+                                                            } else {
+                                                                s.border_color(p.border_strong)
+                                                            }
+                                                        })
+                                                        .font_family(FONT_UI)
+                                                        .font_features(tabular_nums())
+                                                        .text_size(px(TYPE_BODY))
+                                                        .line_height(px(24.0))
+                                                        .text_color(if line.expires_at.is_empty() {
+                                                            p.text_muted
+                                                        } else {
+                                                            p.text_primary
+                                                        })
+                                                        .flex()
+                                                        .items_center()
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.select_line(
+                                                                    idx,
+                                                                    ReceivingFocusField::ExpiresAt,
+                                                                    cx,
+                                                                );
+                                                                this.focus_handle
+                                                                    .focus(window, cx);
+                                                            },
+                                                        ))
+                                                        .child(if line.expires_at.is_empty() {
+                                                            "Caducidad AAAA-MM-DD...".to_string()
+                                                        } else {
+                                                            format!("Vence: {}", line.expires_at)
+                                                        }),
+                                                ),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
             }
+        } else {
+            table = table.child(render_empty_state(
+                p,
+                IconName::Truck,
+                "Sin órdenes de recepción activas",
+                Some("Genera o envía una orden desde Reposición para recibir mercancía.".into()),
+            ));
         }
+
+        let header_title = if current.as_ref().is_some_and(|o| o.blind_receiving) {
+            "Recepción a ciegas"
+        } else {
+            "Recepción de reposición"
+        };
 
         div()
             .id("receiving-view")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(if current.as_ref().is_some_and(|o| o.blind_receiving) {
-                                        "⇩ Recepción a ciegas"
-                                    } else {
-                                        "⇩ Recepción de reposición"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("Cuenta físicamente antes de confirmar; escaneo HID suma +1 en foco libre."),
-                            ),
-                    )
-                    .when(can_confirm, |el| {
-                        el.child(
-                            div()
-                                .id("recv-confirm")
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_4()
-                                .rounded_md()
-                                .bg(p.accent_bg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.accent_fg)
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
+            .font_family(FONT_UI)
+            .child(render_page_header(
+                p,
+                header_title,
+                Some("Cuenta físicamente antes de confirmar; escaneo HID suma +1 en foco libre.".into()),
+                current.as_ref().map(|_| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(render_tech_tag(
+                            p,
+                            format!("{counted_lines} / {total_order_lines} contadas"),
+                        ))
+                        .when(can_confirm, |el| {
+                            el.child(render_button(
+                                p,
+                                "recv-confirm",
+                                None,
+                                "Confirmar recepción",
+                                Some(IconName::Check),
+                                ButtonVariant::Primary,
+                                ButtonSize::Md,
+                                false,
+                                cx.listener(|this, _, window, cx| {
                                     this.submit_receive(window, cx);
-                                }))
-                                .child("✓ Confirmar recepción"),
-                        )
-                    }),
-            )
+                                }),
+                            ))
+                        })
+                        .into_any_element()
+                }),
+            ))
             .child(order_pills)
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(p.warning_bg)
-                        .text_xs()
-                        .text_color(p.warning_fg)
-                        .child(msg),
-                )
+                el.child(render_feedback_banner(p, None, msg))
             })
-            .child(lines_box)
+            .child(table)
     }
 }
 

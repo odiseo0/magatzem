@@ -3,14 +3,19 @@ use std::path::Path;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Context, ElementId, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px,
+    Context, ElementId, InteractiveElement, IntoElement, ParentElement, Styled, div, px,
 };
 use magatzem_core::{ApiErrorCode, OutboxStatus};
 use uuid::Uuid;
 
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_section_panel,
+    render_status_badge, render_tech_tag,
+};
 use crate::dashboard::{DailyDashboardView, StatusBadge};
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::fonts::FONT_UI;
+use crate::icons::IconName;
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, tabular_nums};
 
 /// View model representing one conflicted or rejected `sync_outbox` operation in «Por revisar».
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +107,22 @@ pub const fn conflict_badge(error_code: Option<ApiErrorCode>, status: OutboxStat
     }
 }
 
+fn conflict_icon_and_tone(
+    error_code: Option<ApiErrorCode>,
+    status: OutboxStatus,
+) -> (IconName, StatusTone) {
+    match error_code {
+        Some(ApiErrorCode::InsufficientStock)
+        | Some(ApiErrorCode::ExpiredBatchBlocked)
+        | Some(ApiErrorCode::InternalError) => (IconName::XCircle, StatusTone::Critical),
+        Some(ApiErrorCode::ForbiddenPermission)
+        | Some(ApiErrorCode::QuarantinedBatchBlocked)
+        | Some(ApiErrorCode::NotFound) => (IconName::ShieldWarning, StatusTone::Critical),
+        _ if status == OutboxStatus::Rejected => (IconName::XCircle, StatusTone::Critical),
+        _ => (IconName::Warning, StatusTone::Warning),
+    }
+}
+
 /// Non-color-alone indicator for failed Garage S3 uploads (`media_cache_queue`).
 #[must_use]
 pub const fn failed_media_badge() -> StatusBadge {
@@ -168,51 +189,13 @@ pub fn render_review_panel(
     let p = palette;
     let total_entries = pending_review.len() + failed_media.len();
 
-    let mut panel = div()
-        .id("review-panel")
-        .debug_selector(|| "review-panel".to_string())
-        .p_3()
-        .rounded_md()
-        .border_1()
-        .border_color(p.banner_border)
-        .bg(p.surface_bg)
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.warning_fg)
-                        .child("▲ Por revisar — Conciliación requerida"),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_features(tabular_nums())
-                        .text_color(p.text_muted)
-                        .child(format!("{total_entries} pendiente(s)")),
-                ),
-        );
+    let mut rows = div().flex().flex_col();
 
-    for entry in pending_review {
+    for (idx, entry) in pending_review.iter().enumerate() {
         let op_id = entry.operation_id;
         let is_busy = reconciling_ids.contains(&op_id);
         let badge = conflict_badge(entry.error_code, entry.status);
-        let (badge_bg, badge_fg) = if entry.status == OutboxStatus::Rejected {
-            (p.critical_bg, p.critical_fg)
-        } else {
-            (p.warning_bg, p.warning_fg)
-        };
+        let (badge_icon, badge_tone) = conflict_icon_and_tone(entry.error_code, entry.status);
         let detail = entry
             .error_message
             .as_deref()
@@ -230,14 +213,12 @@ pub fn render_review_panel(
             short_timestamp(&entry.created_at)
         );
         let retry_id = format!("review-retry-{op_id}");
-        let retry_selector = retry_id.clone();
         let discard_id = format!("review-discard-{op_id}");
-        let discard_selector = discard_id.clone();
         let cascade = entry.has_dependents;
         let retry_label = if is_busy {
             "Procesando…"
         } else {
-            "↻ Reintentar tras actualizar"
+            "Reintentar tras actualizar"
         };
         let discard_label = if cascade {
             "Descartar local (cascada)"
@@ -245,16 +226,15 @@ pub fn render_review_panel(
             "Descartar local"
         };
 
-        panel = panel.child(
+        let is_last = idx + 1 == pending_review.len() && failed_media.is_empty();
+
+        rows = rows.child(
             div()
                 .id(ElementId::Name(format!("review-op-{op_id}").into()))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border_subtle)
-                .bg(p.elevated_bg)
+                .py_3()
+                .when(!is_last, |r| r.border_b_1().border_color(p.border_subtle))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -264,120 +244,94 @@ pub fn render_review_panel(
                         .flex_col()
                         .gap_1()
                         .flex_1()
+                        .min_w(px(280.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
+                                .child(render_status_badge(p, badge_tone, badge_icon, badge.label))
                                 .child(
                                     div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(badge_bg)
-                                        .text_xs()
-                                        .text_color(badge_fg)
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(badge.icon)
-                                        .child(badge.label),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(action_title),
                                 )
                                 .when(cascade, |hdr| {
-                                    hdr.child(
-                                        div()
-                                            .px_1p5()
-                                            .rounded_sm()
-                                            .bg(p.warning_bg)
-                                            .text_xs()
-                                            .text_color(p.warning_fg)
-                                            .child("⛓ Con dependientes"),
-                                    )
+                                    hdr.child(render_status_badge(
+                                        p,
+                                        StatusTone::Warning,
+                                        IconName::Warning,
+                                        "Con dependientes",
+                                    ))
                                 }),
                         )
-                        .child(div().text_xs().text_color(p.text_primary).child(detail.to_string()))
                         .child(
                             div()
-                                .text_xs()
+                                .max_w(px(560.0))
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(detail.to_string()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
                                 .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
                                 .text_color(p.text_muted)
                                 .child(meta_line),
                         ),
                 )
-                // Hick's Law & Fitts's Law: clear primary Reintentar + separated secondary Descartar (>= 36px).
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap_3()
-                        .child(
-                            div()
-                                .id(ElementId::Name(retry_id.into()))
-                                .debug_selector(move || retry_selector.clone())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border_active)
-                                .bg(p.accent_bg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.accent_fg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(!is_busy, |btn| {
-                                    btn.cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.trigger_retry_conflict(op_id, window, cx);
-                                        }))
-                                })
-                                .child(retry_label),
-                        )
-                        .child(
-                            div()
-                                .id(ElementId::Name(discard_id.into()))
-                                .debug_selector(move || discard_selector.clone())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.banner_border)
-                                .bg(p.critical_bg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.critical_fg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(!is_busy, |btn| {
-                                    btn.cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.trigger_discard_conflict(
-                                                ConflictDiscardRequest {
-                                                    operation_id: op_id,
-                                                    cascade_dependents: cascade,
-                                                },
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                })
-                                .child(discard_label),
-                        ),
+                        .gap_4()
+                        .child(render_button(
+                            p,
+                            ElementId::Name(retry_id.clone().into()),
+                            Some(retry_id),
+                            retry_label,
+                            Some(IconName::ArrowsClockwise),
+                            ButtonVariant::Ink,
+                            ButtonSize::Sm,
+                            is_busy,
+                            cx.listener(move |this, _, window, cx| {
+                                this.trigger_retry_conflict(op_id, window, cx);
+                            }),
+                        ))
+                        .child(render_button(
+                            p,
+                            ElementId::Name(discard_id.clone().into()),
+                            Some(discard_id),
+                            discard_label,
+                            Some(IconName::Trash),
+                            ButtonVariant::Danger,
+                            ButtonSize::Sm,
+                            is_busy,
+                            cx.listener(move |this, _, window, cx| {
+                                this.trigger_discard_conflict(
+                                    ConflictDiscardRequest {
+                                        operation_id: op_id,
+                                        cascade_dependents: cascade,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )),
                 ),
         );
     }
 
-    for media in failed_media {
+    for (idx, media) in failed_media.iter().enumerate() {
         let media_id = media.media_id;
         let is_busy = reconciling_ids.contains(&media_id);
         let badge = failed_media_badge();
@@ -393,23 +347,20 @@ pub fn render_review_panel(
             short_timestamp(&media.updated_at)
         );
         let retry_id = format!("review-media-retry-{media_id}");
-        let retry_selector = retry_id.clone();
         let retry_label = if is_busy {
             "Subiendo…"
         } else {
-            "↻ Reintentar subida"
+            "Reintentar subida"
         };
+        let is_last = idx + 1 == failed_media.len();
 
-        panel = panel.child(
+        rows = rows.child(
             div()
                 .id(ElementId::Name(format!("review-media-{media_id}").into()))
-                .px_3()
-                .py_2()
-                .rounded_md()
-                .border_1()
-                .border_color(p.border_subtle)
-                .bg(p.elevated_bg)
+                .py_3()
+                .when(!is_last, |r| r.border_b_1().border_color(p.border_subtle))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -419,71 +370,73 @@ pub fn render_review_panel(
                         .flex_col()
                         .gap_1()
                         .flex_1()
+                        .min_w(px(280.0))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
                                 .gap_2()
+                                .child(render_status_badge(
+                                    p,
+                                    StatusTone::Critical,
+                                    IconName::XCircle,
+                                    badge.label,
+                                ))
                                 .child(
                                     div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(p.critical_bg)
-                                        .text_xs()
-                                        .text_color(p.critical_fg)
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(badge.icon)
-                                        .child(badge.label),
-                                )
-                                .child(
-                                    div()
-                                        .text_sm()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(p.text_primary)
                                         .child(file_label),
                                 ),
                         )
-                        .child(div().text_xs().text_color(p.text_primary).child(detail.to_string()))
                         .child(
                             div()
-                                .text_xs()
+                                .max_w(px(560.0))
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(detail.to_string()),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
                                 .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
                                 .text_color(p.text_muted)
                                 .child(meta_line),
                         ),
                 )
-                .child(
-                    div()
-                        .id(ElementId::Name(retry_id.into()))
-                        .debug_selector(move || retry_selector.clone())
-                        .min_h(px(QUICK_ACTION_MIN_PX))
-                        .px_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border_active)
-                        .bg(p.accent_bg)
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.accent_fg)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(!is_busy, |btn| {
-                            btn.cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.trigger_retry_failed_media(media_id, window, cx);
-                                }))
-                        })
-                        .child(retry_label),
-                ),
+                .child(render_button(
+                    p,
+                    ElementId::Name(retry_id.clone().into()),
+                    Some(retry_id),
+                    retry_label,
+                    Some(IconName::ArrowsClockwise),
+                    ButtonVariant::Ink,
+                    ButtonSize::Sm,
+                    is_busy,
+                    cx.listener(move |this, _, window, cx| {
+                        this.trigger_retry_failed_media(media_id, window, cx);
+                    }),
+                )),
         );
     }
 
-    panel
+    render_section_panel(
+        p,
+        "review-panel",
+        Some("review-panel".to_string()),
+        "Por revisar — Conciliación requerida",
+        Some("Operaciones detenidas por conflicto de stock, versión o subida de medio.".into()),
+        Some(render_tech_tag(p, format!("{total_entries} pendiente(s)")).into_any_element()),
+        rows.into_any_element(),
+    )
 }
 
 fn short_timestamp(ts: &str) -> &str {

@@ -5,9 +5,34 @@ use gpui::{
 };
 use magatzem_core::{WorkspacePermissions, WorkspaceRole};
 
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::components::{StatusTone, render_count_pill, render_tech_tag};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::{IconName, IconWeight, icon, icon_weighted};
+use crate::theme::{
+    QUICK_ACTION_MIN_PX, SIDEBAR_COLLAPSED_PX, SIDEBAR_EXPANDED_PX, TYPE_BODY, TYPE_CAPTION,
+    ThemeMode, WarehousePalette, active_palette,
+};
 
-/// Top-level workspace sections rendered in the persistent desktop navigation bar.
+/// Operational navigation groups for the industrial sidebar (`Hick's Law` + `Serial Position`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NavGroup {
+    Operacion,
+    Logistica,
+    Sistema,
+}
+
+impl NavGroup {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Operacion => "OPERACIÓN",
+            Self::Logistica => "LOGÍSTICA",
+            Self::Sistema => "SISTEMA",
+        }
+    }
+}
+
+/// Top-level workspace sections rendered in the persistent desktop sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppSection {
     Dashboard,
@@ -40,26 +65,74 @@ impl AppSection {
         }
     }
 
-    /// Explicit icon + Spanish label (never color alone, `laws-of-ux`).
+    /// Phosphor icon associated with this section (`DESIGN.md`).
+    #[must_use]
+    pub const fn icon(self) -> IconName {
+        match self {
+            Self::Dashboard => IconName::SquaresFour,
+            Self::Catalog => IconName::Package,
+            Self::ItemDetail => IconName::MagnifyingGlass,
+            Self::CycleCount => IconName::ClipboardText,
+            Self::Restock => IconName::ArrowsClockwise,
+            Self::Receiving => IconName::Truck,
+            Self::Incidents => IconName::Warning,
+            Self::Analytics => IconName::ChartBar,
+            Self::Admin => IconName::SlidersHorizontal,
+            Self::Review => IconName::Flag,
+        }
+    }
+
+    /// Operational sidebar group (`Operación`, `Logística`, `Sistema`).
+    #[must_use]
+    pub const fn group(self) -> NavGroup {
+        match self {
+            Self::Dashboard | Self::Catalog | Self::ItemDetail | Self::CycleCount => {
+                NavGroup::Operacion
+            }
+            Self::Restock | Self::Receiving | Self::Incidents => NavGroup::Logistica,
+            Self::Analytics | Self::Admin | Self::Review => NavGroup::Sistema,
+        }
+    }
+
+    /// Human-readable Spanish section label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Tablero",
+            Self::Catalog => "Catálogo",
+            Self::ItemDetail => "Ficha",
+            Self::CycleCount => "Conteo Rápido",
+            Self::Restock => "Reposición",
+            Self::Receiving => "Recepción",
+            Self::Incidents => "Incidencias",
+            Self::Analytics => "Analítica",
+            Self::Admin => "Administración",
+            Self::Review => "Por revisar",
+        }
+    }
+
+    /// Legacy tuple accessor preserved for tests/callers (`icon` fallback + explicit label).
     #[must_use]
     pub const fn icon_and_label(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Dashboard => ("▣", "Tablero"),
-            Self::Catalog => ("▤", "Catálogo"),
-            Self::ItemDetail => ("⌕", "Ficha"),
-            Self::CycleCount => ("⌗", "Conteo Rápido"),
-            Self::Restock => ("↻", "Reposición"),
-            Self::Receiving => ("⇩", "Recepción"),
-            Self::Incidents => ("▲", "Incidencias"),
-            Self::Analytics => ("◷", "Analítica"),
-            Self::Admin => ("⚙", "Administración"),
-            Self::Review => ("⚑", "Por revisar"),
-        }
+        let symbol = match self {
+            Self::Dashboard => "TAB",
+            Self::Catalog => "CAT",
+            Self::ItemDetail => "FIC",
+            Self::CycleCount => "CNT",
+            Self::Restock => "REP",
+            Self::Receiving => "REC",
+            Self::Incidents => "INC",
+            Self::Analytics => "ANA",
+            Self::Admin => "ADM",
+            Self::Review => "REV",
+        };
+        (symbol, self.label())
     }
 
     /// Evaluates whether the current workspace role and RBAC permissions allow accessing this tab.
     ///
-    /// Note: `WorkspaceRole::Integration` is **never** treated as `WorkspaceRole::Owner`.
+    /// Note: `WorkspaceRole::Integration` is **never** treated as `WorkspaceRole::Owner`,
+    /// and `Review` appears only when `pending_review_total > 0` (`DESIGN-RULES.md`).
     #[must_use]
     pub const fn is_accessible(
         self,
@@ -74,12 +147,12 @@ impl AppSection {
             Self::Analytics => perms.can_read_analytics(),
             // Strictly Owner: Member and Integration cannot enter RBAC/Integration token admin.
             Self::Admin => matches!(role, WorkspaceRole::Owner),
-            Self::Review => pending_review_total > 0 || perms.can_manage(),
+            Self::Review => pending_review_total > 0,
         }
     }
 }
 
-/// Returns the ordered list of top-bar sections permitted for `role` and `perms`.
+/// Returns the ordered list of sidebar sections permitted for `role` and `perms`.
 #[must_use]
 pub fn visible_sections(
     role: WorkspaceRole,
@@ -103,136 +176,318 @@ pub fn visible_sections(
         .collect()
 }
 
-/// Renders the persistent permission-aware navigation strip across sections.
+/// Renders the persistent collapsible Linear/Attio-style industrial sidebar (`224 px` / `60 px`).
 #[allow(clippy::too_many_arguments)]
-pub fn render_navigation_bar<V: Render>(
-    palette: WarehousePalette,
+pub fn render_sidebar<V: Render>(
     workspace_name: &str,
     role: WorkspaceRole,
     permissions: WorkspacePermissions,
     active_section: AppSection,
     open_incidents: usize,
     pending_review_total: usize,
+    collapsed: bool,
     cx: &mut Context<V>,
     on_select: impl Fn(&mut V, AppSection, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_theme: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_toggle_collapse: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
 ) -> impl IntoElement {
+    let p: WarehousePalette = active_palette(cx);
     let sections = visible_sections(role, permissions, pending_review_total);
     let effective_active = match active_section {
         AppSection::ItemDetail => AppSection::Catalog,
+        AppSection::Review if pending_review_total == 0 => AppSection::Dashboard,
         other => other,
     };
 
     let role_badge = match role {
-        WorkspaceRole::Owner => "Propietario",
-        WorkspaceRole::Member => "Operador",
-        WorkspaceRole::Integration => "Integración",
+        WorkspaceRole::Owner => "PROPIETARIO",
+        WorkspaceRole::Member => "OPERADOR",
+        WorkspaceRole::Integration => "INTEGRACIÓN",
     };
 
-    let mut tabs = div().flex().flex_wrap().items_center().gap_2();
-    for section in sections {
-        let (icon, label) = section.icon_and_label();
-        let active = effective_active == section;
-        let id = format!("nav-tab-{}", section.slug());
-        let selector = id.clone();
-        let badge_count = match section {
-            AppSection::Incidents if open_incidents > 0 => Some(open_incidents),
-            AppSection::Review if pending_review_total > 0 => Some(pending_review_total),
-            _ => None,
-        };
-        let on_select = on_select.clone();
+    let ws_title = if workspace_name.trim().is_empty() {
+        "Magatzem".to_string()
+    } else {
+        workspace_name.to_string()
+    };
 
-        tabs = tabs.child(
-            div()
-                .id(ElementId::Name(id.into()))
-                .debug_selector(move || selector.clone())
-                .min_h(px(QUICK_ACTION_MIN_PX))
-                .px_3()
-                .rounded_md()
-                .border_1()
-                .border_color(if active {
-                    palette.border_active
-                } else {
-                    palette.border_subtle
-                })
-                .bg(if active {
-                    palette.accent_bg
-                } else {
-                    palette.elevated_bg
-                })
-                .text_xs()
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::MEDIUM
-                })
-                .text_color(if active {
-                    palette.accent_fg
-                } else {
-                    palette.text_primary
-                })
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_select(this, section, window, cx);
-                }))
-                .child(icon)
-                .child(label)
-                .when_some(badge_count, |el, count| {
-                    el.child(
+    let sidebar_w = if collapsed {
+        SIDEBAR_COLLAPSED_PX
+    } else {
+        SIDEBAR_EXPANDED_PX
+    };
+
+    let mut nav_body = div()
+        .id("sidebar-nav-body")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .py_3()
+        .flex()
+        .flex_col()
+        .gap_3();
+
+    for group in [NavGroup::Operacion, NavGroup::Logistica, NavGroup::Sistema] {
+        let group_items: Vec<AppSection> = sections
+            .iter()
+            .copied()
+            .filter(|s| s.group() == group)
+            .collect();
+        if group_items.is_empty() {
+            continue;
+        }
+
+        let mut group_col = div().flex_shrink_0().px_2().flex().flex_col().gap_1();
+        if !collapsed {
+            group_col = group_col.child(
+                div()
+                    .px_2()
+                    .pb_0p5()
+                    .font_family(FONT_UI)
+                    .text_size(px(TYPE_CAPTION))
+                    .line_height(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .child(group.label()),
+            );
+        }
+
+        for section in group_items {
+            let active = effective_active == section;
+            let id = format!("nav-tab-{}", section.slug());
+            let selector = id.clone();
+            let badge_count = match section {
+                AppSection::Incidents if open_incidents > 0 => Some((StatusTone::Warning, open_incidents)),
+                AppSection::Review if pending_review_total > 0 => {
+                    Some((StatusTone::Critical, pending_review_total))
+                }
+                _ => None,
+            };
+            let on_select = on_select.clone();
+
+            let icon_color = if active { p.accent_bg } else { p.text_secondary };
+            let icon_weight = if active {
+                IconWeight::Bold
+            } else {
+                IconWeight::Regular
+            };
+
+            let item_bg = if active { p.surface_bg } else { p.sidebar_bg };
+            let item_border = if active { p.border_subtle } else { p.sidebar_bg };
+
+            group_col = group_col.child(
+                div()
+                    .id(ElementId::Name(id.into()))
+                    .flex_shrink_0()
+                    .debug_selector(move || selector.clone())
+                    .min_h(px(QUICK_ACTION_MIN_PX))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(item_border)
+                    .bg(item_bg)
+                    .overflow_hidden()
+                    .flex()
+                    .items_stretch()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(p.elevated_bg).border_color(p.border_subtle)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_select(this, section, window, cx);
+                    }))
+                    .child(
                         div()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .font_features(tabular_nums())
-                            .bg(palette.warning_bg)
-                            .text_color(palette.warning_fg)
-                            .child(count.to_string()),
+                            .w(px(3.0))
+                            .flex_shrink_0()
+                            .when(active, |bar| bar.bg(p.accent_bg)),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .flex_1()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .when(collapsed, |row| row.justify_center().gap_1())
+                            .when(!collapsed, |row| row.justify_between().gap_2())
+                            .child(
+                                div()
+                                    .when(!collapsed, |row| row.flex_1().min_w_0())
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(icon_weighted(section.icon(), icon_weight, 16.0, icon_color))
+                                    .when(collapsed, |row| {
+                                        row.when_some(badge_count, |r, (tone, _)| {
+                                            let (_, _, dot_color) = tone.colors(p);
+                                            r.child(div().size(px(6.0)).rounded_full().bg(dot_color))
+                                        })
+                                    })
+                                    .when(!collapsed, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_CAPTION))
+                                                .line_height(px(16.0))
+                                                .font_weight(if active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::MEDIUM
+                                                })
+                                                .text_color(if active {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .child(section.label()),
+                                        )
+                                    }),
+                            )
+                            .when(!collapsed, |row| {
+                                row.when_some(badge_count, |r, (tone, count)| {
+                                    r.child(render_count_pill(p, tone, count))
+                                })
+                            }),
+                    ),
+            );
+        }
+
+        nav_body = nav_body.child(group_col);
     }
+
+    let (theme_icon, theme_label) = match p.mode {
+        ThemeMode::Light => (IconName::Moon, "Modo oscuro"),
+        ThemeMode::Dark => (IconName::Sun, "Modo claro"),
+    };
 
     div()
         .id("workspace-nav-bar")
         .debug_selector(|| "workspace-nav-bar".to_string())
-        .px_4()
-        .py_2()
-        .border_b_1()
-        .border_color(palette.border_subtle)
-        .bg(palette.surface_bg)
+        .w(px(sidebar_w))
+        .flex_shrink_0()
+        .h_full()
+        .border_r_1()
+        .border_color(p.border_subtle)
+        .bg(p.sidebar_bg)
         .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_3()
+        .flex_col()
+        // Brand / Workspace identity header
         .child(
             div()
+                .px_3()
+                .py_3()
+                .border_b_1()
+                .border_color(p.border_subtle)
                 .flex()
                 .items_center()
-                .gap_2()
+                .when(collapsed, |h| h.justify_center())
+                .gap_2p5()
                 .child(
                     div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(palette.text_primary)
-                        .child(if workspace_name.trim().is_empty() {
-                            "Magatzem".to_string()
-                        } else {
-                            workspace_name.to_string()
-                        }),
+                        .size(px(32.0))
+                        .flex_shrink_0()
+                        .rounded_sm()
+                        .bg(p.accent_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon_weighted(
+                            IconName::Warehouse,
+                            IconWeight::Bold,
+                            18.0,
+                            p.accent_fg,
+                        )),
+                )
+                .when(!collapsed, |header| {
+                    header.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(FONT_DISPLAY)
+                                    .text_size(px(TYPE_BODY))
+                                    .line_height(px(20.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.text_primary)
+                                    .child(ws_title),
+                            )
+                            .child(div().self_start().child(render_tech_tag(p, role_badge))),
+                    )
+                }),
+        )
+        .child(nav_body)
+        // Footer controls: Light/Dark switch + Sidebar collapse
+        .child(
+            div()
+                .p_2()
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .id("sidebar-theme-toggle")
+                        .debug_selector(|| "sidebar-theme-toggle".to_string())
+                        .min_h(px(QUICK_ACTION_MIN_PX))
+                        .px_2p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.surface_bg)
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.text_primary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_toggle_theme(this, window, cx);
+                        }))
+                        .child(icon(theme_icon, 16.0, p.text_primary))
+                        .when(!collapsed, |row| row.child(theme_label)),
                 )
                 .child(
                     div()
-                        .px_2()
-                        .py_0p5()
+                        .id("sidebar-collapse-toggle")
+                        .debug_selector(|| "sidebar-collapse-toggle".to_string())
+                        .min_h(px(QUICK_ACTION_MIN_PX))
+                        .px_2p5()
                         .rounded_sm()
-                        .bg(palette.elevated_bg)
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child(role_badge),
+                        .bg(p.sidebar_bg)
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(p.text_secondary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(p.elevated_bg).text_color(p.text_primary))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_toggle_collapse(this, window, cx);
+                        }))
+                        .child(icon(IconName::SidebarSimple, 16.0, p.text_secondary))
+                        .when(!collapsed, |row| row.child("Contraer panel")),
                 ),
         )
-        .child(tabs)
 }

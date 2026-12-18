@@ -12,8 +12,18 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::catalog_view::CatalogItemVm;
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
+    render_feedback_banner, render_kpi_tile, render_page_header, render_section_panel,
+    render_section_panel_flush, render_status_badge, render_table_header, render_tech_tag,
+    render_text_field,
+};
 use crate::dashboard::unit_label_es;
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::IconName;
+use crate::theme::{
+    TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, WarehousePalette, active_palette, tabular_nums,
+};
 
 /// Explicit keyboard target preventing text edits inside Ficha from triggering global shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -153,7 +163,6 @@ pub const fn expiry_band_badge(band: ExpiryBand) -> (&'static str, &'static str)
 /// `transfer_out` moves, compact batch intake, Multi-UOMs, RFID tags, and Kardex history.
 pub struct ItemDetailView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: Option<ItemDetailData>,
     focus_field: ItemDetailFocusField,
     transfer_src_loc: Option<Uuid>,
@@ -180,7 +189,6 @@ impl ItemDetailView {
     pub fn new(data: Option<ItemDetailData>, cx: &mut Context<Self>) -> Self {
         let mut view = Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data: None,
             focus_field: ItemDetailFocusField::None,
             transfer_src_loc: None,
@@ -399,7 +407,7 @@ impl ItemDetailView {
         let expires_at = self.intake_expires_at.trim().to_string();
         if batch_code.is_empty() || !is_valid_iso_date(&expires_at) {
             self.feedback = Some(
-                "Ingresa código de lote no vacío y fecha de caducidad válida (YYYY-MM-DD)."
+                "Ingresa código de lote no vacío y fecha de caducidad válida (AAAA-MM-DD)."
                     .into(),
             );
             cx.notify();
@@ -595,8 +603,10 @@ impl ItemDetailView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_input(
         &self,
+        p: WarehousePalette,
         id: &'static str,
         label: &'static str,
         value: &str,
@@ -604,41 +614,21 @@ impl ItemDetailView {
         target: ItemDetailFocusField,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette;
         let active = self.focus_field == target;
-        div()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .min_h(px(QUICK_ACTION_MIN_PX))
-            .px_2p5()
-            .py_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(if active { p.border_active } else { p.border_subtle })
-            .bg(p.elevated_bg)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+        render_text_field(
+            p,
+            id,
+            Some(id.to_string()),
+            label,
+            value,
+            placeholder,
+            active,
+            None,
+            cx.listener(move |this, _, window, cx| {
                 this.set_focus_field(target, cx);
                 this.focus_handle.focus(window, cx);
-            }))
-            .flex()
-            .flex_col()
-            .child(div().text_xs().text_color(p.text_muted).child(label))
-            .child(
-                div()
-                    .text_xs()
-                    .font_features(tabular_nums())
-                    .text_color(if value.is_empty() {
-                        p.text_muted
-                    } else {
-                        p.text_primary
-                    })
-                    .child(if value.is_empty() {
-                        placeholder.to_string()
-                    } else {
-                        value.to_string()
-                    }),
-            )
+            }),
+        )
     }
 }
 
@@ -650,195 +640,339 @@ impl Focusable for ItemDetailView {
 
 impl Render for ItemDetailView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
         let Some(data) = self.data.as_ref() else {
             return div()
                 .id("item-detail-empty")
                 .size_full()
-                .p_4()
+                .p_5()
                 .bg(p.app_bg)
-                .text_color(p.text_muted)
-                .child("Selecciona un artículo en el tablero o catálogo para ver su ficha.");
+                .font_family(FONT_UI)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(render_empty_state(
+                    p,
+                    IconName::Package,
+                    "Sin artículo seleccionado",
+                    Some("Selecciona un artículo en el tablero o catálogo para abrir su ficha técnica.".into()),
+                ));
         };
 
         let unit = unit_label_es(data.item.base_unit, data.total_folded_qty);
+        let sku_tag = data.item.sku.as_deref().unwrap_or("SIN SKU").to_string();
         let photo_badge = match (data.item.photo_media_id, data.photo_local_path.as_deref()) {
-            (Some(_), Some(path)) => format!("📷 Fotografía en caché: {path}"),
-            (Some(media_id), None) => format!("◷ Foto remota pendiente ({media_id})"),
+            (Some(_), Some(path)) => format!("Fotografía en caché: {path}"),
+            (Some(_), None) => "Fotografía disponible en el servidor".to_string(),
             (None, _) => "Sin fotografía asignada".to_string(),
         };
 
-        let mut balances_row = div().flex().flex_wrap().gap_2();
-        for bal in &data.balances {
-            balances_row = balances_row.child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.elevated_bg)
-                    .font_features(tabular_nums())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(bal.location_name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child(format!(
-                                "{} {unit} (Δ {})",
-                                bal.folded_qty, bal.pending_delta
-                            )),
-                    ),
-            );
+        let kpi_strip = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(render_kpi_tile(
+                p,
+                "detail-kpi-total",
+                None,
+                "EXISTENCIA TOTAL",
+                format!("{} {unit}", data.total_folded_qty),
+                Some(format!("{} ubicación(es)", data.balances.len()).into()),
+                IconName::Package,
+                StatusTone::Neutral,
+                false,
+                None,
+            ))
+            .child(render_kpi_tile(
+                p,
+                "detail-kpi-min",
+                None,
+                "MÍNIMO / PAR",
+                format!("{} / {}", data.item.min_stock, data.item.par_level),
+                Some(data.item.category.clone().into()),
+                IconName::SlidersHorizontal,
+                StatusTone::Neutral,
+                false,
+                None,
+            ))
+            .child(render_kpi_tile(
+                p,
+                "detail-kpi-kardex",
+                None,
+                "MOVIMIENTOS · RFID",
+                format!("{} · {}", data.movements.len(), data.rfid_tags.len()),
+                Some("Historial Kardex inmutable".into()),
+                IconName::Broadcast,
+                StatusTone::Neutral,
+                false,
+                None,
+            ));
+
+        let mut balances_table = div()
+            .id("detail-balances-table")
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .child(render_table_header(p, "UBICACIÓN", "EXISTENCIA"));
+        if data.balances.is_empty() {
+            balances_table = balances_table.child(render_empty_state(
+                p,
+                IconName::MapPin,
+                "Sin saldos por ubicación",
+                None,
+            ));
+        } else {
+            let total = data.balances.len();
+            for (idx, bal) in data.balances.iter().enumerate() {
+                balances_table = balances_table.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .font_features(tabular_nums())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_BODY))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(bal.location_name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_DISPLAY)
+                                .text_size(px(TYPE_SUBHEADING))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .child(format!("{} {unit}", bal.folded_qty)),
+                        ),
+                );
+            }
         }
 
-        let mut batches_box = div().flex().flex_col().gap_2();
-        for b in &data.batches {
-            let (icon, band_label) = expiry_band_badge(b.expiry_band);
-            let status_txt = match b.status {
-                BatchStatus::Active => "Activo",
-                BatchStatus::Quarantined => "En cuarentena",
-                BatchStatus::Depleted => "Agotado",
-            };
-            let batch_id_opt = b.id;
-            let version = b.version;
-            let is_quarantined = b.status == BatchStatus::Quarantined;
-            let can_manage = data.permissions.can_manage();
+        let mut batches_table = div()
+            .id("detail-batches-table")
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .flex()
+            .flex_col()
+            .child(render_table_header(p, "LOTE · UBICACIÓN · CADUCIDAD", "CANTIDAD · ACCIÓN"));
+        if data.batches.is_empty() {
+            batches_table = batches_table.child(render_empty_state(
+                p,
+                IconName::Clock,
+                "Sin lotes registrados",
+                None,
+            ));
+        } else {
+            let total = data.batches.len();
+            for (idx, b) in data.batches.iter().enumerate() {
+                let (_icon, band_label) = expiry_band_badge(b.expiry_band);
+                let (band_tone, band_icon) = match b.expiry_band {
+                    ExpiryBand::Expired => (StatusTone::Critical, IconName::XCircle),
+                    ExpiryBand::Expiring30d => (StatusTone::Warning, IconName::Warning),
+                    ExpiryBand::Expiring60d | ExpiryBand::Expiring90d => {
+                        (StatusTone::Warning, IconName::Clock)
+                    }
+                    ExpiryBand::Valid => (StatusTone::Ok, IconName::CheckCircle),
+                };
+                let status_txt = match b.status {
+                    BatchStatus::Active => "Activo",
+                    BatchStatus::Quarantined => "En cuarentena",
+                    BatchStatus::Depleted => "Agotado",
+                };
+                let batch_id_opt = b.id;
+                let version = b.version;
+                let is_quarantined = b.status == BatchStatus::Quarantined;
+                let can_manage = data.permissions.can_manage();
 
-            batches_box = batches_box.child(
-                div()
-                    .p_2p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.elevated_bg)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .font_features(tabular_nums())
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(p.text_primary)
-                                    .child(format!(
-                                        "{} · {} · {} · Vence {}",
-                                        b.batch_code, b.location_name, b.qty_remaining, b.expires_at
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{icon} {band_label} · Estado: {status_txt}{}",
-                                        b.quarantine_reason
-                                            .as_deref()
-                                            .map(|r| format!(" ({r})"))
-                                            .unwrap_or_default()
-                                    )),
-                            ),
-                    )
-                    .when(can_manage && batch_id_opt.is_some(), |el| {
-                        let batch_id = batch_id_opt.expect("checked Some");
-                        if is_quarantined {
-                            let rid = format!("btn-release-batch-{batch_id}");
-                            el.child(
-                                div()
-                                    .id(ElementId::Name(rid.into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.ok_fg)
-                                    .bg(p.ok_bg)
-                                    .text_xs()
-                                    .text_color(p.ok_fg)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_release(batch_id, version, window, cx);
-                                    }))
-                                    .child("✓ Liberar"),
-                            )
-                        } else if b.status == BatchStatus::Active {
-                            let qid = format!("btn-quarantine-batch-{batch_id}");
-                            el.child(
-                                div()
-                                    .id(ElementId::Name(qid.into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.warning_fg)
-                                    .bg(p.warning_bg)
-                                    .text_xs()
-                                    .text_color(p.warning_fg)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_quarantine(batch_id, version, window, cx);
-                                    }))
-                                    .child("▲ Cuarentena"),
-                            )
-                        } else {
-                            el
-                        }
-                    }),
-            );
+                batches_table = batches_table.child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .font_features(tabular_nums())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(format!(
+                                                    "{} · {} · Vence {}",
+                                                    b.batch_code, b.location_name, b.expires_at
+                                                )),
+                                        )
+                                        .child(render_status_badge(
+                                            p, band_tone, band_icon, band_label,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "Estado: {status_txt}{}",
+                                            b.quarantine_reason
+                                                .as_deref()
+                                                .map(|r| format!(" ({r})"))
+                                                .unwrap_or_default()
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .font_family(FONT_DISPLAY)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_SUBHEADING))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(p.text_primary)
+                                        .child(format!("{} {unit}", b.qty_remaining)),
+                                )
+                                .when(can_manage && batch_id_opt.is_some(), |el| {
+                                    let batch_id = batch_id_opt.expect("checked Some");
+                                    if is_quarantined {
+                                        let rid = format!("btn-release-batch-{batch_id}");
+                                        el.child(render_button(
+                                            p,
+                                            ElementId::Name(rid.into()),
+                                            None,
+                                            "Liberar",
+                                            Some(IconName::Check),
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.trigger_release(batch_id, version, window, cx);
+                                            }),
+                                        ))
+                                    } else if b.status == BatchStatus::Active {
+                                        let qid = format!("btn-quarantine-batch-{batch_id}");
+                                        el.child(render_button(
+                                            p,
+                                            ElementId::Name(qid.into()),
+                                            None,
+                                            "Cuarentena",
+                                            Some(IconName::Warning),
+                                            ButtonVariant::Danger,
+                                            ButtonSize::Sm,
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.trigger_quarantine(
+                                                    batch_id, version, window, cx,
+                                                );
+                                            }),
+                                        ))
+                                    } else {
+                                        el
+                                    }
+                                }),
+                        ),
+                );
+            }
         }
 
-        let mut kardex_box = div().flex().flex_col().gap_1p5();
-        for mv in &data.movements {
-            let sync_tag = if mv.is_pending_sync {
-                "◷ Pendiente"
-            } else {
-                "✓ Sincronizado"
-            };
-            let route = match mv.target_location_name.as_deref() {
-                Some(dst) => format!("{} → {dst}", mv.location_name),
-                None => mv.location_name.clone(),
-            };
-            kardex_box = kardex_box.child(
-                div()
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded_sm()
-                    .bg(p.elevated_bg)
-                    .font_features(tabular_nums())
-                    .flex()
-                    .justify_between()
-                    .text_xs()
-                    .child(
-                        div().text_color(p.text_primary).child(format!(
-                            "{} ({}) · {route} · Δ {}{}",
-                            movement_kind_label(mv.movement_kind),
-                            capture_method_label(mv.capture_method),
-                            mv.qty_delta,
-                            mv.reason
-                                .as_deref()
-                                .map(|r| format!(" · {r}"))
-                                .unwrap_or_default()
-                        )),
-                    )
-                    .child(
-                        div()
-                            .text_color(p.text_muted)
-                            .child(format!("{sync_tag} · {}", mv.occurred_at)),
-                    ),
-            );
+        let mut kardex_table = div()
+            .id("detail-kardex-table")
+            .flex()
+            .flex_col()
+            .child(render_table_header(p, "MOVIMIENTO · RUTA · DELTA", "FECHA"));
+        if data.movements.is_empty() {
+            kardex_table = kardex_table.child(render_empty_state(
+                p,
+                IconName::ClipboardText,
+                "Sin movimientos registrados en Kardex",
+                None,
+            ));
+        } else {
+            let total = data.movements.len();
+            for (idx, mv) in data.movements.iter().enumerate() {
+                let route = match mv.target_location_name.as_deref() {
+                    Some(dst) => format!("{} -> {dst}", mv.location_name),
+                    None => mv.location_name.clone(),
+                };
+                kardex_table = kardex_table.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .font_features(tabular_nums())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_primary)
+                                .child(format!(
+                                    "{} ({}) · {route} · Δ {}{}",
+                                    movement_kind_label(mv.movement_kind),
+                                    capture_method_label(mv.capture_method),
+                                    mv.qty_delta,
+                                    mv.reason
+                                        .as_deref()
+                                        .map(|r| format!(" · {r}"))
+                                        .unwrap_or_default()
+                                )),
+                        )
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_muted)
+                                .child(mv.occurred_at.clone()),
+                        ),
+                );
+            }
         }
 
         let is_expirable = data.item.item_kind == ItemKind::ExpirableConsumable;
@@ -846,6 +980,74 @@ impl Render for ItemDetailView {
         let can_manage = data.permissions.can_manage();
         let photo_id = data.item.photo_media_id;
         let needs_photo_download = photo_id.is_some() && data.photo_local_path.is_none();
+
+        let header_actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_tech_tag(p, sku_tag))
+            .child(render_button(
+                p,
+                "btn-item-detail-back",
+                None,
+                "Volver",
+                Some(IconName::ArrowLeft),
+                ButtonVariant::Secondary,
+                ButtonSize::Sm,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    if let Some(handler) = this.on_back.clone() {
+                        handler(window, cx);
+                    }
+                }),
+            ));
+
+        let balances_body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(balances_table)
+            .when(can_use, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_end()
+                        .gap_2()
+                        .child(self.render_input(
+                            p,
+                            "transfer-field-qty",
+                            "Cantidad traslado",
+                            &self.transfer_qty,
+                            "1",
+                            ItemDetailFocusField::TransferQty,
+                            cx,
+                        ))
+                        .child(self.render_input(
+                            p,
+                            "transfer-field-reason",
+                            "Motivo",
+                            &self.transfer_reason,
+                            "Reposición estantería",
+                            ItemDetailFocusField::TransferReason,
+                            cx,
+                        ))
+                        .child(render_button(
+                            p,
+                            "btn-submit-transfer",
+                            None,
+                            "Confirmar traslado",
+                            Some(IconName::ArrowsLeftRight),
+                            ButtonVariant::Ink,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.submit_transfer(window, cx);
+                            }),
+                        )),
+                )
+            })
+            .into_any_element();
 
         div()
             .id("item-detail-root")
@@ -856,281 +1058,167 @@ impl Render for ItemDetailView {
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
+            .font_family(FONT_UI)
             .text_color(p.text_primary)
-            // Header
+            .child(render_page_header(
+                p,
+                data.item.name.clone(),
+                Some("Ficha técnica de saldos, lotes FEFO, traslados y Kardex.".into()),
+                Some(header_actions.into_any_element()),
+            ))
+            .child(kpi_strip)
             .child(
                 div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.surface_bg)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id("btn-item-detail-back")
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.elevated_bg)
-                                    .text_xs()
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(handler) = this.on_back.clone() {
-                                            handler(window, cx);
-                                        }
-                                    }))
-                                    .child("← Volver"),
-                            )
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child(data.item.name.clone()),
-                            ),
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(20.0))
+                            .text_color(p.text_muted)
+                            .child(crate::icons::icon(IconName::Camera, 16.0, p.text_muted))
+                            .child(div().flex_1().min_w_0().truncate().child(photo_badge)),
                     )
-                    .child(
-                        div()
-                            .font_features(tabular_nums())
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!("Total: {} {unit}", data.total_folded_qty)),
-                    ),
-            )
-            // Photo bar
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().text_color(p.text_muted).child(photo_badge))
                     .when(needs_photo_download, |el| {
                         let mid = photo_id.expect("checked Some");
-                        el.child(
-                            div()
-                                .id("btn-fetch-item-photo")
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_2p5()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border_active)
-                                .bg(p.accent_bg)
-                                .text_xs()
-                                .text_color(p.accent_fg)
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(handler) = this.on_fetch_photo.clone() {
-                                        handler(mid, window, cx);
-                                    }
-                                }))
-                                .child("⇩ Descargar foto"),
-                        )
+                        el.child(render_button(
+                            p,
+                            "btn-fetch-item-photo",
+                            None,
+                            "Descargar foto",
+                            Some(IconName::Camera),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(move |this, _, window, cx| {
+                                if let Some(handler) = this.on_fetch_photo.clone() {
+                                    handler(mid, window, cx);
+                                }
+                            }),
+                        ))
                     }),
             )
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.banner_border)
-                        .bg(p.banner_bg)
-                        .text_xs()
-                        .text_color(p.critical_fg)
-                        .child(format!("✕ {msg}")),
-                )
+                el.child(render_feedback_banner(p, None, msg))
             })
-            // Balances & transfer_out
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
+            .child(render_section_panel(
+                p,
+                "detail-balances-section",
+                None,
+                "Saldos por ubicación y traslados",
+                Some("Traslados entre ubicaciones del almacén.".into()),
+                None,
+                balances_body,
+            ))
+            .when(is_expirable, |el| {
+                let fefo_body = div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Saldos por ubicación y traslados (transfer_out)"),
-                    )
-                    .child(balances_row)
-                    .when(can_use, |el| {
-                        el.child(
+                    .gap_3()
+                    .when(can_use, |sec| {
+                        sec.child(
                             div()
                                 .flex()
                                 .flex_wrap()
-                                .items_center()
+                                .items_end()
                                 .gap_2()
                                 .child(self.render_input(
-                                    "transfer-field-qty",
-                                    "Cantidad traslado",
-                                    &self.transfer_qty,
-                                    "1",
-                                    ItemDetailFocusField::TransferQty,
+                                    p,
+                                    "intake-field-batch-code",
+                                    "Código lote *",
+                                    &self.intake_batch_code,
+                                    "LOT-2026-01",
+                                    ItemDetailFocusField::BatchCode,
                                     cx,
                                 ))
                                 .child(self.render_input(
-                                    "transfer-field-reason",
-                                    "Motivo",
-                                    &self.transfer_reason,
-                                    "Reposición estantería",
-                                    ItemDetailFocusField::TransferReason,
+                                    p,
+                                    "intake-field-expires-at",
+                                    "Caducidad (AAAA-MM-DD) *",
+                                    &self.intake_expires_at,
+                                    "2027-06-30",
+                                    ItemDetailFocusField::BatchExpiresAt,
                                     cx,
                                 ))
-                                .child(
-                                    div()
-                                        .id("btn-submit-transfer")
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(p.border_active)
-                                        .bg(p.accent_bg)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.accent_fg)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_transfer(window, cx);
-                                        }))
-                                        .child("⇄ Confirmar traslado"),
-                                ),
+                                .child(self.render_input(
+                                    p,
+                                    "intake-field-qty",
+                                    "Cantidad *",
+                                    &self.intake_qty,
+                                    "1",
+                                    ItemDetailFocusField::BatchQty,
+                                    cx,
+                                ))
+                                .child(render_button(
+                                    p,
+                                    "btn-submit-batch-intake",
+                                    None,
+                                    "Ingresar lote con vencimiento",
+                                    Some(IconName::Plus),
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_batch_intake(window, cx);
+                                    }),
+                                )),
                         )
-                    }),
-            )
-            // Compact «Ingresar lote con vencimiento» & FEFO batches for ExpirableConsumable
-            .when(is_expirable, |el| {
-                el.child(
-                    div()
-                        .id("fefo-batches-section")
-                        .debug_selector(|| "fefo-batches-section".to_string())
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .bg(p.surface_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("◷ Lotes FEFO e «Ingresar lote con vencimiento»"),
-                        )
-                        .when(can_use, |sec| {
-                            sec.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(self.render_input(
-                                        "intake-field-batch-code",
-                                        "Código lote *",
-                                        &self.intake_batch_code,
-                                        "LOT-2026-01",
-                                        ItemDetailFocusField::BatchCode,
-                                        cx,
-                                    ))
-                                    .child(self.render_input(
-                                        "intake-field-expires-at",
-                                        "Caducidad (YYYY-MM-DD) *",
-                                        &self.intake_expires_at,
-                                        "2027-06-30",
-                                        ItemDetailFocusField::BatchExpiresAt,
-                                        cx,
-                                    ))
-                                    .child(self.render_input(
-                                        "intake-field-qty",
-                                        "Cantidad *",
-                                        &self.intake_qty,
-                                        "1",
-                                        ItemDetailFocusField::BatchQty,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .id("btn-submit-batch-intake")
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_3()
-                                            .rounded_md()
-                                            .border_1()
-                                            .border_color(p.border_active)
-                                            .bg(p.accent_bg)
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.accent_fg)
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.submit_batch_intake(window, cx);
-                                            }))
-                                            .child("+ Ingresar lote con vencimiento"),
-                                    ),
-                            )
-                        })
-                        .when(can_manage, |sec| {
-                            sec.child(self.render_input(
-                                "batch-quarantine-reason",
-                                "Motivo para cuarentena",
-                                &self.quarantine_reason,
-                                "Obligatorio al poner en cuarentena",
-                                ItemDetailFocusField::QuarantineReason,
-                                cx,
-                            ))
-                        })
-                        .child(batches_box),
-                )
+                    })
+                    .when(can_manage, |sec| {
+                        sec.child(self.render_input(
+                            p,
+                            "batch-quarantine-reason",
+                            "Motivo para cuarentena",
+                            &self.quarantine_reason,
+                            "Obligatorio al poner en cuarentena",
+                            ItemDetailFocusField::QuarantineReason,
+                            cx,
+                        ))
+                    })
+                    .child(batches_table)
+                    .into_any_element();
+
+                el.child(render_section_panel(
+                    p,
+                    "fefo-batches-section",
+                    Some("fefo-batches-section".to_string()),
+                    "Lotes FEFO e ingreso con vencimiento",
+                    Some("Orden automático por fecha de caducidad más próxima.".into()),
+                    None,
+                    fefo_body,
+                ))
             })
-            // RFID & Kardex
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(format!(
-                                "Historial Kardex ({}) · RFID vinculados ({})",
-                                data.movements.len(),
-                                data.rfid_tags.len()
-                            )),
-                    )
-                    .child(kardex_box),
-            )
+            .child(render_section_panel_flush(
+                p,
+                "detail-kardex-section",
+                None,
+                format!(
+                    "Historial Kardex ({}) · RFID vinculados ({})",
+                    data.movements.len(),
+                    data.rfid_tags.len()
+                ),
+                Some("Registro histórico inmutable de entradas, salidas y traslados.".into()),
+                None,
+                kardex_table.into_any_element(),
+            ))
     }
 }
 

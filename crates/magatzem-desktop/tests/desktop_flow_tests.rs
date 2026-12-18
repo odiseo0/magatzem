@@ -17,9 +17,9 @@ use magatzem_storage::{
     WorkspaceContextProjection,
 };
 use magatzem_ui::{
-    AdminTab, AppSection, CatalogFocusField, CatalogTab, CycleCountFocusField, IncidentFocusField,
-    IncidentKindVm, IncidentStatusVm, ItemDetailFocusField, RestockOrderStatusVm,
-    StarterTemplateProfileVm,
+    AdminTab, AlertFilter, AppSection, AppTheme, CatalogFocusField, CatalogTab,
+    CycleCountFocusField, IncidentFocusField, IncidentKindVm, IncidentStatusVm,
+    ItemDetailFocusField, RestockOrderStatusVm, StarterTemplateProfileVm, ThemeMode, active_theme,
 };
 use uuid::Uuid;
 
@@ -1434,4 +1434,158 @@ async fn t13_desktop_analytics_templates_admin_rbac_tokens_and_rfid(
     let pending = storage.list_outbox_pending().unwrap();
     assert!(pending.iter().any(|op| op.action == "RegisterRfidTag"));
     assert!(pending.iter().any(|op| op.action == "UpdateRfidTag"));
+}
+
+#[gpui::test]
+async fn desktop_sidebar_toggles_theme_and_collapse_cleanly(cx: &mut gpui::TestAppContext) {
+    let temp = TempDbFile::new("sidebar-theme-collapse");
+    let db_path = temp.path().to_path_buf();
+
+    cx.update(|app| {
+        app.set_global(AppTheme::default());
+    });
+
+    let window = cx
+        .update({
+            let db_path = db_path.clone();
+            move |cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    cx.new(|cx| DesktopRootView::from_db_path(db_path.clone(), window, cx))
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let root = window.root(&mut cx).unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if root.read_with(&cx, |r, app| !r.dashboard().read(app).data().rows.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(!root.read_with(&cx, |r, _| r.is_sidebar_collapsed()));
+    assert_eq!(cx.read(active_theme), ThemeMode::Light);
+
+    let theme_btn = cx.debug_bounds("sidebar-theme-toggle").unwrap().center();
+    cx.simulate_click(theme_btn, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(cx.read(active_theme), ThemeMode::Dark);
+
+    let collapse_btn = cx.debug_bounds("sidebar-collapse-toggle").unwrap().center();
+    cx.simulate_click(collapse_btn, Modifiers::none());
+    cx.run_until_parked();
+    assert!(root.read_with(&cx, |r, _| r.is_sidebar_collapsed()));
+
+    let expand_btn = cx.debug_bounds("sidebar-collapse-toggle").unwrap().center();
+    cx.simulate_click(expand_btn, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!root.read_with(&cx, |r, _| r.is_sidebar_collapsed()));
+}
+
+#[gpui::test]
+async fn desktop_review_section_avoids_toggle_trap_and_resets_filter_on_dashboard_return(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("review-nav-guard");
+    let db_path = temp.path().to_path_buf();
+    let date = local_civil_date();
+
+    {
+        let service = DesktopAppService::open(&db_path, date).unwrap();
+        let initial = service.load_dashboard(date).unwrap();
+        let gloves = initial.rows.first().unwrap().clone();
+        drop(service);
+
+        let mut storage = Storage::open(&db_path).unwrap();
+        let ws_id = storage.active_workspace_id().unwrap().unwrap();
+        let enqueued = storage
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ws_id,
+                item_id: gloves.item_id,
+                location_id: gloves.location_id.unwrap(),
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -1,
+                batch_id: None,
+                reason: None,
+                depends_on: Vec::new(),
+            })
+            .unwrap();
+        storage
+            .apply_sync_receipt(
+                enqueued.operation_id,
+                SyncReceiptResolution::Conflict {
+                    error_code: ApiErrorCode::InsufficientStock,
+                    error_message: Some("Stock insuficiente en servidor".to_string()),
+                },
+            )
+            .unwrap();
+    }
+
+    let window = cx
+        .update({
+            let db_path = db_path.clone();
+            move |cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    cx.new(|cx| DesktopRootView::from_db_path(db_path.clone(), window, cx))
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let root = window.root(&mut cx).unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if root.read_with(&cx, |r, app| {
+            let d = r.dashboard().read(app).data();
+            !d.rows.is_empty() && d.effective_pending_review_count() > 0
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Review, window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, app| {
+        assert_eq!(r.active_section(), AppSection::Review);
+        assert_eq!(
+            r.dashboard().read(app).filters().alert_filter,
+            AlertFilter::PendingReview
+        );
+    });
+
+    // Clicking "Por revisar" a second time must keep Review highlighted (no toggle-trap).
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Review, window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, app| {
+        assert_eq!(r.active_section(), AppSection::Review);
+        assert_eq!(
+            r.dashboard().read(app).filters().alert_filter,
+            AlertFilter::PendingReview
+        );
+    });
+
+    // Returning to Tablero must clear PendingReview back to All.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Dashboard, window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, app| {
+        assert_eq!(r.active_section(), AppSection::Dashboard);
+        assert_eq!(
+            r.dashboard().read(app).filters().alert_filter,
+            AlertFilter::All
+        );
+    });
 }

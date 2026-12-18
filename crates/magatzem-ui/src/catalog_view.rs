@@ -11,7 +11,15 @@ use magatzem_core::{
 };
 use uuid::Uuid;
 
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::components::{
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
+    render_empty_state, render_feedback_banner, render_filter_chip, render_page_header,
+    render_section_panel, render_segmented_tab, render_status_badge, render_table_header,
+    render_table_shell, render_tech_tag, render_text_field,
+};
+use crate::fonts::FONT_UI;
+use crate::icons::IconName;
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, active_palette, tabular_nums};
 
 /// Sub-tabs inside [`CatalogView`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -275,7 +283,6 @@ struct SupplierDraft {
 /// Adaptive Catalog, Locations, Multi-UOM, and Suppliers workspace view built with `laws-of-ux`.
 pub struct CatalogView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: CatalogData,
     active_tab: CatalogTab,
     focus_field: CatalogFocusField,
@@ -295,7 +302,6 @@ impl CatalogView {
     pub fn new(data: CatalogData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             active_tab: CatalogTab::Items,
             focus_field: CatalogFocusField::None,
@@ -647,12 +653,12 @@ impl CatalogView {
             None
         } else {
             let Ok(days) = self.supplier_draft.avg_lead_time_days.trim().parse::<i32>() else {
-                self.feedback = Some("Lead time debe ser un entero >= 0.".into());
+                self.feedback = Some("El plazo de entrega debe ser un entero >= 0.".into());
                 cx.notify();
                 return false;
             };
             if days < 0 {
-                self.feedback = Some("Lead time debe ser >= 0 días.".into());
+                self.feedback = Some("El plazo de entrega debe ser >= 0 días.".into());
                 cx.notify();
                 return false;
             }
@@ -769,8 +775,10 @@ impl CatalogView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_field_box(
         &self,
+        p: WarehousePalette,
         id: &'static str,
         label: &'static str,
         value: &str,
@@ -778,72 +786,44 @@ impl CatalogView {
         target: CatalogFocusField,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette;
         let active = self.focus_field == target;
-        let display = if value.is_empty() { placeholder } else { value };
-        div()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .min_h(px(QUICK_ACTION_MIN_PX))
-            .px_2p5()
-            .py_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(if active { p.border_active } else { p.border_subtle })
-            .bg(p.elevated_bg)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| {
+        render_text_field(
+            p,
+            id,
+            Some(id.to_string()),
+            label,
+            value,
+            placeholder,
+            active,
+            None,
+            cx.listener(move |this, _, window, cx| {
                 this.set_focus_field(target, cx);
                 this.focus_handle.focus(window, cx);
-            }))
-            .flex()
-            .flex_col()
-            .child(div().text_xs().text_color(p.text_muted).child(label))
-            .child(
-                div()
-                    .text_xs()
-                    .font_features(tabular_nums())
-                    .text_color(if value.is_empty() {
-                        p.text_muted
-                    } else {
-                        p.text_primary
-                    })
-                    .child(display.to_string()),
-            )
+            }),
+        )
     }
 
-    fn render_items_tab(&self, can_manage: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let mut form = div()
-            .id("catalog-item-form")
-            .debug_selector(|| "catalog-item-form".to_string())
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface_bg)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child(if self.item_draft.editing_id.is_some() {
-                        "✎ Editar artículo"
-                    } else {
-                        "+ Nuevo artículo"
-                    }),
-            );
+    fn render_items_tab(
+        &self,
+        p: WarehousePalette,
+        can_manage: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let form_title = if self.item_draft.editing_id.is_some() {
+            "Editar artículo"
+        } else {
+            "Nuevo artículo"
+        };
 
-        if !can_manage {
-            form = form.child(
-                div()
-                    .text_xs()
-                    .text_color(p.warning_fg)
-                    .child("▲ Modo solo lectura (requiere permiso inventory_manage para modificar catálogo)."),
-            );
+        let form_body = if !can_manage {
+            render_banner(
+                p,
+                None,
+                BannerTone::Warning,
+                IconName::ShieldWarning,
+                "Modo solo lectura (requiere permiso inventory_manage para modificar catálogo).",
+            )
+            .into_any_element()
         } else {
             // Kind selector chips driving progressive disclosure.
             let mut kind_row = div().flex().flex_wrap().items_center().gap_2();
@@ -857,29 +837,22 @@ impl CatalogView {
                 (ItemKind::ReusableAsset, "kind-asset", "Activo reutilizable"),
             ] {
                 let active = self.item_draft.item_kind == kind;
-                kind_row = kind_row.child(
-                    div()
-                        .id(slug)
-                        .debug_selector(move || slug.to_string())
-                        .min_h(px(QUICK_ACTION_MIN_PX))
-                        .px_2p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if active { p.border_active } else { p.border_subtle })
-                        .bg(if active { p.accent_bg } else { p.elevated_bg })
-                        .text_xs()
-                        .text_color(if active { p.accent_fg } else { p.text_primary })
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_item_kind(kind, cx);
-                        }))
-                        .child(label),
-                );
+                kind_row = kind_row.child(render_filter_chip(
+                    p,
+                    slug,
+                    Some(slug.to_string()),
+                    label,
+                    active,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_item_kind(kind, cx);
+                    }),
+                ));
             }
 
-            form = form
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
                 .child(kind_row)
                 .child(
                     div()
@@ -887,6 +860,7 @@ impl CatalogView {
                         .flex_wrap()
                         .gap_2()
                         .child(self.render_field_box(
+                            p,
                             "item-field-name",
                             "Nombre *",
                             &self.item_draft.name,
@@ -895,6 +869,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "item-field-sku",
                             "SKU",
                             &self.item_draft.sku,
@@ -903,6 +878,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "item-field-barcode",
                             "Código barras",
                             &self.item_draft.barcode,
@@ -911,6 +887,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "item-field-category",
                             "Categoría *",
                             &self.item_draft.category,
@@ -919,6 +896,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "item-field-min",
                             "Mínimo",
                             &self.item_draft.min_stock,
@@ -927,6 +905,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "item-field-par",
                             "Par",
                             &self.item_draft.par_level,
@@ -938,18 +917,13 @@ impl CatalogView {
                 .when(
                     self.item_draft.item_kind == ItemKind::ExpirableConsumable,
                     |el| {
-                        el.child(
-                            div()
-                                .id("fefo-expiry-hint")
-                                .debug_selector(|| "fefo-expiry-hint".to_string())
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .bg(p.warning_bg)
-                                .text_xs()
-                                .text_color(p.warning_fg)
-                                .child("◷ Regla FEFO activa: todo ingreso positivo exigirá código de lote y fecha de caducidad."),
-                        )
+                        el.child(render_banner(
+                            p,
+                            Some("fefo-expiry-hint".to_string()),
+                            BannerTone::Warning,
+                            IconName::Clock,
+                            "Regla FEFO activa: todo ingreso positivo exigirá código de lote y fecha de caducidad.",
+                        ))
                     },
                 )
                 .when(self.item_draft.item_kind == ItemKind::ReusableAsset, |el| {
@@ -961,14 +935,16 @@ impl CatalogView {
                             .flex_wrap()
                             .gap_2()
                             .child(self.render_field_box(
+                                p,
                                 "item-field-maint-date",
-                                "Próx. mantenimiento (YYYY-MM-DD)",
+                                "Próx. mantenimiento (AAAA-MM-DD)",
                                 &self.item_draft.next_maintenance_date,
                                 "2027-06-01",
                                 CatalogFocusField::ItemMaintenanceDate,
                                 cx,
                             ))
                             .child(self.render_field_box(
+                                p,
                                 "item-field-maint-notes",
                                 "Notas mantenimiento",
                                 &self.item_draft.maintenance_notes,
@@ -983,9 +959,10 @@ impl CatalogView {
                     div()
                         .flex()
                         .flex_wrap()
-                        .items_center()
+                        .items_end()
                         .gap_2()
                         .child(self.render_field_box(
+                            p,
                             "uom-field-code",
                             "UOM Código",
                             &self.item_draft.uom_code,
@@ -994,6 +971,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "uom-field-label",
                             "Etiqueta UOM",
                             &self.item_draft.uom_label,
@@ -1002,6 +980,7 @@ impl CatalogView {
                             cx,
                         ))
                         .child(self.render_field_box(
+                            p,
                             "uom-field-factor",
                             "Factor base",
                             &self.item_draft.uom_factor,
@@ -1009,44 +988,30 @@ impl CatalogView {
                             CatalogFocusField::UomFactor,
                             cx,
                         ))
-                        .child(
-                            div()
-                                .id("btn-add-uom")
-                                .debug_selector(|| "btn-add-uom".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .bg(p.elevated_bg)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .flex()
-                                .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.add_draft_uom(cx);
-                                }))
-                                .child("+ Añadir UOM"),
-                        ),
+                        .child(render_button(
+                            p,
+                            "btn-add-uom",
+                            Some("btn-add-uom".to_string()),
+                            "Añadir UOM",
+                            Some(IconName::Plus),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.add_draft_uom(cx);
+                            }),
+                        )),
                 )
                 .when(!self.item_draft.uoms.is_empty(), |el| {
                     let mut uom_list = div().flex().flex_wrap().gap_1p5();
                     for uom in &self.item_draft.uoms {
-                        uom_list = uom_list.child(
-                            div()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(p.elevated_bg)
-                                .font_features(tabular_nums())
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .child(format!(
-                                    "{} · {} (×{})",
-                                    uom.uom_code, uom.uom_label, uom.factor_to_base
-                                )),
-                        );
+                        uom_list = uom_list.child(render_tech_tag(
+                            p,
+                            format!(
+                                "{} · {} (×{})",
+                                uom.uom_code, uom.uom_label, uom.factor_to_base
+                            ),
+                        ));
                     }
                     el.child(uom_list)
                 })
@@ -1055,338 +1020,457 @@ impl CatalogView {
                         .flex()
                         .flex_wrap()
                         .items_center()
+                        .justify_between()
                         .gap_2()
+                        .child(render_button(
+                            p,
+                            "btn-pick-item-photo",
+                            Some("btn-pick-item-photo".to_string()),
+                            self.item_draft
+                                .photo_label
+                                .clone()
+                                .unwrap_or_else(|| "Adjuntar foto".to_string()),
+                            Some(IconName::Camera),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                if let Some(handler) = this.on_pick_photo.clone() {
+                                    handler(window, cx);
+                                }
+                            }),
+                        ))
                         .child(
                             div()
-                                .id("btn-pick-item-photo")
-                                .debug_selector(|| "btn-pick-item-photo".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border_subtle)
-                                .bg(p.elevated_bg)
-                                .text_xs()
-                                .text_color(p.text_primary)
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if let Some(handler) = this.on_pick_photo.clone() {
-                                        handler(window, cx);
-                                    }
-                                }))
+                                .gap_2()
+                                .when(self.item_draft.editing_id.is_some(), |acts| {
+                                    acts.child(render_button(
+                                        p,
+                                        "btn-cancel-item-edit",
+                                        None,
+                                        "Cancelar edición",
+                                        Some(IconName::X),
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Md,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.item_draft = ItemDraft::default();
+                                            this.feedback = None;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                })
+                                .child(render_button(
+                                    p,
+                                    "btn-save-item",
+                                    Some("btn-save-item".to_string()),
+                                    "Guardar artículo",
+                                    Some(IconName::Check),
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Md,
+                                    false,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.submit_item(window, cx);
+                                    }),
+                                )),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let form = render_section_panel(
+            p,
+            "catalog-item-form",
+            Some("catalog-item-form".to_string()),
+            form_title,
+            Some("Los campos de caducidad FEFO y mantenimiento se muestran según el tipo.".into()),
+            None,
+            form_body,
+        );
+
+        let mut table = render_table_shell(p, "catalog-items-table").child(render_table_header(
+            p,
+            "ARTÍCULO · SKU · CATEGORÍA",
+            "TIPO · ACCIONES",
+        ));
+
+        if self.data.items.is_empty() {
+            table = table.child(render_empty_state(
+                p,
+                IconName::Package,
+                "Sin artículos en el catálogo",
+                Some("Registra tu primer SKU arriba para empezar a operar.".into()),
+            ));
+        } else {
+            let total = self.data.items.len();
+            for (idx, item) in self.data.items.iter().enumerate() {
+                let item_id = item.id;
+                let open_id = format!("catalog-open-item-{item_id}");
+                let edit_id = format!("catalog-edit-item-{item_id}");
+                let (kind_tone, kind_icon, kind_label) = match item.item_kind {
+                    ItemKind::Consumable => (StatusTone::Neutral, IconName::Cube, "Consumible"),
+                    ItemKind::ExpirableConsumable => {
+                        (StatusTone::Warning, IconName::Clock, "Caducable")
+                    }
+                    ItemKind::ReusableAsset => (StatusTone::Accent, IconName::Wrench, "Activo"),
+                };
+                table = table.child(
+                    div()
+                        .id(ElementId::Name(format!("cat-item-{item_id}").into()))
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
                                 .child(
-                                    self.item_draft
-                                        .photo_label
-                                        .clone()
-                                        .unwrap_or_else(|| "📷 Adjuntar foto".to_string()),
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(item.name.clone()),
+                                        )
+                                        .child(render_status_badge(
+                                            p, kind_tone, kind_icon, kind_label,
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "{} · {} · UOMs: {}",
+                                            item.sku.as_deref().unwrap_or("Sin SKU"),
+                                            item.category,
+                                            item.uoms.len()
+                                        )),
                                 ),
                         )
                         .child(
                             div()
-                                .id("btn-save-item")
-                                .debug_selector(|| "btn-save-item".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(p.border_active)
-                                .bg(p.accent_bg)
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.accent_fg)
                                 .flex()
                                 .items_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_item(window, cx);
-                                }))
-                                .child("✓ Guardar artículo"),
-                        ),
-                );
-        }
-
-        let mut list = div().flex().flex_col().gap_2();
-        for item in &self.data.items {
-            let item_id = item.id;
-            let open_id = format!("catalog-open-item-{item_id}");
-            let edit_id = format!("catalog-edit-item-{item_id}");
-            let kind_label = match item.item_kind {
-                ItemKind::Consumable => "▪ Consumible",
-                ItemKind::ExpirableConsumable => "◷ Caducable",
-                ItemKind::ReusableAsset => "⚙ Activo",
-            };
-            list = list.child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(item.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{} · {} · {} · UOMs: {}",
-                                        item.sku.as_deref().unwrap_or("Sin SKU"),
-                                        kind_label,
-                                        item.category,
-                                        item.uoms.len()
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .when(can_manage, |acts| {
-                                acts.child(
-                                    div()
-                                        .id(ElementId::Name(edit_id.into()))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_2p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(p.border_subtle)
-                                        .bg(p.elevated_bg)
-                                        .text_xs()
-                                        .text_color(p.text_primary)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                .gap_2()
+                                .when(can_manage, |acts| {
+                                    acts.child(render_button(
+                                        p,
+                                        ElementId::Name(edit_id.into()),
+                                        None,
+                                        "Editar",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
                                             this.edit_item(item_id, cx);
-                                        }))
-                                        .child("Editar"),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id(ElementId::Name(open_id.into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2p5()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.elevated_bg)
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        }),
+                                    ))
+                                })
+                                .child(render_button(
+                                    p,
+                                    ElementId::Name(open_id.into()),
+                                    None,
+                                    "Ficha",
+                                    Some(IconName::ArrowRight),
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Sm,
+                                    false,
+                                    cx.listener(move |this, _, window, cx| {
                                         if let Some(handler) = this.on_open_item.clone() {
                                             handler(item_id, window, cx);
                                         }
-                                    }))
-                                    .child("Ficha →"),
-                            ),
-                    ),
-            );
+                                    }),
+                                )),
+                        ),
+                );
+            }
         }
 
-        div().flex().flex_col().gap_3().child(form).child(list)
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(form)
+            .child(table)
     }
 
-    fn render_locations_tab(&self, can_manage: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let mut container = div().flex().flex_col().gap_3();
+    fn render_locations_tab(
+        &self,
+        p: WarehousePalette,
+        can_manage: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut container = div().flex_shrink_0().flex().flex_col().gap_3();
         if can_manage {
-            container = container.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_field_box(
-                        "loc-field-name",
-                        "Nombre ubicación *",
-                        &self.location_draft.name,
-                        "Pasillo C",
-                        CatalogFocusField::LocationName,
-                        cx,
-                    ))
-                    .child(self.render_field_box(
-                        "loc-field-code",
-                        "Código *",
-                        &self.location_draft.code,
-                        "PAS-C",
-                        CatalogFocusField::LocationCode,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("btn-save-location")
-                            .debug_selector(|| "btn-save-location".to_string())
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border_active)
-                            .bg(p.accent_bg)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.accent_fg)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_location(window, cx);
-                            }))
-                            .child("✓ Guardar ubicación"),
-                    ),
-            );
+            let form_body = div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.render_field_box(
+                    p,
+                    "loc-field-name",
+                    "Nombre ubicación *",
+                    &self.location_draft.name,
+                    "Pasillo C",
+                    CatalogFocusField::LocationName,
+                    cx,
+                ))
+                .child(self.render_field_box(
+                    p,
+                    "loc-field-code",
+                    "Código *",
+                    &self.location_draft.code,
+                    "PAS-C",
+                    CatalogFocusField::LocationCode,
+                    cx,
+                ))
+                .child(render_button(
+                    p,
+                    "btn-save-location",
+                    Some("btn-save-location".to_string()),
+                    "Guardar ubicación",
+                    Some(IconName::Check),
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.submit_location(window, cx);
+                    }),
+                ))
+                .into_any_element();
+
+            container = container.child(render_section_panel(
+                p,
+                "catalog-location-form",
+                None,
+                "Nueva ubicación",
+                None,
+                None,
+                form_body,
+            ));
         }
-        for loc in &self.data.locations {
-            container = container.child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.text_primary)
-                            .child(format!("{} ({})", loc.name, loc.code)),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_nums())
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "{} · v{}",
-                                location_role_label(loc.location_role),
-                                loc.version
-                            )),
-                    ),
-            );
+
+        let mut table = render_table_shell(p, "catalog-locations-table").child(render_table_header(
+            p,
+            "UBICACIÓN · CÓDIGO",
+            "ROL · VERSIÓN",
+        ));
+
+        if self.data.locations.is_empty() {
+            table = table.child(render_empty_state(
+                p,
+                IconName::MapPin,
+                "Sin ubicaciones registradas",
+                None,
+            ));
+        } else {
+            let total = self.data.locations.len();
+            for (idx, loc) in self.data.locations.iter().enumerate() {
+                table = table.child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(loc.name.clone()),
+                                )
+                                .child(render_tech_tag(p, loc.code.clone())),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_muted)
+                                .child(format!(
+                                    "{} · v{}",
+                                    location_role_label(loc.location_role),
+                                    loc.version
+                                )),
+                        ),
+                );
+            }
         }
-        container
+        container.child(table)
     }
 
-    fn render_suppliers_tab(&self, can_manage: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let mut container = div().flex().flex_col().gap_3();
+    fn render_suppliers_tab(
+        &self,
+        p: WarehousePalette,
+        can_manage: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut container = div().flex_shrink_0().flex().flex_col().gap_3();
         if can_manage {
-            container = container.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(self.render_field_box(
-                        "sup-field-name",
-                        "Proveedor *",
-                        &self.supplier_draft.name,
-                        "Distribuidora Central",
-                        CatalogFocusField::SupplierName,
-                        cx,
-                    ))
-                    .child(self.render_field_box(
-                        "sup-field-phone",
-                        "Teléfono WhatsApp",
-                        &self.supplier_draft.phone,
-                        "600112233",
-                        CatalogFocusField::SupplierPhone,
-                        cx,
-                    ))
-                    .child(self.render_field_box(
-                        "sup-field-lead",
-                        "Lead time (días)",
-                        &self.supplier_draft.avg_lead_time_days,
-                        "3",
-                        CatalogFocusField::SupplierLeadTime,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .id("btn-save-supplier")
-                            .debug_selector(|| "btn-save-supplier".to_string())
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border_active)
-                            .bg(p.accent_bg)
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.accent_fg)
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.submit_supplier(window, cx);
-                            }))
-                            .child("✓ Guardar proveedor"),
-                    ),
-            );
+            let form_body = div()
+                .flex()
+                .flex_wrap()
+                .items_end()
+                .gap_2()
+                .child(self.render_field_box(
+                    p,
+                    "sup-field-name",
+                    "Proveedor *",
+                    &self.supplier_draft.name,
+                    "Distribuidora Central",
+                    CatalogFocusField::SupplierName,
+                    cx,
+                ))
+                .child(self.render_field_box(
+                    p,
+                    "sup-field-phone",
+                    "Teléfono WhatsApp",
+                    &self.supplier_draft.phone,
+                    "600112233",
+                    CatalogFocusField::SupplierPhone,
+                    cx,
+                ))
+                .child(self.render_field_box(
+                    p,
+                    "sup-field-lead",
+                    "Plazo entrega (días)",
+                    &self.supplier_draft.avg_lead_time_days,
+                    "3",
+                    CatalogFocusField::SupplierLeadTime,
+                    cx,
+                ))
+                .child(render_button(
+                    p,
+                    "btn-save-supplier",
+                    Some("btn-save-supplier".to_string()),
+                    "Guardar proveedor",
+                    Some(IconName::Check),
+                    ButtonVariant::Primary,
+                    ButtonSize::Sm,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.submit_supplier(window, cx);
+                    }),
+                ))
+                .into_any_element();
+
+            container = container.child(render_section_panel(
+                p,
+                "catalog-supplier-form",
+                None,
+                "Nuevo proveedor",
+                None,
+                None,
+                form_body,
+            ));
         }
-        for sup in &self.data.suppliers {
-            container = container.child(
-                div()
-                    .p_2p5()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.text_primary)
-                            .child(sup.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_features(tabular_nums())
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "{} {} · Lead: {}",
-                                sup.phone_code.as_deref().unwrap_or(""),
-                                sup.phone.as_deref().unwrap_or("Sin teléfono"),
-                                sup.avg_lead_time_days
-                                    .map_or_else(|| "—".to_string(), |d| format!("{d} d"))
-                            )),
-                    ),
-            );
+
+        let mut table = render_table_shell(p, "catalog-suppliers-table").child(render_table_header(
+            p,
+            "PROVEEDOR",
+            "WHATSAPP · PLAZO ENTREGA",
+        ));
+
+        if self.data.suppliers.is_empty() {
+            table = table.child(render_empty_state(
+                p,
+                IconName::Buildings,
+                "Sin proveedores registrados",
+                None,
+            ));
+        } else {
+            let total = self.data.suppliers.len();
+            for (idx, sup) in self.data.suppliers.iter().enumerate() {
+                table = table.child(
+                    div()
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_BODY))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p.text_primary)
+                                .child(sup.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_muted)
+                                .child(format!(
+                                    "{} {} · Entrega: {}",
+                                    sup.phone_code.as_deref().unwrap_or(""),
+                                    sup.phone.as_deref().unwrap_or("Sin teléfono"),
+                                    sup.avg_lead_time_days
+                                        .map_or_else(|| "—".to_string(), |d| format!("{d} d"))
+                                )),
+                        ),
+                );
+            }
         }
-        container
+        container.child(table)
     }
 }
 
@@ -1398,43 +1482,33 @@ impl Focusable for CatalogView {
 
 impl Render for CatalogView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
         let can_manage = self.data.permissions.can_manage();
 
-        let mut tabs_row = div().flex().items_center().gap_2();
-        for (tab, slug, label) in [
-            (CatalogTab::Items, "cat-tab-items", "▤ Artículos"),
-            (CatalogTab::Locations, "cat-tab-locations", "⌖ Ubicaciones"),
-            (CatalogTab::Suppliers, "cat-tab-suppliers", "☎ Proveedores"),
+        let mut tabs_row = div().flex().flex_wrap().items_center().gap_2();
+        for (tab, slug, icon_name, label) in [
+            (CatalogTab::Items, "cat-tab-items", IconName::Package, "Artículos"),
+            (CatalogTab::Locations, "cat-tab-locations", IconName::MapPin, "Ubicaciones"),
+            (CatalogTab::Suppliers, "cat-tab-suppliers", IconName::Buildings, "Proveedores"),
         ] {
             let active = self.active_tab == tab;
-            tabs_row = tabs_row.child(
-                div()
-                    .id(slug)
-                    .debug_selector(move || slug.to_string())
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(if active { p.border_active } else { p.border_subtle })
-                    .bg(if active { p.accent_bg } else { p.elevated_bg })
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(if active { p.accent_fg } else { p.text_primary })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_active_tab(tab, cx);
-                    }))
-                    .child(label),
-            );
+            tabs_row = tabs_row.child(render_segmented_tab(
+                p,
+                slug,
+                Some(slug.to_string()),
+                label,
+                Some(icon_name),
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_active_tab(tab, cx);
+                }),
+            ));
         }
 
         let body = match self.active_tab {
-            CatalogTab::Items => self.render_items_tab(can_manage, cx).into_any_element(),
-            CatalogTab::Locations => self.render_locations_tab(can_manage, cx).into_any_element(),
-            CatalogTab::Suppliers => self.render_suppliers_tab(can_manage, cx).into_any_element(),
+            CatalogTab::Items => self.render_items_tab(p, can_manage, cx).into_any_element(),
+            CatalogTab::Locations => self.render_locations_tab(p, can_manage, cx).into_any_element(),
+            CatalogTab::Suppliers => self.render_suppliers_tab(p, can_manage, cx).into_any_element(),
         };
 
         div()
@@ -1446,23 +1520,18 @@ impl Render for CatalogView {
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
+            .font_family(FONT_UI)
             .text_color(p.text_primary)
-            .child(tabs_row)
+            .child(render_page_header(
+                p,
+                "Catálogo del Almacén",
+                Some("Artículos, ubicaciones físicas y proveedores con formularios adaptativos.".into()),
+                Some(tabs_row.into_any_element()),
+            ))
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.banner_border)
-                        .bg(p.banner_bg)
-                        .text_xs()
-                        .text_color(p.critical_fg)
-                        .child(format!("✕ {msg}")),
-                )
+                el.child(render_feedback_banner(p, None, msg))
             })
             .child(body)
     }

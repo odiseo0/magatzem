@@ -9,13 +9,14 @@ use gpui::{
 use gpui_platform::application;
 use magatzem_desktop::app_service::{DesktopSyncConfig, resolve_db_path};
 use magatzem_desktop::shell::DesktopRootView;
+use magatzem_ui::{AppTheme, register_embedded_fonts};
 
 fn default_window_size() -> Size<Pixels> {
-    size(px(1120.0), px(740.0))
+    size(px(1240.0), px(780.0))
 }
 
 fn minimum_window_size() -> Size<Pixels> {
-    size(px(760.0), px(520.0))
+    size(px(840.0), px(560.0))
 }
 
 fn main() {
@@ -25,6 +26,11 @@ fn main() {
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            if let Err(err) = register_embedded_fonts(cx) {
+                eprintln!("No se pudieron registrar las fuentes embebidas de Magatzem: {err:?}");
+            }
+            cx.set_global(AppTheme::default());
+
             let bounds = Bounds::centered(None, default_window_size(), cx);
             let db_path = db_path.clone();
             let sync_config_res = sync_config_res.clone();
@@ -63,7 +69,7 @@ mod tests {
     #[test]
     fn default_window_dimensions_fit_desktop_layout() {
         let s = default_window_size();
-        assert_eq!(s.width, px(1120.0));
-        assert_eq!(s.height, px(740.0));
+        assert_eq!(s.width, px(1240.0));
+        assert_eq!(s.height, px(780.0));
     }
 }

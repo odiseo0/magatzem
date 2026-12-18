@@ -10,8 +10,17 @@ use magatzem_core::{
 };
 use uuid::Uuid;
 
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
+    render_feedback_banner, render_filter_chip, render_page_header, render_status_badge,
+    render_table_header, render_table_shell, render_tech_tag, render_text_field,
+};
 use crate::dashboard::{HidKeyHandler, unit_label_es};
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::{IconName, icon};
+use crate::theme::{
+    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, active_palette, tabular_nums,
+};
 
 /// Explicit keyboard target preventing numeric row entry or reason typing from triggering HID scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -88,7 +97,6 @@ pub type OpenBatchIntakeFromCountHandler =
 /// Keyboard-first Cycle Count view (`Conteo Rápido` — Momento 2, 100% `Tab`/`Enter` + HID).
 pub struct CycleCountView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: CycleCountData,
     selected_index: usize,
     focus_field: CycleCountFocusField,
@@ -105,7 +113,6 @@ impl CycleCountView {
     pub fn new(data: CycleCountData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             selected_index: 0,
             focus_field: CycleCountFocusField::RowQty,
@@ -449,208 +456,263 @@ impl Focusable for CycleCountView {
 
 impl Render for CycleCountView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
 
-        let mut loc_pills = div().flex().flex_wrap().gap_2();
+        let mut loc_pills = div().flex_shrink_0().flex().flex_wrap().gap_2();
         for (loc_id, loc_name) in &self.data.locations {
             let selected = self.data.selected_location_id == Some(*loc_id);
             let id_str = format!("cc-loc-{loc_id}");
             let loc_val = *loc_id;
-            loc_pills = loc_pills.child(
-                div()
-                    .id(ElementId::Name(id_str.into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if selected {
-                        p.border_active
-                    } else {
-                        p.border_subtle
-                    })
-                    .bg(if selected {
-                        p.accent_bg
-                    } else {
-                        p.elevated_bg
-                    })
-                    .text_xs()
-                    .text_color(if selected {
-                        p.accent_fg
-                    } else {
-                        p.text_primary
-                    })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.feedback = None;
-                        if let Some(handler) = this.on_select_location.clone() {
-                            handler(loc_val, window, cx);
-                        }
-                    }))
-                    .child(loc_name.clone()),
-            );
+            loc_pills = loc_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(id_str.into()),
+                None,
+                loc_name.clone(),
+                selected,
+                cx.listener(move |this, _, window, cx| {
+                    this.feedback = None;
+                    if let Some(handler) = this.on_select_location.clone() {
+                        handler(loc_val, window, cx);
+                    }
+                }),
+            ));
         }
 
+        let confirmed_count = self.data.rows.iter().filter(|r| r.confirmed).count();
         let mut has_blocked_surplus = false;
-        let mut rows_box = div().flex().flex_col().gap_2();
-        for (idx, row) in self.data.rows.iter().enumerate() {
-            let active = idx == self.selected_index;
-            let parsed = row.counted_text.trim().parse::<u32>().ok();
-            let eval = parsed.and_then(|c| {
-                evaluate_cycle_count_line(row.item_kind, i64::from(row.system_qty), i64::from(c))
-                    .ok()
-            });
-            let (delta_icon, delta_txt, is_blocked, surplus_qty) = match eval {
-                Some(ev) if ev.requires_batch_intake() => {
-                    has_blocked_surplus = true;
-                    let sug = u32::try_from(ev.delta().max(1)).unwrap_or(1);
-                    (
-                        "▲",
-                        format!("+{} (Exige lote y caducidad)", ev.delta()),
-                        true,
-                        sug,
-                    )
-                }
-                Some(ev) if ev.delta() > 0 => ("+", format!("+{}", ev.delta()), false, 0),
-                Some(ev) if ev.delta() < 0 => ("-", format!("{}", ev.delta()), false, 0),
-                Some(_) => ("✓", "0 (Sin diferencia)".to_string(), false, 0),
-                None => ("!", "Cantidad inválida".to_string(), false, 0),
-            };
-            let item_id = row.item_id;
-            let loc_id = row.location_id;
-            let batch_btn_id = format!("cc-open-batch-{idx}");
-            let batch_sel = batch_btn_id.clone();
+        let mut table = render_table_shell(p, "cc-rows-table").child(render_table_header(
+            p,
+            "ARTÍCULO · SKU · ESTADO",
+            "SISTEMA · CONTEO · DELTA",
+        ));
 
-            rows_box = rows_box.child(
-                div()
-                    .id(ElementId::Name(format!("cc-row-{idx}").into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .p_2p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if active {
-                        p.border_active
-                    } else {
-                        p.border_subtle
-                    })
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_row(idx, cx);
-                        this.focus_handle.focus(window, cx);
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!(
-                                        "{} {}",
-                                        if row.confirmed { "✓" } else { "○" },
-                                        row.name
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "SKU: {} · Unidad: {}",
-                                        row.sku.as_deref().unwrap_or("—"),
-                                        unit_label_es(row.base_unit, row.system_qty)
-                                    )),
-                            ),
+        if self.data.rows.is_empty() {
+            table = table.child(render_empty_state(
+                p,
+                IconName::ClipboardText,
+                "Sin artículos en la ubicación seleccionada",
+                Some("Selecciona una ubicación arriba para iniciar el conteo rápido.".into()),
+            ));
+        } else {
+            let total = self.data.rows.len();
+            for (idx, row) in self.data.rows.iter().enumerate() {
+                let active = idx == self.selected_index;
+                let parsed = row.counted_text.trim().parse::<u32>().ok();
+                let eval = parsed.and_then(|c| {
+                    evaluate_cycle_count_line(
+                        row.item_kind,
+                        i64::from(row.system_qty),
+                        i64::from(c),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .font_features(tabular_nums())
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!("Sistema: {}", row.system_qty)),
-                            )
-                            .child(
-                                div()
-                                    .min_w(px(72.0))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(if active && self.focus_field == CycleCountFocusField::RowQty {
-                                        p.border_active
-                                    } else {
-                                        p.border_subtle
-                                    })
-                                    .bg(p.elevated_bg)
-                                    .text_sm()
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(row.counted_text.clone()),
-                            )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .bg(if is_blocked { p.critical_bg } else { p.elevated_bg })
-                                    .text_xs()
-                                    .text_color(if is_blocked {
-                                        p.critical_fg
-                                    } else {
-                                        p.text_primary
-                                    })
-                                    .child(format!("{delta_icon} Δ {delta_txt}")),
-                            )
-                            .when(is_blocked, |el| {
-                                el.child(
-                                    div()
-                                        .id(ElementId::Name(batch_btn_id.into()))
-                                        .debug_selector(move || batch_sel.clone())
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_sm()
-                                        .bg(p.warning_bg)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.warning_fg)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(handler) = this.on_open_batch_intake.clone()
-                                            {
-                                                handler(
-                                                    CycleCountBatchIntakeTarget {
-                                                        item_id,
-                                                        location_id: loc_id,
-                                                        suggested_qty: surplus_qty,
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child("+ Ingresar lote con vencimiento"),
-                                )
-                            }),
+                    .ok()
+                });
+                let (delta_tone, delta_icon, delta_txt, is_blocked, surplus_qty) = match eval {
+                    Some(ev) if ev.requires_batch_intake() => {
+                        has_blocked_surplus = true;
+                        let sug = u32::try_from(ev.delta().max(1)).unwrap_or(1);
+                        (
+                            StatusTone::Critical,
+                            IconName::Warning,
+                            format!("+{} (Exige lote y caducidad)", ev.delta()),
+                            true,
+                            sug,
+                        )
+                    }
+                    Some(ev) if ev.delta() > 0 => (
+                        StatusTone::Accent,
+                        IconName::Plus,
+                        format!("+{}", ev.delta()),
+                        false,
+                        0,
                     ),
-            );
+                    Some(ev) if ev.delta() < 0 => (
+                        StatusTone::Warning,
+                        IconName::Minus,
+                        format!("{}", ev.delta()),
+                        false,
+                        0,
+                    ),
+                    Some(_) => (
+                        StatusTone::Ok,
+                        IconName::CheckCircle,
+                        "0 (Sin diferencia)".to_string(),
+                        false,
+                        0,
+                    ),
+                    None => (
+                        StatusTone::Critical,
+                        IconName::XCircle,
+                        "Cantidad inválida".to_string(),
+                        false,
+                        0,
+                    ),
+                };
+                let item_id = row.item_id;
+                let loc_id = row.location_id;
+                let batch_btn_id = format!("cc-open-batch-{idx}");
+
+                table = table.child(
+                    div()
+                        .id(ElementId::Name(format!("cc-row-{idx}").into()))
+                        .flex_shrink_0()
+                        .min_h(px(QUICK_ACTION_MIN_PX))
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .bg(if active { p.elevated_bg } else { p.surface_bg })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .overflow_hidden()
+                        .flex()
+                        .items_stretch()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_row(idx, cx);
+                            this.focus_handle.focus(window, cx);
+                        }))
+                        .child(div().w(px(3.0)).flex_shrink_0().bg(if active {
+                            p.accent_bg
+                        } else if row.confirmed {
+                            p.ok_border
+                        } else {
+                            p.surface_bg
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .px_3()
+                                .py_2p5()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(icon(
+                                                    if row.confirmed {
+                                                        IconName::CheckCircle
+                                                    } else {
+                                                        IconName::Clock
+                                                    },
+                                                    16.0,
+                                                    if row.confirmed {
+                                                        p.ok_fg
+                                                    } else {
+                                                        p.text_muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .text_size(px(TYPE_BODY))
+                                                        .line_height(px(24.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(row.name.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_features(tabular_nums())
+                                                .text_size(px(TYPE_CAPTION))
+                                                .line_height(px(20.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "SKU: {} · Unidad: {}",
+                                                    row.sku.as_deref().unwrap_or("—"),
+                                                    unit_label_es(row.base_unit, row.system_qty)
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_3()
+                                        .font_features(tabular_nums())
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_CAPTION))
+                                                .line_height(px(20.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!("Sistema: {}", row.system_qty)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w(px(76.0))
+                                                .min_h(px(QUICK_ACTION_MIN_PX))
+                                                .px_2p5()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(
+                                                    if active
+                                                        && self.focus_field
+                                                            == CycleCountFocusField::RowQty
+                                                    {
+                                                        p.border_active
+                                                    } else {
+                                                        p.border_subtle
+                                                    },
+                                                )
+                                                .bg(p.surface_bg)
+                                                .font_family(FONT_DISPLAY)
+                                                .text_size(px(TYPE_SUBHEADING))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(p.text_primary)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(row.counted_text.clone()),
+                                        )
+                                        .child(render_status_badge(
+                                            p,
+                                            delta_tone,
+                                            delta_icon,
+                                            format!("Δ {delta_txt}"),
+                                        ))
+                                        .when(is_blocked, |el| {
+                                            el.child(render_button(
+                                                p,
+                                                ElementId::Name(batch_btn_id.clone().into()),
+                                                Some(batch_btn_id),
+                                                "Ingresar lote con vencimiento",
+                                                Some(IconName::Plus),
+                                                ButtonVariant::Secondary,
+                                                ButtonSize::Sm,
+                                                false,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    if let Some(handler) =
+                                                        this.on_open_batch_intake.clone()
+                                                    {
+                                                        handler(
+                                                            CycleCountBatchIntakeTarget {
+                                                                item_id,
+                                                                location_id: loc_id,
+                                                                suggested_qty: surplus_qty,
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                }),
+                                            ))
+                                        }),
+                                ),
+                        ),
+                );
+            }
         }
 
         div()
@@ -658,103 +720,63 @@ impl Render for CycleCountView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child("⌗ Conteo Rápido por ubicación"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child("Tab: siguiente fila · Enter: confirmar fila · Esc: modo escáner HID"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("cc-submit")
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_4()
-                            .rounded_md()
-                            .bg(if has_blocked_surplus {
-                                p.elevated_bg
-                            } else {
-                                p.accent_bg
-                            })
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(if has_blocked_surplus {
-                                p.text_muted
-                            } else {
-                                p.accent_fg
-                            })
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
+            .font_family(FONT_UI)
+            .child(render_page_header(
+                p,
+                "Conteo Rápido por ubicación",
+                Some("Tab: siguiente fila · Enter: confirmar fila · Esc: modo escáner HID".into()),
+                Some(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(render_tech_tag(
+                            p,
+                            format!("{confirmed_count} / {} confirmadas", self.data.rows.len()),
+                        ))
+                        .child(render_button(
+                            p,
+                            "cc-submit",
+                            None,
+                            "Confirmar conteo",
+                            Some(IconName::Check),
+                            ButtonVariant::Primary,
+                            ButtonSize::Md,
+                            has_blocked_surplus
+                                || !self.data.permissions.can_use()
+                                || self.data.rows.is_empty(),
+                            cx.listener(|this, _, window, cx| {
                                 this.submit_cycle_count(window, cx);
-                            }))
-                            .child("✓ Confirmar conteo"),
-                    ),
-            )
+                            }),
+                        ))
+                        .into_any_element(),
+                ),
+            ))
             .child(loc_pills)
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .id("cc-feedback")
-                        .debug_selector(|| "cc-feedback".to_string())
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(p.critical_bg)
-                        .text_xs()
-                        .text_color(p.critical_fg)
-                        .child(msg),
-                )
+                el.child(render_feedback_banner(p, Some("cc-feedback".to_string()), msg).id("cc-feedback"))
             })
-            .child(
-                div()
-                    .id("cc-reason-input")
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .py_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if self.focus_field == CycleCountFocusField::Reason {
-                        p.border_active
-                    } else {
-                        p.border_subtle
-                    })
-                    .bg(p.elevated_bg)
-                    .text_xs()
-                    .text_color(p.text_primary)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.set_focus_field(CycleCountFocusField::Reason, cx);
-                        this.focus_handle.focus(window, cx);
-                    }))
-                    .child(if self.reason.is_empty() {
-                        "Motivo opcional del conteo (clic para escribir)...".to_string()
-                    } else {
-                        format!("Motivo: {}", self.reason)
-                    }),
-            )
-            .child(rows_box)
+            .child(render_text_field(
+                p,
+                "cc-reason-input",
+                Some("cc-reason-input".to_string()),
+                "Motivo del conteo (opcional)",
+                &self.reason,
+                "Motivo opcional del conteo (clic para escribir)...",
+                self.focus_field == CycleCountFocusField::Reason,
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.set_focus_field(CycleCountFocusField::Reason, cx);
+                    this.focus_handle.focus(window, cx);
+                }),
+            ))
+            .child(table)
     }
 }

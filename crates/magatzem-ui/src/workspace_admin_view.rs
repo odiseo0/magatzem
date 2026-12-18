@@ -13,7 +13,15 @@ use magatzem_core::{
 };
 use uuid::Uuid;
 
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::components::{
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
+    render_empty_state, render_feedback_banner, render_filter_chip, render_page_header,
+    render_section_panel, render_segmented_tab, render_status_badge, render_table_header,
+    render_table_shell, render_tech_tag, render_text_field,
+};
+use crate::fonts::FONT_UI;
+use crate::icons::IconName;
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, active_palette, tabular_nums};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdminTab {
@@ -682,6 +690,13 @@ impl WorkspaceAdminView {
             self.trigger_lookup_epc(None, window, cx);
             return;
         }
+        if (event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform)
+            && !event.prefer_character_input
+        {
+            return;
+        }
         if let Some(ch) = event.keystroke.key_char.as_deref()
             && !ch.is_empty()
             && ch.chars().all(|c| !c.is_control())
@@ -706,32 +721,26 @@ impl WorkspaceAdminView {
         cx.notify();
     }
 
-    fn render_owner_guard(palette: WarehousePalette) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(ElementId::Name("admin-owner-only-denied".into()))
-            .debug_selector(|| "admin-owner-only-denied".to_string())
-            .p_4()
-            .rounded_md()
-            .bg(palette.banner_bg)
-            .border_1()
-            .border_color(palette.banner_border)
-            .text_sm()
-            .text_color(palette.critical_fg)
-            .child("🔒 Solo el propietario (Owner) del almacén puede administrar miembros o tokens de integración. Los roles Member e Integration no tienen acceso.")
+    fn render_owner_guard(p: WarehousePalette) -> gpui::Stateful<gpui::Div> {
+        render_banner(
+            p,
+            Some("admin-owner-only-denied".to_string()),
+            BannerTone::Critical,
+            IconName::ShieldWarning,
+            "Solo el propietario del almacén puede administrar miembros o tokens de integración. Los roles Operador e Integración no tienen acceso.",
+        )
+        .id(ElementId::Name("admin-owner-only-denied".into()))
     }
 
-    fn render_offline_guard(palette: WarehousePalette) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(ElementId::Name("admin-online-required-notice".into()))
-            .debug_selector(|| "admin-online-required-notice".to_string())
-            .p_3()
-            .rounded_md()
-            .bg(palette.warning_bg)
-            .border_1()
-            .border_color(palette.warning_fg)
-            .text_sm()
-            .text_color(palette.warning_fg)
-            .child("▲ Administración online-only: sin conexión con el servidor estas acciones quedan deshabilitadas.")
+    fn render_offline_guard(p: WarehousePalette) -> gpui::Stateful<gpui::Div> {
+        render_banner(
+            p,
+            Some("admin-online-required-notice".to_string()),
+            BannerTone::Warning,
+            IconName::WifiSlash,
+            "Solo con conexión: sin conexión con el servidor estas acciones quedan deshabilitadas.",
+        )
+        .id(ElementId::Name("admin-online-required-notice".into()))
     }
 }
 
@@ -743,297 +752,277 @@ impl Focusable for WorkspaceAdminView {
 
 impl Render for WorkspaceAdminView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = WarehousePalette::dark();
+        let p = active_palette(cx);
         let is_owner = self.is_owner();
         let is_online = self.data.is_online;
         let can_manage = self.data.permissions.can_manage();
 
         let tabs = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
-            .child(
-                div()
-                    .id(ElementId::Name("admin-tab-members".into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .bg(if self.active_tab == AdminTab::Members {
-                        palette.accent_bg
-                    } else {
-                        palette.elevated_bg
-                    })
-                    .text_xs()
-                    .text_color(if self.active_tab == AdminTab::Members {
-                        palette.accent_fg
-                    } else {
-                        palette.text_primary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(AdminTab::Members, cx);
-                    }))
-                    .child("👥 Miembros RBAC"),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name("admin-tab-tokens".into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .bg(if self.active_tab == AdminTab::Tokens {
-                        palette.accent_bg
-                    } else {
-                        palette.elevated_bg
-                    })
-                    .text_xs()
-                    .text_color(if self.active_tab == AdminTab::Tokens {
-                        palette.accent_fg
-                    } else {
-                        palette.text_primary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(AdminTab::Tokens, cx);
-                    }))
-                    .child("🔑 Tokens de integración"),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name("admin-tab-rfid".into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .bg(if self.active_tab == AdminTab::RfidTags {
-                        palette.accent_bg
-                    } else {
-                        palette.elevated_bg
-                    })
-                    .text_xs()
-                    .text_color(if self.active_tab == AdminTab::RfidTags {
-                        palette.accent_fg
-                    } else {
-                        palette.text_primary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_tab(AdminTab::RfidTags, cx);
-                    }))
-                    .child("📡 Etiquetas RFID"),
-            );
+            .child(render_segmented_tab(
+                p,
+                "admin-tab-members",
+                None,
+                "Miembros RBAC",
+                Some(IconName::Users),
+                self.active_tab == AdminTab::Members,
+                cx.listener(|this, _, _, cx| {
+                    this.select_tab(AdminTab::Members, cx);
+                }),
+            ))
+            .child(render_segmented_tab(
+                p,
+                "admin-tab-tokens",
+                None,
+                "Tokens de integración",
+                Some(IconName::Key),
+                self.active_tab == AdminTab::Tokens,
+                cx.listener(|this, _, _, cx| {
+                    this.select_tab(AdminTab::Tokens, cx);
+                }),
+            ))
+            .child(render_segmented_tab(
+                p,
+                "admin-tab-rfid",
+                None,
+                "Etiquetas RFID",
+                Some(IconName::Broadcast),
+                self.active_tab == AdminTab::RfidTags,
+                cx.listener(|this, _, _, cx| {
+                    this.select_tab(AdminTab::RfidTags, cx);
+                }),
+            ));
 
         let body = match self.active_tab {
             AdminTab::Members => {
                 if !is_owner {
-                    Self::render_owner_guard(palette).into_any_element()
+                    Self::render_owner_guard(p).into_any_element()
                 } else {
-                    let mut panel = div().flex().flex_col().gap_3();
+                    let mut panel = div().flex_shrink_0().flex().flex_col().gap_3();
                     if !is_online {
-                        panel = panel.child(Self::render_offline_guard(palette));
+                        panel = panel.child(Self::render_offline_guard(p));
                     } else {
                         panel = panel.child(
-                            div().flex().child(
-                                div()
-                                    .id(ElementId::Name("admin-refresh-members".into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .flex()
-                                    .items_center()
-                                    .rounded_md()
-                                    .bg(palette.accent_bg)
-                                    .text_xs()
-                                    .text_color(palette.accent_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Some(cb) = &this.on_load_members {
-                                            cb(window, cx);
-                                        }
-                                    }))
-                                    .child("↻ Cargar miembros"),
-                            ),
+                            div().flex().child(render_button(
+                                p,
+                                "admin-refresh-members",
+                                None,
+                                "Actualizar miembros",
+                                Some(IconName::ArrowsClockwise),
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    if let Some(cb) = &this.on_load_members {
+                                        cb(window, cx);
+                                    }
+                                }),
+                            )),
                         );
                     }
 
-                    for (idx, member) in self.data.members.iter().enumerate() {
-                        let uid = member.user_id;
-                        let perms = member.permissions;
-                        let role_label = match member.role {
-                            WorkspaceRole::Owner => "Propietario",
-                            WorkspaceRole::Member => "Miembro",
-                            WorkspaceRole::Integration => "Integración",
-                        };
-                        let mut row = div()
-                            .id(ElementId::Name(format!("admin-member-row-{idx}").into()))
-                            .p_3()
-                            .rounded_md()
-                            .bg(palette.surface_bg)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(
-                                        div().text_sm().text_color(palette.text_primary).child(
-                                            format!(
-                                                "{} ({}) · {}",
-                                                member.full_name, member.email, role_label
-                                            ),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_features(tabular_nums())
-                                            .text_color(palette.text_muted)
-                                            .child(format!(
-                                                "v{} · estado {}",
-                                                member.version, member.status
-                                            )),
-                                    ),
-                            );
-
-                        if is_online {
-                            let toggles = [
-                                ("read", "inventory_read", perms.can_read()),
-                                ("use", "inventory_use", perms.can_use()),
-                                ("manage", "inventory_manage", perms.can_manage()),
-                                ("analytics", "analytics_read", perms.can_read_analytics()),
-                            ];
-                            let mut btn_row = div().flex().items_center().gap_2();
-                            for (slug, field, active) in toggles {
-                                btn_row = btn_row.child(
+                    let mut table = render_table_shell(p, "admin-members-table")
+                        .child(render_table_header(p, "MIEMBRO · ROL", "PERMISOS RBAC"));
+                    if self.data.members.is_empty() {
+                        table = table.child(render_empty_state(
+                            p,
+                            IconName::Users,
+                            "Sin miembros cargados",
+                            None,
+                        ));
+                    } else {
+                        let total = self.data.members.len();
+                        for (idx, member) in self.data.members.iter().enumerate() {
+                            let uid = member.user_id;
+                            let perms = member.permissions;
+                            let role_label = match member.role {
+                                WorkspaceRole::Owner => "Propietario",
+                                WorkspaceRole::Member => "Operador",
+                                WorkspaceRole::Integration => "Integración",
+                            };
+                            let mut row = div()
+                                .id(ElementId::Name(format!("admin-member-row-{idx}").into()))
+                                .px_3()
+                                .py_2p5()
+                                .when(idx + 1 < total, |r| {
+                                    r.border_b_1().border_color(p.border_subtle)
+                                })
+                                .hover(move |s| s.bg(p.elevated_bg))
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
                                     div()
-                                        .id(ElementId::Name(
-                                            format!("admin-perm-{idx}-{slug}").into(),
-                                        ))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_2()
                                         .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .bg(if active {
-                                            palette.ok_bg
-                                        } else {
-                                            palette.elevated_bg
-                                        })
-                                        .text_xs()
-                                        .text_color(if active {
-                                            palette.ok_fg
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .font_family(FONT_UI)
+                                                        .text_size(px(TYPE_BODY))
+                                                        .line_height(px(24.0))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(format!(
+                                                            "{} ({})",
+                                                            member.full_name, member.email
+                                                        )),
+                                                )
+                                                .child(render_tech_tag(p, role_label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .font_features(tabular_nums())
+                                                .text_size(px(TYPE_CAPTION))
+                                                .line_height(px(20.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!(
+                                                    "v{} · estado {}",
+                                                    member.version,
+                                                    status_label_es(&member.status)
+                                                )),
+                                        ),
+                                );
+
+                            if is_online {
+                                let toggles = [
+                                    ("read", "Lectura", "inventory_read", perms.can_read()),
+                                    ("use", "Operación", "inventory_use", perms.can_use()),
+                                    ("manage", "Gestión", "inventory_manage", perms.can_manage()),
+                                    (
+                                        "analytics",
+                                        "Analítica",
+                                        "analytics_read",
+                                        perms.can_read_analytics(),
+                                    ),
+                                ];
+                                let mut btn_row = div().flex().flex_wrap().items_center().gap_2();
+                                for (slug, label, field, active) in toggles {
+                                    btn_row = btn_row.child(render_filter_chip(
+                                        p,
+                                        ElementId::Name(
+                                            format!("admin-perm-{idx}-{slug}").into(),
+                                        ),
+                                        None,
+                                        label,
+                                        active,
+                                        cx.listener(move |this, _, window, cx| {
                                             this.trigger_toggle_member_permission(
                                                 uid, field, window, cx,
                                             );
-                                        }))
-                                        .child(format!(
-                                            "{} {slug}",
-                                            if active { "✓" } else { "○" }
-                                        )),
-                                );
+                                        }),
+                                    ));
+                                }
+                                row = row.child(btn_row);
                             }
-                            row = row.child(btn_row);
+                            table = table.child(row);
                         }
-                        panel = panel.child(row);
                     }
+                    panel = panel.child(table);
                     panel.into_any_element()
                 }
             }
             AdminTab::Tokens => {
                 if !is_owner {
-                    Self::render_owner_guard(palette).into_any_element()
+                    Self::render_owner_guard(p).into_any_element()
                 } else {
-                    let mut panel = div().flex().flex_col().gap_3();
+                    let mut panel = div().flex_shrink_0().flex().flex_col().gap_3();
                     if !is_online {
-                        panel = panel.child(Self::render_offline_guard(palette));
+                        panel = panel.child(Self::render_offline_guard(p));
                     }
 
                     if let Some(created) = &self.created_token {
-                        panel = panel.child(
-                            div()
-                                .id(ElementId::Name("admin-token-once-banner".into()))
-                                .debug_selector(|| "admin-token-once-banner".to_string())
-                                .p_3()
-                                .rounded_md()
-                                .bg(palette.ok_bg)
-                                .border_1()
-                                .border_color(palette.ok_fg)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(div().text_sm().text_color(palette.ok_fg).child(format!(
-                                    "🔑 Token creado «{}» (se muestra UNA sola vez — prefijo {}):",
-                                    created.name, created.token_prefix
-                                )))
-                                .child(
-                                    div()
-                                        .id(ElementId::Name("admin-token-plaintext".into()))
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .child(created.token.clone()),
+                        let token_body = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id(ElementId::Name("admin-token-plaintext".into()))
+                                    .overflow_hidden()
+                                    .min_w_0()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(p.border_active)
+                                    .bg(p.elevated_bg)
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_primary)
+                                    .child(created.token.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(render_button(
+                                        p,
+                                        "admin-copy-token-btn",
+                                        Some("admin-copy-token-btn".to_string()),
+                                        "Copiar token",
+                                        Some(IconName::Copy),
+                                        ButtonVariant::Primary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.copy_created_token(cx);
+                                        }),
+                                    ))
+                                    .child(render_button(
+                                        p,
+                                        "admin-dismiss-token-btn",
+                                        Some("admin-dismiss-token-btn".to_string()),
+                                        "Ocultar secreto",
+                                        Some(IconName::X),
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.dismiss_created_token(cx);
+                                        }),
+                                    )),
+                            )
+                            .into_any_element();
+
+                        panel = panel.child(render_section_panel(
+                            p,
+                            "admin-token-once-banner",
+                            Some("admin-token-once-banner".to_string()),
+                            format!("Token creado «{}»", created.name),
+                            Some(
+                                format!(
+                                    "Se muestra una sola vez — prefijo {}",
+                                    created.token_prefix
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name("admin-copy-token-btn".into()))
-                                                .debug_selector(|| {
-                                                    "admin-copy-token-btn".to_string()
-                                                })
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_md()
-                                                .bg(palette.accent_bg)
-                                                .text_xs()
-                                                .text_color(palette.accent_fg)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.copy_created_token(cx);
-                                                }))
-                                                .child("📋 Copiar token"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    "admin-dismiss-token-btn".into(),
-                                                ))
-                                                .debug_selector(|| {
-                                                    "admin-dismiss-token-btn".to_string()
-                                                })
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_md()
-                                                .bg(palette.elevated_bg)
-                                                .text_xs()
-                                                .text_color(palette.text_primary)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.dismiss_created_token(cx);
-                                                }))
-                                                .child("✕ Ocultar secreto"),
-                                        ),
-                                ),
-                        );
+                                .into(),
+                            ),
+                            Some(
+                                render_status_badge(
+                                    p,
+                                    StatusTone::Accent,
+                                    IconName::Key,
+                                    "SECRETO ÚNICO",
+                                )
+                                .into_any_element(),
+                            ),
+                            token_body,
+                        ));
                     }
 
                     if is_online {
@@ -1046,456 +1035,439 @@ impl Render for WorkspaceAdminView {
                         let mut scope_row = div().flex().flex_wrap().gap_2();
                         for sc in scope_opts {
                             let active = self.token_scopes.iter().any(|s| s == sc);
-                            scope_row = scope_row.child(
-                                div()
-                                    .id(ElementId::Name(
-                                        format!("admin-scope-{}", sc.replace(':', "-")).into(),
-                                    ))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded_sm()
-                                    .bg(if active {
-                                        palette.accent_bg
-                                    } else {
-                                        palette.elevated_bg
-                                    })
-                                    .text_xs()
-                                    .text_color(if active {
-                                        palette.accent_fg
-                                    } else {
-                                        palette.text_primary
-                                    })
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_scope(sc, cx);
-                                    }))
-                                    .child(format!("{} {sc}", if active { "✓" } else { "○" })),
-                            );
+                            scope_row = scope_row.child(render_filter_chip(
+                                p,
+                                ElementId::Name(
+                                    format!("admin-scope-{}", sc.replace(':', "-")).into(),
+                                ),
+                                None,
+                                sc,
+                                active,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_scope(sc, cx);
+                                }),
+                            ));
                         }
 
-                        panel = panel.child(
-                            div()
-                                .p_3()
-                                .rounded_md()
-                                .bg(palette.surface_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name("admin-token-name-input".into()))
-                                                .flex_1()
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_sm()
-                                                .bg(palette.elevated_bg)
-                                                .border_1()
-                                                .border_color(
-                                                    if self.focused_field
-                                                        == AdminFocusField::TokenName
-                                                    {
-                                                        palette.border_active
-                                                    } else {
-                                                        palette.border_subtle
-                                                    },
-                                                )
-                                                .text_xs()
-                                                .text_color(palette.text_primary)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.focus_field(AdminFocusField::TokenName, cx);
+                        let token_form = div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_end()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(220.0))
+                                            .child(render_text_field(
+                                                p,
+                                                "admin-token-name-input",
+                                                None,
+                                                "Nombre del token",
+                                                &self.token_name_text,
+                                                "Ej. Arco UHF Muelle",
+                                                self.focused_field == AdminFocusField::TokenName,
+                                                None,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.focus_field(
+                                                        AdminFocusField::TokenName,
+                                                        cx,
+                                                    );
                                                     this.focus_handle.focus(window, cx);
-                                                }))
-                                                .child(if self.token_name_text.is_empty() {
-                                                    "Nombre del token (ej. Arco UHF Muelle)"
-                                                        .to_string()
-                                                } else {
-                                                    self.token_name_text.clone()
                                                 }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name("admin-create-token-btn".into()))
-                                                .debug_selector(|| {
-                                                    "admin-create-token-btn".to_string()
-                                                })
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_md()
-                                                .bg(palette.accent_bg)
-                                                .text_xs()
-                                                .text_color(palette.accent_fg)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.trigger_create_token(window, cx);
-                                                }))
-                                                .child("+ Crear token"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    "admin-refresh-tokens-btn".into(),
-                                                ))
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_3()
-                                                .flex()
-                                                .items_center()
-                                                .rounded_md()
-                                                .bg(palette.elevated_bg)
-                                                .text_xs()
-                                                .text_color(palette.text_primary)
-                                                .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if let Some(cb) = &this.on_load_tokens {
-                                                        cb(window, cx);
-                                                    }
-                                                }))
-                                                .child("↻ Listar"),
-                                        ),
-                                )
-                                .child(scope_row),
-                        );
+                                            )),
+                                    )
+                                    .child(render_button(
+                                        p,
+                                        "admin-create-token-btn",
+                                        Some("admin-create-token-btn".to_string()),
+                                        "Crear token",
+                                        Some(IconName::Plus),
+                                        if self.created_token.is_some() {
+                                            ButtonVariant::Ink
+                                        } else {
+                                            ButtonVariant::Primary
+                                        },
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.trigger_create_token(window, cx);
+                                        }),
+                                    ))
+                                    .child(render_button(
+                                        p,
+                                        "admin-refresh-tokens-btn",
+                                        None,
+                                        "Actualizar tokens",
+                                        Some(IconName::ArrowsClockwise),
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(|this, _, window, cx| {
+                                            if let Some(cb) = &this.on_load_tokens {
+                                                cb(window, cx);
+                                            }
+                                        }),
+                                    )),
+                            )
+                            .child(scope_row)
+                            .into_any_element();
+
+                        panel = panel.child(render_section_panel(
+                            p,
+                            "admin-token-create-panel",
+                            None,
+                            "Emitir token de integración",
+                            None,
+                            None,
+                            token_form,
+                        ));
                     }
 
-                    for (idx, tok) in self.data.tokens.iter().enumerate() {
-                        let tok_id = tok.id;
-                        panel = panel.child(
-                            div()
-                                .id(ElementId::Name(format!("admin-token-row-{idx}").into()))
-                                .p_3()
-                                .rounded_md()
-                                .bg(palette.surface_bg)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text_primary)
-                                                .child(format!(
-                                                    "{} · {}… · [{}]",
-                                                    tok.name,
-                                                    tok.token_prefix,
-                                                    tok.scopes.join(", "),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(if tok.status == "active" {
-                                                    palette.ok_bg
-                                                } else {
-                                                    palette.critical_bg
-                                                })
-                                                .text_xs()
-                                                .text_color(if tok.status == "active" {
-                                                    palette.ok_fg
-                                                } else {
-                                                    palette.critical_fg
-                                                })
-                                                .child(if tok.status == "active" {
-                                                    "✓ Activo".to_string()
-                                                } else {
-                                                    format!("⊘ {}", tok.status)
-                                                }),
-                                        ),
-                                )
-                                .when(is_online && tok.status == "active", |row| {
-                                    row.child(
+                    let mut tokens_table = render_table_shell(p, "admin-tokens-table")
+                        .child(render_table_header(p, "TOKEN · PREFIJO · SCOPES", "ESTADO · ACCIÓN"));
+                    if self.data.tokens.is_empty() {
+                        tokens_table = tokens_table.child(render_empty_state(
+                            p,
+                            IconName::Key,
+                            "Sin tokens de integración activos",
+                            None,
+                        ));
+                    } else {
+                        let total = self.data.tokens.len();
+                        for (idx, tok) in self.data.tokens.iter().enumerate() {
+                            let tok_id = tok.id;
+                            let is_active = tok.status == "active";
+                            tokens_table = tokens_table.child(
+                                div()
+                                    .id(ElementId::Name(format!("admin-token-row-{idx}").into()))
+                                    .px_3()
+                                    .py_2p5()
+                                    .when(idx + 1 < total, |r| {
+                                        r.border_b_1().border_color(p.border_subtle)
+                                    })
+                                    .hover(move |s| s.bg(p.elevated_bg))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
                                         div()
-                                            .id(ElementId::Name(
-                                                format!("admin-revoke-token-{idx}").into(),
-                                            ))
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_3()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
-                                            .rounded_md()
-                                            .bg(palette.critical_bg)
-                                            .text_xs()
-                                            .text_color(palette.critical_fg)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.trigger_revoke_token(tok_id, window, cx);
-                                            }))
-                                            .child("✕ Revocar"),
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .font_features(tabular_nums())
+                                                    .text_size(px(TYPE_BODY))
+                                                    .line_height(px(24.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child(format!(
+                                                        "{} · {}… · [{}]",
+                                                        tok.name,
+                                                        tok.token_prefix,
+                                                        tok.scopes.join(", "),
+                                                    )),
+                                            )
+                                            .child(render_status_badge(
+                                                p,
+                                                if is_active {
+                                                    StatusTone::Ok
+                                                } else {
+                                                    StatusTone::Critical
+                                                },
+                                                if is_active {
+                                                    IconName::CheckCircle
+                                                } else {
+                                                    IconName::XCircle
+                                                },
+                                                if is_active {
+                                                    "Activo".to_string()
+                                                } else {
+                                                    status_label_es(&tok.status)
+                                                },
+                                            )),
                                     )
-                                }),
-                        );
+                                    .when(is_online && is_active, |row| {
+                                        row.child(render_button(
+                                            p,
+                                            ElementId::Name(
+                                                format!("admin-revoke-token-{idx}").into(),
+                                            ),
+                                            None,
+                                            "Revocar",
+                                            Some(IconName::X),
+                                            ButtonVariant::Danger,
+                                            ButtonSize::Sm,
+                                            false,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.trigger_revoke_token(tok_id, window, cx);
+                                            }),
+                                        ))
+                                    }),
+                            );
+                        }
                     }
+                    panel = panel.child(tokens_table);
                     panel.into_any_element()
                 }
             }
             AdminTab::RfidTags => {
                 if !is_owner {
-                    Self::render_owner_guard(palette).into_any_element()
+                    Self::render_owner_guard(p).into_any_element()
                 } else {
-                    let mut panel = div().flex().flex_col().gap_3();
+                    let mut panel = div().flex_shrink_0().flex().flex_col().gap_3();
 
-                // Online EPC Lookup (`GET /v1/rfid/tags/{epc}`)
-                panel = panel.child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(palette.surface_bg)
-                        .border_1()
-                        .border_color(palette.border_subtle)
+                    // Online EPC Lookup
+                    let lookup_body = div()
                         .flex()
                         .flex_col()
                         .gap_2()
                         .child(
                             div()
-                                .text_sm()
-                                .text_color(palette.text_primary)
-                                .child("Búsqueda rápida por EPC en servidor (solo online)"),
-                        )
-                        .child(
-                            div()
                                 .flex()
-                                .items_center()
+                                .flex_wrap()
+                                .items_end()
                                 .gap_2()
                                 .child(
                                     div()
-                                        .id(ElementId::Name("admin-epc-lookup-input".into()))
                                         .flex_1()
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .bg(palette.elevated_bg)
-                                        .border_1()
-                                        .border_color(
-                                            if self.focused_field == AdminFocusField::RfidLookupEpc
-                                            {
-                                                palette.border_active
-                                            } else {
-                                                palette.border_subtle
-                                            },
-                                        )
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.focus_field(AdminFocusField::RfidLookupEpc, cx);
-                                            this.focus_handle.focus(window, cx);
-                                        }))
-                                        .child(if self.rfid_lookup_text.is_empty() {
-                                            "EPC a consultar en /v1/rfid/tags/{epc}".to_string()
-                                        } else {
-                                            self.rfid_lookup_text.clone()
-                                        }),
+                                        .min_w(px(220.0))
+                                        .child(render_text_field(
+                                            p,
+                                            "admin-epc-lookup-input",
+                                            None,
+                                            "Consultar EPC en servidor",
+                                            &self.rfid_lookup_text,
+                                            "Ej. E280117000000201",
+                                            self.focused_field == AdminFocusField::RfidLookupEpc,
+                                            None,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_field(
+                                                    AdminFocusField::RfidLookupEpc,
+                                                    cx,
+                                                );
+                                                this.focus_handle.focus(window, cx);
+                                            }),
+                                        )),
                                 )
-                                .child(
-                                    div()
-                                        .id(ElementId::Name("admin-epc-lookup-btn".into()))
-                                        .debug_selector(|| "admin-epc-lookup-btn".to_string())
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_md()
-                                        .bg(if is_online {
-                                            palette.accent_bg
-                                        } else {
-                                            palette.elevated_bg
-                                        })
-                                        .text_xs()
-                                        .text_color(if is_online {
-                                            palette.accent_fg
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.trigger_lookup_epc(None, window, cx);
-                                        }))
-                                        .child("⌕ Buscar EPC online"),
-                                ),
+                                .child(render_button(
+                                    p,
+                                    "admin-epc-lookup-btn",
+                                    Some("admin-epc-lookup-btn".to_string()),
+                                    "Buscar EPC online",
+                                    Some(IconName::MagnifyingGlass),
+                                    if is_online {
+                                        ButtonVariant::Ink
+                                    } else {
+                                        ButtonVariant::Secondary
+                                    },
+                                    ButtonSize::Sm,
+                                    !is_online,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.trigger_lookup_epc(None, window, cx);
+                                    }),
+                                )),
                         )
                         .when_some(self.data.online_epc_result.clone(), |box_div, res| {
                             box_div.child(match res {
-                                Ok(tag) => div()
-                                    .id(ElementId::Name("admin-epc-lookup-ok".into()))
-                                    .debug_selector(|| "admin-epc-lookup-ok".to_string())
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(palette.ok_fg)
-                                    .child(format!(
-                                        "✓ EPC {} · {} / {} · v{} · {}",
+                                Ok(tag) => render_banner(
+                                    p,
+                                    Some("admin-epc-lookup-ok".to_string()),
+                                    BannerTone::Ok,
+                                    IconName::CheckCircle,
+                                    format!(
+                                        "EPC {} · {} / {} · v{} · {}",
                                         tag.epc,
                                         tag_type_label(tag.tag_type),
                                         target_type_label(tag.target_type),
                                         tag.version,
-                                        tag_status_label(tag.status),
-                                    )),
-                                Err(err) => div()
-                                    .id(ElementId::Name("admin-epc-lookup-err".into()))
-                                    .debug_selector(|| "admin-epc-lookup-err".to_string())
-                                    .text_xs()
-                                    .text_color(palette.critical_fg)
-                                    .child(format!("▲ {err}")),
+                                        tag_status_badge(tag.status).2,
+                                    ),
+                                )
+                                .id(ElementId::Name("admin-epc-lookup-ok".into())),
+                                Err(err) => render_banner(
+                                    p,
+                                    Some("admin-epc-lookup-err".to_string()),
+                                    BannerTone::Critical,
+                                    IconName::XCircle,
+                                    err,
+                                )
+                                .id(ElementId::Name("admin-epc-lookup-err".into())),
                             })
-                        }),
-                );
+                        })
+                        .into_any_element();
 
-                // Offline CRUD (`RegisterRfidTag` / `UpdateRfidTag`)
-                if can_manage {
-                    panel = panel.child(
-                        div()
-                            .p_3()
-                            .rounded_md()
-                            .bg(palette.surface_bg)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                    panel = panel.child(render_section_panel(
+                        p,
+                        "admin-epc-lookup-panel",
+                        None,
+                        "Búsqueda rápida por EPC en servidor",
+                        Some("Consulta autoritativa en línea del registro maestro RFID.".into()),
+                        None,
+                        lookup_body,
+                    ));
+
+                    // Offline CRUD (`RegisterRfidTag` / `UpdateRfidTag`)
+                    if can_manage {
+                        let rfid_form = div()
                             .flex()
-                            .flex_col()
+                            .flex_wrap()
+                            .items_end()
                             .gap_2()
-                            .child(div().text_sm().text_color(palette.text_primary).child(
-                                if self.editing_tag_id.is_some() {
-                                    "Editar etiqueta RFID (cola offline)"
-                                } else {
-                                    "Registrar etiqueta RFID (cola offline)"
-                                },
-                            ))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(render_text_field(
+                                        p,
+                                        "admin-rfid-epc-input",
+                                        Some("admin-rfid-epc-input".to_string()),
+                                        "Código EPC",
+                                        &self.rfid_epc_text,
+                                        "EPC (ej. E280117000000201)",
+                                        self.focused_field == AdminFocusField::RfidEpc,
+                                        None,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.focus_field(AdminFocusField::RfidEpc, cx);
+                                            this.focus_handle.focus(window, cx);
+                                        }),
+                                    )),
+                            )
+                            .when(self.editing_tag_id.is_some(), |form| {
+                                form.child(render_button(
+                                    p,
+                                    "admin-rfid-cancel-btn",
+                                    None,
+                                    "Cancelar",
+                                    Some(IconName::X),
+                                    ButtonVariant::Secondary,
+                                    ButtonSize::Sm,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_rfid_draft(cx);
+                                    }),
+                                ))
+                            })
+                            .child(render_button(
+                                p,
+                                "admin-rfid-save-btn",
+                                Some("admin-rfid-save-btn".to_string()),
+                                if self.editing_tag_id.is_some() {
+                                    "Guardar cambios RFID"
+                                } else {
+                                    "Registrar etiqueta"
+                                },
+                                Some(IconName::Check),
+                                ButtonVariant::Primary,
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_save_rfid_tag(window, cx);
+                                }),
+                            ))
+                            .into_any_element();
+
+                        panel = panel.child(render_section_panel(
+                            p,
+                            "admin-rfid-form-panel",
+                            None,
+                            if self.editing_tag_id.is_some() {
+                                "Editar etiqueta RFID"
+                            } else {
+                                "Registrar etiqueta RFID"
+                            },
+                            None,
+                            None,
+                            rfid_form,
+                        ));
+                    }
+
+                    let mut rfid_table = render_table_shell(p, "admin-rfid-table")
+                        .child(render_table_header(p, "EPC · TIPO · DESTINO · ESTADO", "ACCIÓN"));
+                    if self.data.rfid_tags.is_empty() {
+                        rfid_table = rfid_table.child(render_empty_state(
+                            p,
+                            IconName::Broadcast,
+                            "Sin etiquetas RFID registradas",
+                            None,
+                        ));
+                    } else {
+                        let total = self.data.rfid_tags.len();
+                        for (idx, tag) in self.data.rfid_tags.iter().enumerate() {
+                            let tag_id = tag.id;
+                            let (st_tone, st_icon, st_label) = tag_status_badge(tag.status);
+                            rfid_table = rfid_table.child(
+                                div()
+                                    .id(ElementId::Name(format!("admin-rfid-row-{idx}").into()))
+                                    .px_3()
+                                    .py_2()
+                                    .when(idx + 1 < total, |r| {
+                                        r.border_b_1().border_color(p.border_subtle)
+                                    })
+                                    .hover(move |s| s.bg(p.elevated_bg))
                                     .flex()
                                     .items_center()
+                                    .justify_between()
                                     .gap_2()
                                     .child(
                                         div()
-                                            .id(ElementId::Name("admin-rfid-epc-input".into()))
-                                            .debug_selector(|| "admin-rfid-epc-input".to_string())
                                             .flex_1()
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_3()
+                                            .min_w_0()
                                             .flex()
+                                            .flex_wrap()
                                             .items_center()
-                                            .rounded_sm()
-                                            .border_1()
-                                            .border_color(
-                                                if self.focused_field == AdminFocusField::RfidEpc {
-                                                    palette.border_active
-                                                } else {
-                                                    palette.border_subtle
-                                                },
+                                            .gap_2()
+                                            .font_features(tabular_nums())
+                                            .child(render_tech_tag(p, tag.epc.clone()))
+                                            .child(
+                                                div()
+                                                    .font_family(FONT_UI)
+                                                    .text_size(px(TYPE_BODY))
+                                                    .line_height(px(24.0))
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(p.text_primary)
+                                                    .child(format!(
+                                                        "{}/{} · v{}",
+                                                        tag_type_label(tag.tag_type),
+                                                        target_type_label(tag.target_type),
+                                                        tag.version
+                                                    )),
                                             )
-                                            .bg(palette.elevated_bg)
-                                            .text_xs()
-                                            .text_color(palette.text_primary)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.focus_field(AdminFocusField::RfidEpc, cx);
-                                                this.focus_handle.focus(window, cx);
-                                            }))
-                                            .child(if self.rfid_epc_text.is_empty() {
-                                                "EPC (ej. E280117000000201)".to_string()
-                                            } else {
-                                                self.rfid_epc_text.clone()
-                                            }),
+                                            .child(render_status_badge(
+                                                p, st_tone, st_icon, st_label,
+                                            )),
                                     )
-                                    .child(
-                                        div()
-                                            .id(ElementId::Name("admin-rfid-save-btn".into()))
-                                            .debug_selector(|| "admin-rfid-save-btn".to_string())
-                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                            .px_3()
-                                            .flex()
-                                            .items_center()
-                                            .rounded_md()
-                                            .bg(palette.accent_bg)
-                                            .text_xs()
-                                            .text_color(palette.accent_fg)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.trigger_save_rfid_tag(window, cx);
-                                            }))
-                                            .child(if self.editing_tag_id.is_some() {
-                                                "Guardar cambios RFID"
-                                            } else {
-                                                "+ Registrar etiqueta"
+                                    .when(can_manage, |row| {
+                                        row.child(render_button(
+                                            p,
+                                            ElementId::Name(
+                                                format!("admin-rfid-edit-{idx}").into(),
+                                            ),
+                                            None,
+                                            "Editar",
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            false,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_rfid_for_edit(tag_id, cx);
                                             }),
-                                    ),
-                            ),
-                    );
-                }
-
-                for (idx, tag) in self.data.rfid_tags.iter().enumerate() {
-                    let tag_id = tag.id;
-                    panel = panel.child(
-                        div()
-                            .id(ElementId::Name(format!("admin-rfid-row-{idx}").into()))
-                            .p_2()
-                            .rounded_sm()
-                            .bg(palette.surface_bg)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(palette.text_primary)
-                                    .child(format!(
-                                        "📡 {} · {}/{} · {} · v{}",
-                                        tag.epc,
-                                        tag_type_label(tag.tag_type),
-                                        target_type_label(tag.target_type),
-                                        tag_status_label(tag.status),
-                                        tag.version
-                                    )),
-                            )
-                            .when(can_manage, |row| {
-                                row.child(
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!("admin-rfid-edit-{idx}").into(),
                                         ))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_2()
-                                        .flex()
-                                        .items_center()
-                                        .rounded_sm()
-                                        .bg(palette.elevated_bg)
-                                        .text_xs()
-                                        .text_color(palette.text_primary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select_rfid_for_edit(tag_id, cx);
-                                        }))
-                                        .child("Editar"),
-                                )
-                            }),
-                    );
-                }
-                panel.into_any_element()
+                                    }),
+                            );
+                        }
+                    }
+                    panel = panel.child(rfid_table);
+                    panel.into_any_element()
                 }
             }
         };
@@ -1505,48 +1477,47 @@ impl Render for WorkspaceAdminView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
-            .p_4()
+            .overflow_y_scroll()
+            .p_5()
             .flex()
             .flex_col()
             .gap_3()
-            .bg(palette.app_bg)
-            .child(
-                div()
-                    .text_lg()
-                    .text_color(palette.text_primary)
-                    .child("Administración y RFID"),
-            )
-            .child(tabs)
+            .bg(p.app_bg)
+            .font_family(FONT_UI)
+            .child(render_page_header(
+                p,
+                "Administración y RFID",
+                Some("Gestión RBAC de miembros, tokens de integración y etiquetas físicas EPC.".into()),
+                Some(tabs.into_any_element()),
+            ))
             .when_some(self.data.online_error.clone(), |root, err| {
                 root.child(
-                    div()
-                        .id(ElementId::Name("admin-online-error".into()))
-                        .debug_selector(|| "admin-online-error".to_string())
-                        .p_2()
-                        .rounded_md()
-                        .bg(palette.banner_bg)
-                        .border_1()
-                        .border_color(palette.banner_border)
-                        .text_xs()
-                        .text_color(palette.critical_fg)
-                        .child(format!("▲ {err}")),
+                    render_banner(
+                        p,
+                        Some("admin-online-error".to_string()),
+                        BannerTone::Critical,
+                        IconName::XCircle,
+                        err,
+                    )
+                    .id(ElementId::Name("admin-online-error".into())),
                 )
             })
             .when_some(self.feedback.clone(), |root, msg| {
                 root.child(
-                    div()
-                        .id(ElementId::Name("admin-feedback".into()))
-                        .p_2()
-                        .rounded_md()
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border_active)
-                        .text_xs()
-                        .text_color(palette.text_primary)
-                        .child(msg),
+                    render_feedback_banner(p, None, msg)
+                        .id(ElementId::Name("admin-feedback".into())),
                 )
             })
             .child(body)
+    }
+}
+
+fn status_label_es(status: &str) -> String {
+    match status {
+        "active" => "Activo".to_string(),
+        "revoked" => "Revocado".to_string(),
+        "suspended" => "Suspendido".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -1567,12 +1538,12 @@ fn target_type_label(t: RfidTargetType) -> &'static str {
     }
 }
 
-fn tag_status_label(s: RfidTagStatus) -> &'static str {
+fn tag_status_badge(s: RfidTagStatus) -> (StatusTone, IconName, &'static str) {
     match s {
-        RfidTagStatus::Active => "✓ Activa",
-        RfidTagStatus::Dispatched => "→ Despachada",
-        RfidTagStatus::Detached => "○ Desvinculada",
-        RfidTagStatus::Damaged => "✕ Dañada",
-        RfidTagStatus::Lost => "▲ Perdida",
+        RfidTagStatus::Active => (StatusTone::Ok, IconName::CheckCircle, "Activa"),
+        RfidTagStatus::Dispatched => (StatusTone::Accent, IconName::ArrowRight, "Despachada"),
+        RfidTagStatus::Detached => (StatusTone::Neutral, IconName::Minus, "Desvinculada"),
+        RfidTagStatus::Damaged => (StatusTone::Critical, IconName::XCircle, "Dañada"),
+        RfidTagStatus::Lost => (StatusTone::Warning, IconName::Warning, "Perdida"),
     }
 }

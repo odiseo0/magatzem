@@ -8,7 +8,14 @@ use gpui::{
 use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
+    render_feedback_banner, render_filter_chip, render_page_header, render_section_panel,
+    render_status_badge, render_table_header, render_table_shell, render_text_field,
+};
+use crate::fonts::FONT_UI;
+use crate::icons::IconName;
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, active_palette, tabular_nums};
 
 /// Incident classification aligned with `IncidentType` (`contracts/api-v1/schemas.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,7 +133,6 @@ pub type PickIncidentPhotoHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + S
 /// Fast Incident capture (<10 s with photo) & open/resolved incident inbox (`Incidencias`).
 pub struct IncidentsView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: IncidentsData,
     focus_field: IncidentFocusField,
     draft_kind: IncidentKindVm,
@@ -146,7 +152,6 @@ impl IncidentsView {
     pub fn new(data: IncidentsData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             focus_field: IncidentFocusField::None,
             draft_kind: IncidentKindVm::Damaged,
@@ -357,278 +362,248 @@ impl Focusable for IncidentsView {
 
 impl Render for IncidentsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
 
         let mut kind_pills = div().flex().flex_wrap().gap_1p5();
         for kind in IncidentKindVm::ALL {
             let active = self.draft_kind == kind;
-            kind_pills = kind_pills.child(
-                div()
-                    .id(ElementId::Name(format!("inc-kind-{}", kind.label_es()).into()))
-                    .min_h(px(QUICK_ACTION_MIN_PX))
-                    .px_2p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if active { p.border_active } else { p.border_subtle })
-                    .bg(if active { p.accent_bg } else { p.elevated_bg })
-                    .text_xs()
-                    .text_color(if active { p.accent_fg } else { p.text_primary })
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_draft_kind(kind, cx);
-                    }))
-                    .child(kind.label_es()),
-            );
+            kind_pills = kind_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("inc-kind-{}", kind.label_es()).into()),
+                None,
+                kind.label_es(),
+                active,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_draft_kind(kind, cx);
+                }),
+            ));
         }
 
-        let mut list_box = div().flex().flex_col().gap_2();
-        for inc in &self.data.incidents {
-            let (icon, status_txt) = inc.status.badge();
-            let inc_id = inc.id;
-            let is_open = inc.status == IncidentStatusVm::Open && self.data.permissions.can_use();
-            list_box = list_box.child(
-                div()
-                    .p_2p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(if inc.status == IncidentStatusVm::Open {
-                                                p.warning_bg
-                                            } else {
-                                                p.ok_bg
-                                            })
-                                            .text_xs()
-                                            .text_color(if inc.status == IncidentStatusVm::Open {
-                                                p.warning_fg
-                                            } else {
-                                                p.ok_fg
-                                            })
-                                            .child(format!("{icon} {status_txt}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(inc.kind.label_es()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{}{}{}{}",
-                                        inc.item_name.as_deref().unwrap_or("Sin artículo"),
-                                        inc.location_name
-                                            .as_deref()
-                                            .map(|l| format!(" · {l}"))
-                                            .unwrap_or_default(),
-                                        inc.notes
-                                            .as_deref()
-                                            .map(|n| format!(" — {n}"))
-                                            .unwrap_or_default(),
-                                        if inc.photo_media_id.is_some() {
-                                            " · 📷 Foto adjunta"
-                                        } else {
-                                            ""
-                                        }
-                                    )),
-                            ),
-                    )
-                    .when(is_open, |el| {
-                        el.child(
+        let mut list_table = render_table_shell(p, "incidents-table").child(render_table_header(
+            p,
+            "ESTADO · TIPO · DETALLE",
+            "ACCIONES",
+        ));
+
+        if self.data.incidents.is_empty() {
+            list_table = list_table.child(render_empty_state(
+                p,
+                IconName::CheckCircle,
+                "Sin incidencias registradas",
+                Some("Reporta daños, faltantes o códigos faltantes en menos de 10 s.".into()),
+            ));
+        } else {
+            let total = self.data.incidents.len();
+            for (idx, inc) in self.data.incidents.iter().enumerate() {
+                let (_icon, status_txt) = inc.status.badge();
+                let (st_tone, st_icon) = match inc.status {
+                    IncidentStatusVm::Open => (StatusTone::Warning, IconName::Warning),
+                    IncidentStatusVm::Resolved => (StatusTone::Ok, IconName::CheckCircle),
+                    IncidentStatusVm::Dismissed => (StatusTone::Neutral, IconName::XCircle),
+                };
+                let inc_id = inc.id;
+                let is_open =
+                    inc.status == IncidentStatusVm::Open && self.data.permissions.can_use();
+                list_table = list_table.child(
+                    div()
+                        .id(ElementId::Name(format!("inc-row-{inc_id}").into()))
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
                             div()
                                 .flex()
-                                .gap_2()
+                                .flex_col()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .id(ElementId::Name(format!("inc-res-{inc_id}").into()))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_sm()
-                                        .bg(p.ok_bg)
-                                        .text_xs()
-                                        .text_color(p.ok_fg)
                                         .flex()
+                                        .flex_wrap()
                                         .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        .gap_2()
+                                        .child(render_status_badge(
+                                            p, st_tone, st_icon, status_txt,
+                                        ))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(inc.kind.label_es()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .max_w(px(520.0))
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "{}{}{}{}",
+                                            inc.item_name.as_deref().unwrap_or("Sin artículo"),
+                                            inc.location_name
+                                                .as_deref()
+                                                .map(|l| format!(" · {l}"))
+                                                .unwrap_or_default(),
+                                            inc.notes
+                                                .as_deref()
+                                                .map(|n| format!(" — {n}"))
+                                                .unwrap_or_default(),
+                                            if inc.photo_media_id.is_some() {
+                                                " · Foto adjunta"
+                                            } else {
+                                                ""
+                                            }
+                                        )),
+                                ),
+                        )
+                        .when(is_open, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .gap_3()
+                                    .child(render_button(
+                                        p,
+                                        ElementId::Name(format!("inc-res-{inc_id}").into()),
+                                        None,
+                                        "Resolver",
+                                        Some(IconName::Check),
+                                        ButtonVariant::Ink,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
                                             this.trigger_resolve(
                                                 inc_id,
                                                 IncidentStatusVm::Resolved,
                                                 window,
                                                 cx,
                                             );
-                                        }))
-                                        .child("✓ Resolver"),
-                                )
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(format!("inc-dis-{inc_id}").into()))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_sm()
-                                        .bg(p.elevated_bg)
-                                        .text_xs()
-                                        .text_color(p.text_muted)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                        }),
+                                    ))
+                                    .child(render_button(
+                                        p,
+                                        ElementId::Name(format!("inc-dis-{inc_id}").into()),
+                                        None,
+                                        "Descartar",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
                                             this.trigger_resolve(
                                                 inc_id,
                                                 IncidentStatusVm::Dismissed,
                                                 window,
                                                 cx,
                                             );
-                                        }))
-                                        .child("Descartar"),
-                                ),
-                        )
-                    }),
-            );
+                                        }),
+                                    )),
+                            )
+                        }),
+                );
+            }
         }
+
+        let form_body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(kind_pills)
+            .child(render_text_field(
+                p,
+                "inc-notes-input",
+                None,
+                "Notas de incidencia",
+                &self.draft_notes,
+                "Nota breve de la incidencia (clic para escribir)...",
+                self.focus_field == IncidentFocusField::Notes,
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.set_focus_field(IncidentFocusField::Notes, cx);
+                    this.focus_handle.focus(window, cx);
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(render_button(
+                        p,
+                        "inc-pick-photo",
+                        None,
+                        match &self.draft_photo_label {
+                            Some(lbl) => format!("Foto: {lbl}"),
+                            None => "Adjuntar foto".to_string(),
+                        },
+                        Some(IconName::Camera),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        !self.data.permissions.can_use(),
+                        cx.listener(|this, _, window, cx| {
+                            this.trigger_pick_photo(window, cx);
+                        }),
+                    ))
+                    .child(render_button(
+                        p,
+                        "inc-submit",
+                        None,
+                        "Reportar incidencia",
+                        Some(IconName::Warning),
+                        ButtonVariant::Primary,
+                        ButtonSize::Md,
+                        !self.data.permissions.can_use(),
+                        cx.listener(|this, _, window, cx| {
+                            this.submit_incident(window, cx);
+                        }),
+                    )),
+            )
+            .into_any_element();
 
         div()
             .id("incidents-view")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
+            .font_family(FONT_UI)
             .font_features(tabular_nums())
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p.text_primary)
-                    .child("▲ Incidencias rápidas (<10 s)"),
-            )
+            .child(render_page_header(
+                p,
+                "Incidencias rápidas (<10 s)",
+                Some("Registra daños, mermas, faltantes o etiquetas RFID desconocidas con fotografía de evidencia.".into()),
+                None,
+            ))
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(p.critical_bg)
-                        .text_xs()
-                        .text_color(p.critical_fg)
-                        .child(msg),
-                )
+                el.child(render_feedback_banner(p, None, msg))
             })
-            .child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(kind_pills)
-                    .child(
-                        div()
-                            .id("inc-notes-input")
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_3()
-                            .py_1p5()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(if self.focus_field == IncidentFocusField::Notes {
-                                p.border_active
-                            } else {
-                                p.border_subtle
-                            })
-                            .bg(p.elevated_bg)
-                            .text_xs()
-                            .text_color(p.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_focus_field(IncidentFocusField::Notes, cx);
-                                this.focus_handle.focus(window, cx);
-                            }))
-                            .child(if self.draft_notes.is_empty() {
-                                "Nota breve de la incidencia (clic para escribir)...".to_string()
-                            } else {
-                                self.draft_notes.clone()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("inc-pick-photo")
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.elevated_bg)
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.trigger_pick_photo(window, cx);
-                                    }))
-                                    .child(match &self.draft_photo_label {
-                                        Some(lbl) => format!("📷 Foto: {lbl}"),
-                                        None => "📷 Adjuntar foto".to_string(),
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("inc-submit")
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_4()
-                                    .rounded_sm()
-                                    .bg(p.accent_bg)
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.accent_fg)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.submit_incident(window, cx);
-                                    }))
-                                    .child("▲ Reportar incidencia"),
-                            ),
-                    ),
-            )
-            .child(list_box)
+            .child(render_section_panel(
+                p,
+                "incidents-form-panel",
+                None,
+                "Nueva incidencia",
+                None,
+                None,
+                form_body,
+            ))
+            .child(list_table)
     }
 }

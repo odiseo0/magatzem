@@ -1,8 +1,11 @@
 pub mod analytics_view;
 pub mod catalog_view;
+pub mod components;
 pub mod cycle_count_view;
 pub mod dashboard;
+pub mod fonts;
 pub mod hardware;
+pub mod icons;
 pub mod incidents_view;
 pub mod item_detail;
 pub mod navigation;
@@ -24,6 +27,14 @@ pub use catalog_view::{
     CatalogSupplierVm, CatalogTab, CatalogView, OpenItemFromCatalogHandler, PickItemPhotoHandler,
     SaveCatalogItemHandler, SaveCatalogLocationHandler, SaveCatalogSupplierHandler,
 };
+pub use components::{
+    BannerTone, ButtonSize, ButtonVariant, KpiClickHandler, StatusTone, infer_feedback_tone,
+    render_banner, render_button, render_count_pill, render_empty_state,
+    render_empty_state_with_action, render_feedback_banner, render_filter_chip, render_kpi_tile,
+    render_page_header, render_search_bar, render_section_panel, render_section_panel_flush,
+    render_segmented_tab, render_status_badge, render_stepper_button, render_table_header,
+    render_table_shell, render_tech_tag, render_text_field,
+};
 pub use cycle_count_view::{
     CycleCountBatchIntakeTarget, CycleCountData, CycleCountFocusField, CycleCountLineVm,
     CycleCountView, OpenBatchIntakeFromCountHandler, SelectCycleCountLocationHandler,
@@ -36,10 +47,12 @@ pub use dashboard::{
     MediaRetryHandler, QuickAdjustHandler, QuickAdjustRequest, StatusBadge,
     WorkspaceOptionViewModel, WorkspaceSelectHandler, status_badge, unit_label_es,
 };
+pub use fonts::{FONT_DISPLAY, FONT_UI, embedded_font_buffers, register_embedded_fonts};
 pub use hardware::{
     HardwareBridge, HardwareCapabilities, HardwareError, PhotoCaptureRequest, PhotoCaptureResult,
     PrintLabelRequest, ScanEvent,
 };
+pub use icons::{IconName, IconWeight, icon, icon_weighted};
 pub use incidents_view::{
     CreateIncidentHandler, CreateIncidentRequest, IncidentFocusField, IncidentKindVm,
     IncidentStatusVm, IncidentVm, IncidentsData, IncidentsView, PickIncidentPhotoHandler,
@@ -52,7 +65,7 @@ pub use item_detail::{
     QuarantineBatchRequest, ReleaseBatchHandler, ReleaseBatchRequest, TransferOutHandler,
     TransferOutRequest, expiry_band_badge,
 };
-pub use navigation::{AppSection, render_navigation_bar, visible_sections};
+pub use navigation::{AppSection, NavGroup, render_sidebar, visible_sections};
 pub use receiving_view::{
     ReceiveOrderLineRequest, ReceiveOrderRequest, ReceivingData, ReceivingFocusField,
     ReceivingLineVm, ReceivingOrderVm, ReceivingView, SubmitReceiveOrderHandler,
@@ -67,7 +80,12 @@ pub use review_panel::{
     ConflictDiscardRequest, FailedMediaViewModel, PendingReviewViewModel, conflict_badge,
     failed_media_badge, format_bytes_es,
 };
-pub use theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+pub use theme::{
+    AppTheme, QUICK_ACTION_MIN_PX, RADIUS_CONTROL, RADIUS_PANEL, RADIUS_TAG,
+    SIDEBAR_COLLAPSED_PX, SIDEBAR_EXPANDED_PX, TYPE_BODY, TYPE_CAPTION, TYPE_DISPLAY, TYPE_KPI,
+    TYPE_SUBHEADING, TYPE_TITLE, ThemeMode, WarehousePalette, active_palette, active_theme,
+    set_theme, tabular_nums, toggle_theme,
+};
 pub use workspace_admin_view::{
     AdminFocusField, AdminTab, CreateTokenHandler, CreateTokenRequest, CreatedIntegrationTokenVm,
     IntegrationTokenVm, LoadAdminOnlineHandler, LookupRfidEpcHandler, RevokeTokenHandler,
@@ -76,7 +94,7 @@ pub use workspace_admin_view::{
 };
 
 use gpui::{
-    Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, rgb,
+    Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, px,
 };
 
 /// Minimal root GPUI shell verified during Phase 1A before adding the daily board.
@@ -92,7 +110,7 @@ impl MagatzemShell {
     pub fn new() -> Self {
         Self {
             title: "Magatzem".into(),
-            subtitle: "Cliente offline-first de almacén — Fundación Fase 1".into(),
+            subtitle: "Cliente offline-first de almacén — Señalética Industrial".into(),
         }
     }
 
@@ -109,7 +127,8 @@ impl Default for MagatzemShell {
 }
 
 impl Render for MagatzemShell {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = active_palette(cx);
         div()
             .size_full()
             .flex()
@@ -117,13 +136,23 @@ impl Render for MagatzemShell {
             .justify_center()
             .items_center()
             .gap_2()
-            .bg(rgb(0x18181b))
-            .text_color(rgb(0xf4f4f5))
-            .child(div().text_2xl().child(self.title.clone()))
+            .bg(p.app_bg)
+            .font_family(FONT_UI)
+            .text_color(p.text_primary)
+            .child(icon(IconName::Warehouse, 32.0, p.accent_bg))
             .child(
                 div()
-                    .text_sm()
-                    .text_color(rgb(0xa1a1aa))
+                    .font_family(FONT_DISPLAY)
+                    .text_size(px(TYPE_TITLE))
+                    .line_height(px(28.0))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(TYPE_CAPTION))
+                    .line_height(px(20.0))
+                    .text_color(p.text_muted)
                     .child(self.subtitle.clone()),
             )
     }

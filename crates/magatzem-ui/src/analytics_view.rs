@@ -8,7 +8,15 @@ use gpui::{
 use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::components::{
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
+    render_feedback_banner, render_kpi_tile, render_page_header, render_section_panel,
+    render_section_panel_flush, render_segmented_tab, render_status_badge, render_table_header,
+    render_tech_tag,
+};
+use crate::fonts::FONT_UI;
+use crate::icons::IconName;
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, active_palette, tabular_nums};
 
 /// Starter catalog template profiles aligned with `StarterTemplateProfile` (`contracts/api-v1/schemas.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -282,42 +290,6 @@ impl AnalyticsView {
             cb(profile, window, cx);
         }
     }
-
-    fn render_kpi_card(
-        palette: WarehousePalette,
-        id: &'static str,
-        label: &'static str,
-        value: String,
-        sublabel: String,
-    ) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(ElementId::Name(id.into()))
-            .flex_1()
-            .min_w(px(170.0))
-            .p_3()
-            .rounded_md()
-            .bg(palette.surface_bg)
-            .border_1()
-            .border_color(palette.border_subtle)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().text_xs().text_color(palette.text_muted).child(label))
-            .child(
-                div()
-                    .text_xl()
-                    .font_features(tabular_nums())
-                    .text_color(palette.text_primary)
-                    .child(value),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .font_features(tabular_nums())
-                    .text_color(palette.text_muted)
-                    .child(sublabel),
-            )
-    }
 }
 
 impl Focusable for AnalyticsView {
@@ -328,411 +300,335 @@ impl Focusable for AnalyticsView {
 
 impl Render for AnalyticsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = WarehousePalette::dark();
+        let p = active_palette(cx);
         let can_analytics = self.data.permissions.can_read_analytics();
         let can_manage = self.data.permissions.can_manage();
         let is_online = self.data.is_online;
         let window_days = self.data.window_days;
 
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_lg()
-                            .text_color(palette.text_primary)
-                            .child("Analítica ejecutiva y plantillas iniciales"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.text_muted)
-                            .child("KPIs semanales, Pareto ABC 80/15/5, ROP/EOQ (solo lectura online) y plantillas offline"),
-                    ),
-            )
-            .when(can_analytics, |row| {
-                row.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .id(ElementId::Name("analytics-window-90".into()))
-                                .debug_selector(|| "analytics-window-90".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if window_days == 90 {
-                                    palette.border_active
-                                } else {
-                                    palette.border_subtle
-                                })
-                                .bg(if window_days == 90 {
-                                    palette.accent_bg
-                                } else {
-                                    palette.elevated_bg
-                                })
-                                .text_xs()
-                                .text_color(if window_days == 90 {
-                                    palette.accent_fg
-                                } else {
-                                    palette.text_primary
-                                })
-                                .font_features(tabular_nums())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.trigger_refresh(90, window, cx);
-                                }))
-                                .child("90 d"),
-                        )
-                        .child(
-                            div()
-                                .id(ElementId::Name("analytics-window-180".into()))
-                                .debug_selector(|| "analytics-window-180".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(if window_days == 180 {
-                                    palette.border_active
-                                } else {
-                                    palette.border_subtle
-                                })
-                                .bg(if window_days == 180 {
-                                    palette.accent_bg
-                                } else {
-                                    palette.elevated_bg
-                                })
-                                .text_xs()
-                                .text_color(if window_days == 180 {
-                                    palette.accent_fg
-                                } else {
-                                    palette.text_primary
-                                })
-                                .font_features(tabular_nums())
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.trigger_refresh(180, window, cx);
-                                }))
-                                .child("180 d"),
-                        )
-                        .child(
-                            div()
-                                .id(ElementId::Name("analytics-refresh-btn".into()))
-                                .debug_selector(|| "analytics-refresh-btn".to_string())
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .bg(if is_online {
-                                    palette.accent_bg
-                                } else {
-                                    palette.surface_bg
-                                })
-                                .text_xs()
-                                .text_color(if is_online {
-                                    palette.accent_fg
-                                } else {
-                                    palette.text_muted
-                                })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.trigger_refresh(window_days, window, cx);
-                                }))
-                                .child(if self.data.loading {
-                                    "↻ Cargando…"
-                                } else {
-                                    "↻ Actualizar analítica"
-                                }),
-                        ),
-                )
-            });
+        let header_actions = can_analytics.then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(render_segmented_tab(
+                    p,
+                    "analytics-window-90",
+                    Some("analytics-window-90".to_string()),
+                    "90 d",
+                    None,
+                    window_days == 90,
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_refresh(90, window, cx);
+                    }),
+                ))
+                .child(render_segmented_tab(
+                    p,
+                    "analytics-window-180",
+                    Some("analytics-window-180".to_string()),
+                    "180 d",
+                    None,
+                    window_days == 180,
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_refresh(180, window, cx);
+                    }),
+                ))
+                .child(render_button(
+                    p,
+                    "analytics-refresh-btn",
+                    Some("analytics-refresh-btn".to_string()),
+                    if self.data.loading {
+                        "Cargando…"
+                    } else {
+                        "Actualizar analítica"
+                    },
+                    Some(IconName::ArrowsClockwise),
+                    if is_online {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    },
+                    ButtonSize::Sm,
+                    self.data.loading || !is_online,
+                    cx.listener(move |this, _, window, cx| {
+                        this.trigger_refresh(window_days, window, cx);
+                    }),
+                ))
+                .into_any_element()
+        });
 
         let analytics_section = if !can_analytics {
-            div()
-                .id(ElementId::Name("analytics-access-denied".into()))
-                .debug_selector(|| "analytics-access-denied".to_string())
-                .p_4()
-                .rounded_md()
-                .bg(palette.banner_bg)
-                .border_1()
-                .border_color(palette.banner_border)
-                .text_sm()
-                .text_color(palette.critical_fg)
-                .child("🔒 Acceso restringido: necesitas permiso analytics_read para consultar los 4 KPIs ejecutivos, ABC y ROP/EOQ.")
-                .into_any_element()
+            render_banner(
+                p,
+                Some("analytics-access-denied".to_string()),
+                BannerTone::Critical,
+                IconName::ShieldWarning,
+                "Acceso restringido: necesitas permiso analytics_read para consultar los 4 KPIs ejecutivos, ABC y ROP/EOQ.",
+            )
+            .id(ElementId::Name("analytics-access-denied".into()))
+            .into_any_element()
         } else {
-            let mut panel = div().flex().flex_col().gap_3();
+            let mut panel = div().flex_shrink_0().flex().flex_col().gap_3();
 
             if !is_online {
                 panel = panel.child(
-                    div()
-                        .id(ElementId::Name("analytics-offline-notice".into()))
-                        .debug_selector(|| "analytics-offline-notice".to_string())
-                        .p_3()
-                        .rounded_md()
-                        .bg(palette.warning_bg)
-                        .border_1()
-                        .border_color(palette.warning_fg)
-                        .text_sm()
-                        .text_color(palette.warning_fg)
-                        .child("▲ Sin conexión: las métricas analíticas (KPIs, ABC, ROP/EOQ) requieren conexión con el servidor."),
+                    render_banner(
+                        p,
+                        Some("analytics-offline-notice".to_string()),
+                        BannerTone::Warning,
+                        IconName::WifiSlash,
+                        "Sin conexión: las métricas analíticas (KPIs, ABC, ROP/EOQ) requieren conexión con el servidor.",
+                    )
+                    .id(ElementId::Name("analytics-offline-notice".into())),
                 );
             }
 
             if let Some(err) = &self.data.error_banner {
                 panel = panel.child(
-                    div()
-                        .id(ElementId::Name("analytics-error-banner".into()))
-                        .debug_selector(|| "analytics-error-banner".to_string())
-                        .p_3()
-                        .rounded_md()
-                        .bg(palette.banner_bg)
-                        .border_1()
-                        .border_color(palette.banner_border)
-                        .text_sm()
-                        .text_color(palette.critical_fg)
-                        .child(format!("▲ {err}")),
+                    render_banner(
+                        p,
+                        Some("analytics-error-banner".to_string()),
+                        BannerTone::Critical,
+                        IconName::XCircle,
+                        err.clone(),
+                    )
+                    .id(ElementId::Name("analytics-error-banner".into())),
                 );
             }
 
             if let Some(kpis) = &self.data.kpis {
                 if cost_coverage_below_100(&kpis.cost_coverage_pct) {
                     panel = panel.child(
-                        div()
-                            .id(ElementId::Name("analytics-cost-coverage-warning".into()))
-                            .debug_selector(|| "analytics-cost-coverage-warning".to_string())
-                            .p_3()
-                            .rounded_md()
-                            .bg(palette.warning_bg)
-                            .border_1()
-                            .border_color(palette.warning_fg)
-                            .font_features(tabular_nums())
-                            .text_sm()
-                            .text_color(palette.warning_fg)
-                            .child(format!(
-                                "▲ Cobertura de costos incompleta (< 100%): {}% — algunas valuaciones/GMROI pueden ser parciales.",
+                        render_banner(
+                            p,
+                            Some("analytics-cost-coverage-warning".to_string()),
+                            BannerTone::Warning,
+                            IconName::Warning,
+                            format!(
+                                "Cobertura de costos incompleta (< 100%): {}% — algunas valuaciones/GMROI pueden ser parciales.",
                                 kpis.cost_coverage_pct
-                            )),
+                            ),
+                        )
+                        .id(ElementId::Name("analytics-cost-coverage-warning".into())),
                     );
                 }
 
                 panel = panel.child(
                     div()
                         .id(ElementId::Name("analytics-kpis-grid".into()))
+                        .flex_shrink_0()
                         .debug_selector(|| "analytics-kpis-grid".to_string())
                         .flex()
                         .flex_wrap()
                         .gap_3()
-                        .child(Self::render_kpi_card(
-                            palette,
+                        .child(render_kpi_tile(
+                            p,
                             "kpi-doh",
-                            "DOH (Días de inventario)",
+                            None,
+                            "DOH (DÍAS INVENTARIO)",
                             kpis.days_of_inventory_on_hand
                                 .as_deref()
                                 .unwrap_or("—")
                                 .to_string(),
-                            "Cobertura operativa".to_string(),
+                            Some("Cobertura operativa".into()),
+                            IconName::Clock,
+                            StatusTone::Neutral,
+                            false,
+                            None,
                         ))
-                        .child(Self::render_kpi_card(
-                            palette,
+                        .child(render_kpi_tile(
+                            p,
                             "kpi-stockout-a",
-                            "% Stockout Cat. A",
+                            None,
+                            "% STOCKOUT CAT. A",
                             format!("{}%", kpis.category_a_stockout_pct),
-                            "Artículos críticos clase A".to_string(),
+                            Some("Artículos críticos clase A".into()),
+                            IconName::Warning,
+                            StatusTone::Warning,
+                            false,
+                            None,
                         ))
-                        .child(Self::render_kpi_card(
-                            palette,
+                        .child(render_kpi_tile(
+                            p,
                             "kpi-dead-stock",
-                            "Stock muerto (> 90 d)",
+                            None,
+                            "STOCK MUERTO (> 90 D)",
                             format!("{} uds", kpis.dead_stock_count),
-                            format!("Valor {} {}", kpis.dead_stock_value, kpis.currency),
+                            Some(format!("Valor {} {}", kpis.dead_stock_value, kpis.currency).into()),
+                            IconName::Package,
+                            StatusTone::Neutral,
+                            false,
+                            None,
                         ))
-                        .child(Self::render_kpi_card(
-                            palette,
+                        .child(render_kpi_tile(
+                            p,
                             "kpi-gmroi",
+                            None,
                             "GMROI",
                             kpis.gmroi.as_deref().unwrap_or("—").to_string(),
-                            format!("Cobertura costo {}%", kpis.cost_coverage_pct),
+                            Some(format!("Cobertura costo {}%", kpis.cost_coverage_pct).into()),
+                            IconName::ChartBar,
+                            StatusTone::Neutral,
+                            false,
+                            None,
                         )),
                 );
             } else if is_online {
-                panel = panel.child(
-                    div()
-                        .p_3()
-                        .rounded_md()
-                        .bg(palette.surface_bg)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_sm()
-                        .text_color(palette.text_muted)
-                        .child("Pulsa «↻ Actualizar analítica» para cargar los 4 KPIs y tablas ABC / ROP desde el servidor."),
-                );
+                panel = panel.child(render_banner(
+                    p,
+                    None,
+                    BannerTone::Info,
+                    IconName::Info,
+                    "Pulsa «Actualizar analítica» para cargar los 4 KPIs y tablas ABC / ROP desde el servidor.",
+                ));
             }
 
             if let Some(abc) = &self.data.abc {
-                let mut abc_card = div()
-                    .id(ElementId::Name("analytics-abc-card".into()))
-                    .debug_selector(|| "analytics-abc-card".to_string())
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface_bg)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                let mut abc_table = div()
+                    .id("analytics-abc-table")
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .justify_between()
-                            .items_center()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(palette.text_primary)
-                                    .child("Clasificación Pareto ABC (80/15/5)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(palette.text_muted)
-                                    .child(format!(
-                                        "Ventana {} d · Total {} {} · A:{} B:{} C:{}",
-                                        abc.window_days,
-                                        abc.total_consumption_value,
-                                        abc.currency,
-                                        abc.class_a_count,
-                                        abc.class_b_count,
-                                        abc.class_c_count
-                                    )),
-                            ),
-                    );
-
+                    .child(render_table_header(p, "CLASE · ARTÍCULO", "CONSUMO · ESTADO"));
+                let total = abc.items.len();
                 for (idx, item) in abc.items.iter().enumerate() {
-                    let status_badge = if item.is_stockout_or_low_stock {
-                        ("▲", "Bajo / Stockout")
+                    let (st_tone, st_icon, st_label) = if item.is_stockout_or_low_stock {
+                        (StatusTone::Warning, IconName::Warning, "Bajo / Stockout")
                     } else {
-                        ("✓", "Saludable")
+                        (StatusTone::Ok, IconName::CheckCircle, "Saludable")
                     };
-                    abc_card = abc_card.child(
+                    abc_table = abc_table.child(
                         div()
                             .id(ElementId::Name(format!("analytics-abc-row-{idx}").into()))
-                            .p_2()
-                            .rounded_sm()
-                            .bg(palette.elevated_bg)
+                            .px_3()
+                            .py_2()
+                            .when(idx + 1 < total, |r| {
+                                r.border_b_1().border_color(p.border_subtle)
+                            })
+                            .hover(move |s| s.bg(p.elevated_bg))
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_between()
                             .gap_3()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.text_primary)
-                                    .child(format!(
-                                        "[{}] {} · {}",
-                                        item.class, item.name, item.category
-                                    )),
-                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_3()
-                                    .font_features(tabular_nums())
-                                    .text_xs()
-                                    .child(
-                                        div().text_color(palette.text_muted).child(format!(
-                                            "Salidas: {} · Valor: {} ({}% / acum {}%)",
-                                            item.total_outflow_qty,
-                                            item.consumption_value,
-                                            item.value_share_pct,
-                                            item.cumulative_share_pct
-                                        )),
-                                    )
+                                    .gap_2()
+                                    .child(render_tech_tag(p, item.class.clone()))
                                     .child(
                                         div()
-                                            .text_color(if item.is_stockout_or_low_stock {
-                                                palette.warning_fg
-                                            } else {
-                                                palette.ok_fg
-                                            })
-                                            .child(format!(
-                                                "{} {} ({}/{})",
-                                                status_badge.0,
-                                                status_badge.1,
-                                                item.current_qty,
-                                                item.min_stock
-                                            )),
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_BODY))
+                                            .line_height(px(24.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child(format!("{} · {}", item.name, item.category)),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_3()
+                                    .font_features(tabular_nums())
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "Salidas: {} · Valor: {} ({}% / acum {}%)",
+                                                item.total_outflow_qty,
+                                                item.consumption_value,
+                                                item.value_share_pct,
+                                                item.cumulative_share_pct
+                                            )),
+                                    )
+                                    .child(render_status_badge(
+                                        p,
+                                        st_tone,
+                                        st_icon,
+                                        format!(
+                                            "{st_label} ({}/{})",
+                                            item.current_qty, item.min_stock
+                                        ),
+                                    )),
                             ),
                     );
                 }
-                panel = panel.child(abc_card);
+
+                panel = panel.child(render_section_panel_flush(
+                    p,
+                    "analytics-abc-card",
+                    Some("analytics-abc-card".to_string()),
+                    "Clasificación Pareto ABC (80/15/5)",
+                    None,
+                    Some(
+                        render_tech_tag(
+                            p,
+                            format!(
+                                "Ventana {} d · {} {} · A:{} B:{} C:{}",
+                                abc.window_days,
+                                abc.total_consumption_value,
+                                abc.currency,
+                                abc.class_a_count,
+                                abc.class_b_count,
+                                abc.class_c_count
+                            ),
+                        )
+                        .into_any_element(),
+                    ),
+                    abc_table.into_any_element(),
+                ));
             }
 
             if !self.data.recommendations.is_empty() {
-                let mut rop_card = div()
-                    .id(ElementId::Name("analytics-rop-card".into()))
-                    .debug_selector(|| "analytics-rop-card".to_string())
-                    .p_3()
-                    .rounded_md()
-                    .bg(palette.surface_bg)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                let mut rop_table = div()
+                    .id("analytics-rop-table")
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.text_primary)
-                            .child("Recomendaciones ROP / EOQ"),
-                    );
+                    .child(render_table_header(p, "ARTÍCULO · CATEGORÍA", "CONSUMO · ROP · EOQ"));
+                let total = self.data.recommendations.len();
                 for (idx, rec) in self.data.recommendations.iter().enumerate() {
                     let order_text = rec
                         .recommended_order_qty
                         .map_or_else(|| "EOQ N/D".to_string(), |q| format!("Pedir {q}"));
-                    rop_card = rop_card.child(
+                    rop_table = rop_table.child(
                         div()
                             .id(ElementId::Name(format!("analytics-rop-row-{idx}").into()))
-                            .p_2()
-                            .rounded_sm()
-                            .bg(palette.elevated_bg)
+                            .px_3()
+                            .py_2()
+                            .when(idx + 1 < total, |r| {
+                                r.border_b_1().border_color(p.border_subtle)
+                            })
+                            .hover(move |s| s.bg(p.elevated_bg))
                             .flex()
+                            .flex_wrap()
                             .justify_between()
                             .items_center()
                             .gap_3()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(palette.text_primary)
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_BODY))
+                                    .line_height(px(24.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
                                     .child(format!("{} · {}", rec.name, rec.category)),
                             )
                             .child(
                                 div()
+                                    .font_family(FONT_UI)
                                     .font_features(tabular_nums())
-                                    .text_xs()
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_muted)
                                     .child(format!(
-                                        "Consumo {}/d · ROP {}→{} · Par {} · Actual {} · {}",
+                                        "Consumo {}/d · ROP {}->{} · Par {} · Actual {} · {}",
                                         rec.daily_consumption,
                                         rec.current_min_stock,
                                         rec.recommended_min_stock,
@@ -743,91 +639,82 @@ impl Render for AnalyticsView {
                             ),
                     );
                 }
-                panel = panel.child(rop_card);
+                panel = panel.child(render_section_panel_flush(
+                    p,
+                    "analytics-rop-card",
+                    Some("analytics-rop-card".to_string()),
+                    "Recomendaciones ROP / EOQ",
+                    None,
+                    None,
+                    rop_table.into_any_element(),
+                ));
             }
 
             panel.into_any_element()
         };
 
-        let templates_section = {
-            let mut box_div = div()
-                .id(ElementId::Name("analytics-templates-section".into()))
-                .p_3()
-                .rounded_md()
-                .bg(palette.surface_bg)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.text_primary)
-                        .child("Plantillas iniciales de catálogo (encolado offline idempotente)"),
-                );
-
-            if !can_manage {
-                box_div = box_div.child(
-                    div()
-                        .id(ElementId::Name("analytics-templates-denied".into()))
-                        .debug_selector(|| "analytics-templates-denied".to_string())
-                        .text_xs()
-                        .text_color(palette.text_muted)
-                        .child("🔒 Requiere permiso inventory_manage para aplicar una plantilla inicial al almacén."),
-                );
-            } else {
-                let mut row = div().flex().flex_wrap().gap_2();
-                for profile in StarterTemplateProfileVm::ALL {
-                    let tpl_sel = format!("analytics-template-{}", profile.slug());
-                    row = row.child(
-                        div()
-                            .id(ElementId::Name(tpl_sel.clone().into()))
-                            .debug_selector(move || tpl_sel.clone())
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_3()
-                            .flex()
-                            .items_center()
-                            .rounded_md()
-                            .bg(palette.elevated_bg)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .text_xs()
-                            .text_color(palette.text_primary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.trigger_apply_template(profile, window, cx);
-                            }))
-                            .child(format!("+ {}", profile.label_es())),
-                    );
-                }
-                box_div = box_div.child(row);
+        let templates_body = if !can_manage {
+            render_banner(
+                p,
+                Some("analytics-templates-denied".to_string()),
+                BannerTone::Info,
+                IconName::ShieldWarning,
+                "Requiere permiso inventory_manage para aplicar una plantilla inicial al almacén.",
+            )
+            .id(ElementId::Name("analytics-templates-denied".into()))
+            .into_any_element()
+        } else {
+            let mut row = div().flex().flex_wrap().gap_2();
+            for profile in StarterTemplateProfileVm::ALL {
+                let tpl_sel = format!("analytics-template-{}", profile.slug());
+                row = row.child(render_button(
+                    p,
+                    ElementId::Name(tpl_sel.clone().into()),
+                    Some(tpl_sel),
+                    profile.label_es(),
+                    Some(IconName::Plus),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.trigger_apply_template(profile, window, cx);
+                    }),
+                ));
             }
-            box_div
+            row.into_any_element()
         };
+
+        let templates_section = render_section_panel(
+            p,
+            "analytics-templates-section",
+            None,
+            "Plantillas iniciales de catálogo",
+            Some("Carga un catálogo base listo para operar según el perfil del negocio.".into()),
+            None,
+            templates_body,
+        );
 
         div()
             .id(ElementId::Name("analytics-view-root".into()))
             .track_focus(&self.focus_handle)
             .size_full()
-            .p_4()
+            .overflow_y_scroll()
+            .p_5()
             .flex()
             .flex_col()
-            .gap_4()
-            .bg(palette.app_bg)
-            .child(header)
+            .gap_3()
+            .bg(p.app_bg)
+            .font_family(FONT_UI)
+            .child(render_page_header(
+                p,
+                "Analítica ejecutiva y plantillas",
+                Some("KPIs semanales, Pareto ABC 80/15/5, ROP/EOQ (solo lectura con conexión) y plantillas iniciales.".into()),
+                header_actions,
+            ))
             .when_some(self.feedback.clone(), |root, msg| {
                 root.child(
-                    div()
-                        .id(ElementId::Name("analytics-feedback".into()))
-                        .p_2()
-                        .rounded_md()
-                        .bg(palette.elevated_bg)
-                        .border_1()
-                        .border_color(palette.border_active)
-                        .text_xs()
-                        .text_color(palette.text_primary)
-                        .child(msg),
+                    render_feedback_banner(p, None, msg)
+                        .id(ElementId::Name("analytics-feedback".into())),
                 )
             })
             .child(analytics_section)

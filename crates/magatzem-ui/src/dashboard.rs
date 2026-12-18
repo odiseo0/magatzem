@@ -12,10 +12,20 @@ use magatzem_core::{
 };
 use uuid::Uuid;
 
+use crate::components::{
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
+    render_empty_state_with_action, render_feedback_banner, render_filter_chip, render_kpi_tile,
+    render_page_header, render_search_bar, render_section_panel, render_status_badge,
+    render_stepper_button, render_table_header, render_table_shell,
+};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::IconName;
 use crate::review_panel::{
     ConflictDiscardRequest, FailedMediaViewModel, PendingReviewViewModel, render_review_panel,
 };
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::theme::{
+    TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, WarehousePalette, active_palette, tabular_nums,
+};
 
 /// Callback invoked when the operator triggers `-1` or `+1` on a dashboard row.
 pub type QuickAdjustHandler = Arc<dyn Fn(QuickAdjustRequest, &mut Window, &mut App) + Send + Sync>;
@@ -222,7 +232,6 @@ pub struct DashboardFilterState {
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.FontFeatures.html
 pub struct DailyDashboardView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: DashboardData,
     filters: DashboardFilterState,
     focus_target: FocusTarget,
@@ -251,7 +260,6 @@ impl DailyDashboardView {
     pub fn new(data: DashboardData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             filters: DashboardFilterState::default(),
             focus_target: FocusTarget::Search,
@@ -622,6 +630,14 @@ impl DailyDashboardView {
         cx.notify();
     }
 
+    /// Sets the active alert filter explicitly without toggling off when already selected.
+    pub fn set_alert_filter_exact(&mut self, alert_filter: AlertFilter, cx: &mut Context<Self>) {
+        if self.filters.alert_filter != alert_filter {
+            self.filters.alert_filter = alert_filter;
+            cx.notify();
+        }
+    }
+
     /// Returns a read-only reference to the current dashboard data.
     #[must_use]
     pub fn data(&self) -> &DashboardData {
@@ -862,14 +878,7 @@ impl DailyDashboardView {
         }
     }
 
-    fn render_auth_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let panel_border = if self.focus_target() == FocusTarget::AuthPanel {
-            p.border_active
-        } else {
-            p.border_subtle
-        };
-
+    fn render_auth_panel(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = if !self.workspace_choices.is_empty() {
             "Elige el almacén a sincronizar"
         } else if self.auth_waiting_browser {
@@ -878,249 +887,185 @@ impl DailyDashboardView {
             "Autenticación segura vía goauthentik (PKCE)"
         };
 
-        let mut panel = div()
-            .id("auth-panel")
-            .debug_selector(|| "auth-panel".to_string())
-            .p_3()
-            .rounded_md()
-            .border_1()
-            .border_color(panel_border)
-            .bg(p.surface_bg)
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("🔑 Sesión con Authentik"),
-                    )
-                    .child(div().text_xs().text_color(p.text_muted).child(hint)),
-            )
-            .when_some(self.auth_error.clone(), |el, err| {
-                el.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(p.banner_border)
-                        .bg(p.banner_bg)
-                        .text_xs()
-                        .text_color(p.critical_fg)
-                        .child(format!("✕ {err}")),
-                )
-            });
+        let mut body = div().flex().flex_col().gap_3();
+
+        if let Some(err) = self.auth_error.clone() {
+            body = body.child(render_banner(
+                p,
+                None,
+                BannerTone::Critical,
+                IconName::XCircle,
+                err,
+            ));
+        }
 
         if !self.workspace_choices.is_empty() {
             let mut choices_row = div().flex().flex_wrap().items_center().gap_2();
             for opt in &self.workspace_choices {
                 let ws_id = opt.workspace_id;
                 let choice_id = format!("ws-choice-{ws_id}");
-                let choice_selector = choice_id.clone();
-                let label = format!("🏢 {} · {}", opt.name, opt.role_label);
-                choices_row = choices_row.child(
-                    div()
-                        .id(ElementId::Name(choice_id.into()))
-                        .debug_selector(move || choice_selector.clone())
-                        .min_h(px(QUICK_ACTION_MIN_PX))
-                        .px_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.border_active)
-                        .bg(p.elevated_bg)
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(p.text_primary)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.trigger_select_workspace(ws_id, window, cx);
-                        }))
-                        .child(label),
-                );
+                let label = format!("{} · {}", opt.name, opt.role_label);
+                choices_row = choices_row.child(render_button(
+                    p,
+                    ElementId::Name(choice_id.clone().into()),
+                    Some(choice_id),
+                    label,
+                    Some(IconName::Buildings),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        this.trigger_select_workspace(ws_id, window, cx);
+                    }),
+                ));
             }
-            panel = panel
+            body = body
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(p.text_primary)
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(20.0))
+                        .text_color(p.text_secondary)
                         .child("Selecciona un almacén activo:"),
                 )
                 .child(choices_row);
         } else if self.auth_waiting_browser {
-            panel = panel.child(
+            body = body.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .bg(p.warning_bg)
-                            .text_xs()
-                            .text_color(p.warning_fg)
-                            .child("◷ Esperando confirmación en el navegador…"),
-                    )
-                    .child(
-                        div()
-                            .id("auth-cancel-btn")
-                            .debug_selector(|| "auth-cancel-btn".to_string())
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_4()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.banner_border)
-                            .bg(p.critical_bg)
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.critical_fg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_cancel_auth(window, cx);
-                            }))
-                            .child("✕ Cancelar"),
-                    ),
+                    .child(render_status_badge(
+                        p,
+                        StatusTone::Warning,
+                        IconName::Clock,
+                        "Esperando confirmación en el navegador…",
+                    ))
+                    .child(render_button(
+                        p,
+                        "auth-cancel-btn",
+                        Some("auth-cancel-btn".to_string()),
+                        "Cancelar",
+                        Some(IconName::X),
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        false,
+                        cx.listener(|this, _, window, cx| {
+                            this.trigger_cancel_auth(window, cx);
+                        }),
+                    )),
             );
         } else {
-            panel = panel.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .id("auth-start-btn")
-                            .debug_selector(|| "auth-start-btn".to_string())
-                            .min_h(px(QUICK_ACTION_MIN_PX))
-                            .px_4()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(p.border_active)
-                            .bg(p.accent_bg)
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.accent_fg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.trigger_start_auth(window, cx);
-                            }))
-                            .child("🔑 Iniciar sesión con Authentik"),
-                    ),
+            body = body.child(
+                div().flex().items_center().gap_2().child(render_button(
+                    p,
+                    "auth-start-btn",
+                    Some("auth-start-btn".to_string()),
+                    "Iniciar sesión con Authentik",
+                    Some(IconName::Key),
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_start_auth(window, cx);
+                    }),
+                )),
             );
         }
 
-        panel
+        render_section_panel(
+            p,
+            "auth-panel",
+            Some("auth-panel".to_string()),
+            "Sesión con Authentik",
+            Some(hint.into()),
+            None,
+            body.into_any_element(),
+        )
     }
 
-    fn render_header(&self) -> impl IntoElement {
-        let p = self.palette;
+    fn render_header(&self, p: WarehousePalette) -> impl IntoElement {
         let ws_title = if self.data.workspace_name.trim().is_empty() {
             "Tablero de Estado Diario".to_string()
         } else {
             format!("Tablero de Estado Diario — {}", self.data.workspace_name)
         };
 
-        div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(ws_title),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child("Operación local-first · ajusta existencias con -1 / +1 o lector HID"),
-                    ),
-            )
+        render_page_header(
+            p,
+            ws_title,
+            Some("Ajusta existencias en segundos con -1 / +1 o lector HID.".into()),
+            None,
+        )
     }
 
-    fn render_alert_band(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+    fn render_alert_band(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let alerts = self.data.alerts;
-        let (expiring_bg, expiring_fg) = if alerts.expiring_30d > 0 {
-            (p.warning_bg, p.warning_fg)
+        let out_tone = if alerts.out_of_stock > 0 {
+            StatusTone::Critical
         } else {
-            (p.elevated_bg, p.text_primary)
+            StatusTone::Neutral
+        };
+        let low_tone = if alerts.low_stock > 0 {
+            StatusTone::Warning
+        } else {
+            StatusTone::Neutral
+        };
+        let expiring_tone = if alerts.expiring_30d > 0 {
+            StatusTone::Warning
+        } else {
+            StatusTone::Neutral
         };
 
         let mut band = div()
+            .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap_3()
             .child(self.render_alert_card(
+                p,
                 "alert-out-of-stock",
-                "✕",
-                "Agotados",
+                IconName::XCircle,
+                "AGOTADOS",
                 alerts.out_of_stock,
                 AlertFilter::OutOfStock,
-                p.critical_bg,
-                p.critical_fg,
+                out_tone,
                 cx,
             ))
             .child(self.render_alert_card(
+                p,
                 "alert-low-stock",
-                "▲",
-                "Bajo mínimo",
+                IconName::Warning,
+                "BAJO MÍNIMO",
                 alerts.low_stock,
                 AlertFilter::LowStock,
-                p.warning_bg,
-                p.warning_fg,
+                low_tone,
                 cx,
             ));
 
         if alerts.expired > 0 {
             band = band.child(self.render_alert_card(
+                p,
                 "alert-expired",
-                "✕",
-                "Vencidos",
+                IconName::XCircle,
+                "VENCIDOS",
                 alerts.expired,
                 AlertFilter::Expired,
-                p.critical_bg,
-                p.critical_fg,
+                StatusTone::Critical,
                 cx,
             ));
         }
 
         band = band.child(self.render_alert_card(
+            p,
             "alert-expiring-30d",
-            "◷",
-            "Por vencer 30d",
+            IconName::Clock,
+            "POR VENCER 30D",
             alerts.expiring_30d,
             AlertFilter::Expiring30d,
-            expiring_bg,
-            expiring_fg,
+            expiring_tone,
             cx,
         ));
 
@@ -1128,13 +1073,13 @@ impl DailyDashboardView {
         let pending_review_count = self.data.effective_pending_review_count();
         if pending_review_count > 0 {
             band = band.child(self.render_alert_card(
+                p,
                 "alert-pending-review",
-                "!",
-                "Por revisar",
+                IconName::Flag,
+                "POR REVISAR",
                 pending_review_count,
                 AlertFilter::PendingReview,
-                p.critical_bg,
-                p.critical_fg,
+                StatusTone::Critical,
                 cx,
             ));
         }
@@ -1145,77 +1090,43 @@ impl DailyDashboardView {
     #[allow(clippy::too_many_arguments)]
     fn render_alert_card(
         &self,
+        p: WarehousePalette,
         id: &'static str,
-        icon: &'static str,
+        icon_name: IconName,
         label: &'static str,
         count: usize,
         filter: AlertFilter,
-        bg: gpui::Rgba,
-        fg: gpui::Rgba,
+        tone: StatusTone,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette;
         let active = self.filters.alert_filter == filter;
-        let border = if active { p.border_active } else { p.border_subtle };
-        let label_text = if active {
-            format!("● {label}")
-        } else {
-            label.to_string()
-        };
-
-        div()
-            .id(id)
-            .debug_selector(move || id.to_string())
-            .min_w(px(155.0))
-            .min_h(px(QUICK_ACTION_MIN_PX))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_2()
-            .border_color(border)
-            .bg(bg)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| {
+        render_kpi_tile(
+            p,
+            id,
+            Some(id.to_string()),
+            label,
+            count.to_string(),
+            None,
+            icon_name,
+            tone,
+            active,
+            Some(Box::new(cx.listener(move |this, _, _, cx| {
                 this.set_alert_filter(filter, cx);
-            }))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(fg)
-                    .child(icon)
-                    .child(label_text),
-            )
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .font_features(tabular_nums())
-                    .text_color(fg)
-                    .child(count.to_string()),
-            )
+            }))),
+        )
     }
 
-    fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let search_text = if self.filters.search_query.is_empty() {
-            "Buscar por nombre, SKU, código o ubicación (teclea o escanea)...".to_string()
-        } else {
-            self.filters.search_query.clone()
-        };
-        let search_color = if self.filters.search_query.is_empty() {
-            p.text_muted
-        } else {
-            p.text_primary
-        };
-
-        let mut kind_row = div().flex().flex_wrap().items_center().gap_2();
+    fn render_filter_bar(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut kind_row = div().flex().flex_wrap().items_center().gap_1p5().child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(px(TYPE_CAPTION))
+                .line_height(px(16.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .pr_1()
+                .child("Tipo:"),
+        );
         let kinds = [
             ("kind-all", "Todos", None),
             ("kind-consumable", "Consumibles", Some(ItemKind::Consumable)),
@@ -1228,8 +1139,10 @@ impl DailyDashboardView {
         ];
         for (id, label, kind) in kinds {
             let active = self.filters.item_kind == kind;
-            kind_row = kind_row.child(self.render_filter_chip(
+            kind_row = kind_row.child(render_filter_chip(
+                p,
                 ElementId::Name(id.into()),
+                None,
                 label,
                 active,
                 cx.listener(move |this, _, _, cx| {
@@ -1238,21 +1151,38 @@ impl DailyDashboardView {
             ));
         }
 
-        let mut loc_row = div().flex().flex_wrap().items_center().gap_2().child(
-            self.render_filter_chip(
+        let mut loc_row = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .font_family(FONT_UI)
+                    .text_size(px(TYPE_CAPTION))
+                    .line_height(px(16.0))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(p.text_muted)
+                    .pr_1()
+                    .child("Ubicación:"),
+            )
+            .child(render_filter_chip(
+                p,
                 ElementId::Name("loc-all".into()),
+                None,
                 "Todas las ubicaciones",
                 self.filters.location_id.is_none(),
                 cx.listener(|this, _, _, cx| {
                     this.set_location_filter(None, cx);
                 }),
-            ),
-        );
+            ));
         for loc in &self.data.locations {
             let loc_id = loc.id;
             let active = self.filters.location_id == Some(loc_id);
-            loc_row = loc_row.child(self.render_filter_chip(
+            loc_row = loc_row.child(render_filter_chip(
+                p,
                 ElementId::Name(format!("loc-{loc_id}").into()),
+                None,
                 loc.name.clone(),
                 active,
                 cx.listener(move |this, _, _, cx| {
@@ -1261,102 +1191,50 @@ impl DailyDashboardView {
             ));
         }
 
-        let search_border = if self.focus_target() == FocusTarget::Search && self.auth_prompt_visible {
-            p.border_active
-        } else {
-            p.border_subtle
-        };
+        let search_focused =
+            self.focus_target() == FocusTarget::Search && !self.auth_prompt_visible;
 
         div()
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_2()
+            .child(render_search_bar(
+                p,
+                "search-filter-box",
+                &self.filters.search_query,
+                "Buscar por nombre, SKU, código o ubicación (teclea o escanea)...",
+                search_focused,
+                cx.listener(|this, _, _, cx| {
+                    this.set_focus_target(FocusTarget::Search, cx);
+                }),
+                cx.listener(|this, _, _, cx| {
+                    this.set_search_query("", cx);
+                }),
+            ))
             .child(
                 div()
-                    .id("search-filter-box")
-                    .min_h(px(44.0))
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(search_border)
-                    .bg(p.surface_bg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.set_focus_target(FocusTarget::Search, cx);
-                    }))
-                    .child(div().text_sm().text_color(search_color).child(search_text))
-                    .when(!self.filters.search_query.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .id("clear-search")
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_3()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_sm()
-                                .bg(p.elevated_bg)
-                                .text_xs()
-                                .text_color(p.text_primary)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.set_search_query("", cx);
-                                }))
-                                .child("Limpiar"),
-                        )
-                    }),
+                    .gap_4()
+                    .child(kind_row)
+                    .child(loc_row),
             )
-            .child(kind_row)
-            .child(loc_row)
     }
 
-    fn render_filter_chip(
+    fn render_row(
         &self,
-        id: ElementId,
-        label: impl Into<SharedString>,
-        active: bool,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+        p: WarehousePalette,
+        row: &DashboardRowViewModel,
+        is_last: bool,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let p = self.palette;
-        let bg = if active { p.accent_bg } else { p.surface_bg };
-        let fg = if active { p.accent_fg } else { p.text_muted };
-        let border = if active { p.border_active } else { p.border_subtle };
-        let label_text = if active {
-            format!("✓ {}", label.into())
-        } else {
-            label.into().to_string()
-        };
-
-        div()
-            .id(id)
-            .min_h(px(QUICK_ACTION_MIN_PX))
-            .px_3()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded_md()
-            .border_2()
-            .border_color(border)
-            .bg(bg)
-            .text_xs()
-            .text_color(fg)
-            .cursor_pointer()
-            .on_click(on_click)
-            .child(label_text)
-    }
-
-    fn render_row(&self, row: &DashboardRowViewModel, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
         let badge = status_badge(row.stock_status);
-        let (badge_bg, badge_fg) = match row.stock_status {
-            StockStatus::OutOfStock => (p.critical_bg, p.critical_fg),
-            StockStatus::LowStock => (p.warning_bg, p.warning_fg),
-            StockStatus::Ok => (p.ok_bg, p.ok_fg),
+        let (badge_tone, badge_icon) = match row.stock_status {
+            StockStatus::OutOfStock => (StatusTone::Critical, IconName::XCircle),
+            StockStatus::LowStock => (StatusTone::Warning, IconName::Warning),
+            StockStatus::Ok => (StatusTone::Ok, IconName::CheckCircle),
         };
 
         let sku_text = row.sku.as_deref().unwrap_or("Sin SKU");
@@ -1365,9 +1243,9 @@ impl DailyDashboardView {
             .as_deref()
             .unwrap_or("Sin ubicación asignada");
         let expiry_tag = if row.has_expired_batch {
-            Some(("✕ Lote vencido", p.critical_bg, p.critical_fg))
+            Some((StatusTone::Critical, IconName::XCircle, "Lote vencido"))
         } else if row.has_expiring_30d_batch {
-            Some(("◷ Vence ≤30d", p.warning_bg, p.warning_fg))
+            Some((StatusTone::Warning, IconName::Clock, "Vence ≤30d"))
         } else {
             None
         };
@@ -1383,20 +1261,18 @@ impl DailyDashboardView {
         let minus_id = format!("{row_key}-minus");
         let plus_id = format!("{row_key}-plus");
         let detail_id = format!("{row_key}-detail");
-        let minus_selector = minus_id.clone();
-        let plus_selector = plus_id.clone();
-        let detail_selector = detail_id.clone();
         let has_open_item = self.on_open_item.is_some();
 
         div()
-            .id(ElementId::Name(row_key.clone().into()))
+            .id(ElementId::Name(row_key.into()))
+            .flex_shrink_0()
             .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(p.border_subtle)
+            .py_2p5()
+            .when(!is_last, |el| el.border_b_1().border_color(p.border_subtle))
             .bg(p.surface_bg)
+            .hover(move |s| s.bg(p.elevated_bg))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_4()
@@ -1410,47 +1286,34 @@ impl DailyDashboardView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_BODY))
+                                    .line_height(px(24.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .child(row.name.clone()),
                             )
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(badge_bg)
-                                    .text_xs()
-                                    .text_color(badge_fg)
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(badge.icon)
-                                    .child(badge.label),
-                            ),
+                            .child(render_status_badge(p, badge_tone, badge_icon, badge.label)),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .text_xs()
+                            .font_family(FONT_UI)
+                            .font_features(tabular_nums())
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(20.0))
                             .text_color(p.text_muted)
                             .child(format!("{sku_text} · {loc_text} · {}", row.category))
-                            .when_some(expiry_tag, |meta, (tag, tag_bg, tag_fg)| {
-                                meta.child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(tag_bg)
-                                        .text_color(tag_fg)
-                                        .child(tag),
-                                )
+                            .when_some(expiry_tag, |meta, (tone, ic, tag)| {
+                                meta.child(render_status_badge(p, tone, ic, tag))
                             }),
                     ),
             )
@@ -1468,14 +1331,18 @@ impl DailyDashboardView {
                             .items_end()
                             .child(
                                 div()
-                                    .text_lg()
+                                    .font_family(FONT_DISPLAY)
+                                    .text_size(px(TYPE_SUBHEADING))
+                                    .line_height(px(24.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(p.text_primary)
                                     .child(format!("{} {unit}", row.folded_qty)),
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
                                     .text_color(p.text_muted)
                                     .child(if row.item_total_folded_qty != row.folded_qty {
                                         format!(
@@ -1489,95 +1356,60 @@ impl DailyDashboardView {
                                     }),
                             ),
                     )
-                    // Far right: Ergonomic >= 36px -1 / +1 controls (Fitts's Law).
+                    // Far right: Ergonomic >= 36px -1 / +1 neutral high-contrast controls (Fitts's Law + Von Restorff).
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(
-                                div()
-                                    .id(ElementId::Name(minus_id.into()))
-                                    .debug_selector(move || minus_selector.clone())
-                                    .min_w(px(QUICK_ACTION_MIN_PX))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.elevated_bg)
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_quick_adjust(
-                                            item_id,
-                                            location_id,
-                                            -1,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("-1"),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(plus_id.into()))
-                                    .debug_selector(move || plus_selector.clone())
-                                    .min_w(px(QUICK_ACTION_MIN_PX))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2()
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.border_active)
-                                    .bg(p.accent_bg)
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.accent_fg)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.trigger_quick_adjust(
-                                            item_id,
-                                            location_id,
-                                            1,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("+1"),
-                            )
+                            .child(render_stepper_button(
+                                p,
+                                ElementId::Name(minus_id.clone().into()),
+                                minus_id,
+                                "-1",
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.trigger_quick_adjust(
+                                        item_id,
+                                        location_id,
+                                        -1,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(render_stepper_button(
+                                p,
+                                ElementId::Name(plus_id.clone().into()),
+                                plus_id,
+                                "+1",
+                                true,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.trigger_quick_adjust(
+                                        item_id,
+                                        location_id,
+                                        1,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
                             .when(has_open_item, |actions| {
-                                actions.child(
-                                    div()
-                                        .id(ElementId::Name(detail_id.into()))
-                                        .debug_selector(move || detail_selector.clone())
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_2p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(p.border_subtle)
-                                        .bg(p.surface_bg)
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(p.text_primary)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(handler) = this.on_open_item.clone() {
-                                                handler(item_id, window, cx);
-                                            }
-                                        }))
-                                        .child("Ficha →"),
-                                )
+                                actions.child(render_button(
+                                    p,
+                                    ElementId::Name(detail_id.clone().into()),
+                                    Some(detail_id),
+                                    "Ficha",
+                                    Some(IconName::ArrowRight),
+                                    ButtonVariant::Ghost,
+                                    ButtonSize::Sm,
+                                    false,
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(handler) = this.on_open_item.clone() {
+                                            handler(item_id, window, cx);
+                                        }
+                                    }),
+                                ))
                             }),
                     ),
             )
@@ -1592,7 +1424,7 @@ impl Focusable for DailyDashboardView {
 
 impl Render for DailyDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
         let filtered = self.filtered_rows();
         let show_actionable_review = self.filters.alert_filter == AlertFilter::PendingReview
             && (!self.data.pending_review.is_empty() || !self.data.failed_media.is_empty());
@@ -1608,13 +1440,11 @@ impl Render for DailyDashboardView {
                 })
             });
 
-        let mut list = div()
+        let mut list_rows = div()
             .id("dashboard-rows")
-            .flex_1()
-            .overflow_y_scroll()
+            .flex_shrink_0()
             .flex()
-            .flex_col()
-            .gap_2();
+            .flex_col();
 
         if filtered.is_empty() {
             let empty_msg = if self.loading {
@@ -1626,54 +1456,78 @@ impl Render for DailyDashboardView {
             } else {
                 "No hay artículos que coincidan con los filtros activos."
             };
-            list = list.child(
-                div()
-                    .p_4()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .text_sm()
-                    .text_color(p.text_muted)
-                    .child(empty_msg),
-            );
+            let has_active_filters = self.filters != DashboardFilterState::default();
+            let reset_cta = (!self.loading && self.fatal_error.is_none() && has_active_filters).then(|| {
+                render_button(
+                    p,
+                    "dashboard-reset-filters",
+                    None,
+                    "Limpiar filtros",
+                    Some(IconName::X),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    false,
+                    cx.listener(|this, _, _, cx| {
+                        this.filters = DashboardFilterState::default();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element()
+            });
+            let empty_detail = if self.loading || self.fatal_error.is_some() {
+                None
+            } else {
+                Some("Ajusta la búsqueda, borra los filtros o escanea un código HID.".into())
+            };
+            list_rows = list_rows.child(render_empty_state_with_action(
+                p,
+                IconName::Package,
+                empty_msg,
+                empty_detail,
+                reset_cta,
+            ));
         } else {
-            for row in filtered {
-                list = list.child(self.render_row(row, cx));
+            let total_rows = filtered.len();
+            for (idx, row) in filtered.into_iter().enumerate() {
+                list_rows = list_rows.child(self.render_row(p, row, idx + 1 == total_rows, cx));
             }
         }
+
+        let table = render_table_shell(p, "dashboard-table-shell")
+            .child(render_table_header(
+                p,
+                "ARTÍCULO · ESTADO · UBICACIÓN",
+                "EXISTENCIAS · AJUSTE RÁPIDO",
+            ))
+            .child(list_rows);
 
         div()
             .id("daily-dashboard-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
+            .font_family(FONT_UI)
             .text_color(p.text_primary)
-            .child(self.render_header())
+            .child(self.render_header(p))
             .when(self.auth_prompt_visible, |root| {
-                root.child(self.render_auth_panel(cx))
+                root.child(self.render_auth_panel(p, cx))
             })
-            .child(self.render_alert_band(cx))
-            .child(self.render_filter_bar(cx))
+            .child(self.render_alert_band(p, cx))
+            .child(self.render_filter_bar(p, cx))
             .when_some(self.fatal_error.clone(), |root, msg| {
-                root.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.banner_border)
-                        .bg(p.banner_bg)
-                        .font_features(tabular_nums())
-                        .text_sm()
-                        .text_color(p.critical_fg)
-                        .child(format!("✕ {msg}")),
-                )
+                root.child(render_banner(
+                    p,
+                    None,
+                    BannerTone::Critical,
+                    IconName::XCircle,
+                    msg,
+                ))
             })
             .when(show_actionable_review, |root| {
                 root.child(render_review_panel(
@@ -1685,36 +1539,18 @@ impl Render for DailyDashboardView {
                 ))
             })
             .when_some(review_notice, |root, notice| {
-                root.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.warning_fg)
-                        .bg(p.warning_bg)
-                        .font_features(tabular_nums())
-                        .text_sm()
-                        .text_color(p.warning_fg)
-                        .child(format!("▲ {notice}")),
-                )
+                root.child(render_banner(
+                    p,
+                    None,
+                    BannerTone::Warning,
+                    IconName::Warning,
+                    notice,
+                ))
             })
             .when_some(self.feedback_banner.clone(), |root, msg| {
-                root.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(p.banner_border)
-                        .bg(p.banner_bg)
-                        .font_features(tabular_nums())
-                        .text_sm()
-                        .text_color(p.critical_fg)
-                        .child(format!("✕ {msg}")),
-                )
+                root.child(render_feedback_banner(p, None, msg))
             })
-            .child(list)
+            .child(table)
     }
 }
 

@@ -11,18 +11,18 @@ use magatzem_core::WorkspaceRole;
 use magatzem_storage::{MediaPurpose, StorageResult};
 use magatzem_sync::{KeyringSessionStore, SessionStore};
 use magatzem_ui::{
-    AbcClassificationVm, AbcSkuRowVm, AnalyticsData, AnalyticsView, AppSection, BatchIntakeRequest,
-    CatalogData, CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest,
-    CatalogView, ConflictDiscardRequest, CreateIncidentRequest, CreateTokenRequest,
-    CreatedIntegrationTokenVm, CycleCountBatchIntakeTarget, CycleCountData, CycleCountView,
-    DailyDashboardView, DashboardData, HardwareBridge, IncidentsData, IncidentsView,
-    IntegrationTokenVm, ItemDetailData, ItemDetailView, QuarantineBatchRequest, QuickAdjustRequest,
-    ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
-    ReplenishmentRecommendationVm, ResolveIncidentRequest, RestockData, RestockView,
-    RfidTagVm, SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest,
-    StarterTemplateProfileVm, SubmitCycleCountRequest, TransferOutRequest,
-    UpdateMemberPermsRequest, WarehousePalette, WeeklyKpisVm, WorkspaceAdminData,
-    WorkspaceAdminView, WorkspaceMemberVm, render_navigation_bar,
+    AbcClassificationVm, AbcSkuRowVm, AlertFilter, AnalyticsData, AnalyticsView, AppSection,
+    BatchIntakeRequest, CatalogData, CatalogSaveItemRequest, CatalogSaveLocationRequest,
+    CatalogSaveSupplierRequest, CatalogView, ConflictDiscardRequest, CreateIncidentRequest,
+    CreateTokenRequest, CreatedIntegrationTokenVm, CycleCountBatchIntakeTarget, CycleCountData,
+    CycleCountView, DailyDashboardView, DashboardData, FONT_UI, HardwareBridge, IncidentsData,
+    IncidentsView, IntegrationTokenVm, ItemDetailData, ItemDetailView, QuarantineBatchRequest,
+    QuickAdjustRequest, ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
+    ReplenishmentRecommendationVm, ResolveIncidentRequest, RestockData, RestockView, RfidTagVm,
+    SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest, StarterTemplateProfileVm,
+    SubmitCycleCountRequest, TransferOutRequest, UpdateMemberPermsRequest, WeeklyKpisVm,
+    WorkspaceAdminData, WorkspaceAdminView, WorkspaceMemberVm, active_palette, render_sidebar,
+    toggle_theme,
 };
 
 /// File picker callback invoked when attaching a local photo (defaults to `gpui::App::prompt_for_paths`).
@@ -73,6 +73,7 @@ use crate::sync_worker::{SyncUiEvent, SyncWorkerHandle, format_sync_error_es};
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.App.html#method.open_url
 pub struct DesktopRootView {
     active_section: AppSection,
+    sidebar_collapsed: bool,
     active_item_id: Option<Uuid>,
     dashboard: Entity<DailyDashboardView>,
     catalog: Entity<CatalogView>,
@@ -302,6 +303,18 @@ impl DesktopRootView {
         self.active_section
     }
 
+    /// Returns whether the left navigation sidebar is currently collapsed.
+    #[must_use]
+    pub const fn is_sidebar_collapsed(&self) -> bool {
+        self.sidebar_collapsed
+    }
+
+    /// Toggles the collapsible navigation sidebar width.
+    pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
+        cx.notify();
+    }
+
     /// Replaces the platform photo picker (used by headless `#[gpui::test]` suites).
     pub fn set_photo_picker(&mut self, picker: PhotoPickerHandler) {
         self.photo_picker = picker;
@@ -314,18 +327,30 @@ impl DesktopRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let normalized = match section {
-            AppSection::Review => AppSection::Dashboard,
-            other => other,
-        };
-        if normalized != AppSection::Dashboard {
+        let (role, perms, pending_review) = {
             let dash = self.dashboard.read(cx).data();
-            if !normalized.is_accessible(dash.role, dash.permissions, dash.pending_review.len()) {
-                return;
-            }
+            (dash.role, dash.permissions, dash.effective_pending_review_count())
+        };
+        if !section.is_accessible(role, perms, pending_review) {
+            return;
         }
-        self.active_section = normalized;
-        match normalized {
+        match section {
+            AppSection::Review => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_alert_filter_exact(AlertFilter::PendingReview, cx);
+                });
+            }
+            AppSection::Dashboard => {
+                self.dashboard.update(cx, |view, cx| {
+                    if view.filters().alert_filter == AlertFilter::PendingReview {
+                        view.set_alert_filter_exact(AlertFilter::All, cx);
+                    }
+                });
+            }
+            _ => {}
+        }
+        self.active_section = section;
+        match section {
             AppSection::Catalog => {
                 let fh = self.catalog.focus_handle(cx);
                 window.focus(&fh, cx);
@@ -805,6 +830,7 @@ impl DesktopRootView {
 
         Self {
             active_section: AppSection::Dashboard,
+            sidebar_collapsed: false,
             active_item_id: None,
             dashboard,
             catalog,
@@ -1191,7 +1217,7 @@ impl DesktopRootView {
             worker.start_authentik_login();
         } else {
             self.dashboard.update(cx, |view, cx| {
-                view.set_auth_error(Some("Trabajador de sincronización no disponible.".into()), cx);
+                view.set_auth_error(Some("Servicio de conexión no disponible.".into()), cx);
             });
         }
     }
@@ -1207,7 +1233,7 @@ impl DesktopRootView {
             worker.select_workspace(workspace_id);
         } else {
             self.dashboard.update(cx, |view, cx| {
-                view.set_auth_error(Some("Trabajador de sincronización no disponible.".into()), cx);
+                view.set_auth_error(Some("Servicio de conexión no disponible.".into()), cx);
             });
         }
     }
@@ -1684,7 +1710,7 @@ impl DesktopRootView {
                         root.catalog.update(cx, |v, cx| v.replace_data(cat_data, cx));
                         root.analytics.update(cx, |v, cx| {
                             v.set_feedback(
-                                Some(format!("Plantilla «{label}» encolada para sincronización.").into()),
+                                Some(format!("Plantilla «{label}» aplicada localmente.").into()),
                                 cx,
                             );
                         });
@@ -1749,7 +1775,7 @@ impl DesktopRootView {
                         root.workspace_admin.update(cx, |v, cx| {
                             v.replace_local_data(data, cx);
                             v.set_feedback(
-                                Some("Etiqueta RFID guardada y encolada en outbox.".into()),
+                                Some("Etiqueta RFID guardada localmente.".into()),
                                 cx,
                             );
                         });
@@ -2017,7 +2043,7 @@ impl Focusable for DesktopRootView {
 
 impl Render for DesktopRootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = WarehousePalette::dark();
+        let palette = active_palette(cx);
         let dash = self.dashboard.read(cx).data();
         let workspace_name = dash.workspace_name.clone();
         let role = dash.role;
@@ -2040,20 +2066,27 @@ impl Render for DesktopRootView {
         div()
             .size_full()
             .flex()
-            .flex_col()
+            .flex_row()
             .bg(palette.app_bg)
-            .child(render_navigation_bar(
-                palette,
+            .font_family(FONT_UI)
+            .child(render_sidebar(
                 &workspace_name,
                 role,
                 permissions,
                 self.active_section,
                 open_incidents,
                 pending_review,
+                self.sidebar_collapsed,
                 cx,
                 |root, sec, window, cx| root.open_section(sec, window, cx),
+                |_root, _window, cx| {
+                    toggle_theme(cx);
+                },
+                |root, _window, cx| {
+                    root.toggle_sidebar(cx);
+                },
             ))
-            .child(div().flex_1().min_h_0().child(body))
+            .child(div().flex_1().min_w_0().min_h_0().child(body))
     }
 }
 

@@ -12,8 +12,17 @@ use magatzem_core::whatsapp::{
 use magatzem_core::{CountingUnit, WorkspacePermissions};
 use uuid::Uuid;
 
+use crate::components::{
+    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
+    render_feedback_banner, render_filter_chip, render_page_header, render_section_panel,
+    render_section_panel_flush, render_status_badge, render_table_header,
+};
 use crate::dashboard::unit_label_es;
-use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::icons::IconName;
+use crate::theme::{
+    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, active_palette, tabular_nums,
+};
 
 /// Lifecycle state rendered with explicit icon + text (never color alone).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -34,6 +43,17 @@ impl RestockOrderStatusVm {
             Self::Receiving => ("⇩", "Recibiendo"),
             Self::Received => ("✓", "Recibida"),
             Self::Cancelled => ("✕", "Cancelada"),
+        }
+    }
+
+    #[must_use]
+    pub const fn icon_and_tone(self) -> (IconName, StatusTone) {
+        match self {
+            Self::Draft => (IconName::ClipboardText, StatusTone::Neutral),
+            Self::Sent => (IconName::ArrowRight, StatusTone::Accent),
+            Self::Receiving => (IconName::Truck, StatusTone::Warning),
+            Self::Received => (IconName::CheckCircle, StatusTone::Ok),
+            Self::Cancelled => (IconName::XCircle, StatusTone::Critical),
         }
     }
 }
@@ -149,7 +169,6 @@ pub type OpenReceivingOrderHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + S
 /// printable plain-text preview, draft persistence, and `Draft -> Sent` transitions.
 pub struct RestockView {
     focus_handle: FocusHandle,
-    palette: WarehousePalette,
     data: RestockData,
     focus_field: RestockFocusField,
     printable_preview: Option<String>,
@@ -164,7 +183,6 @@ impl RestockView {
     pub fn new(data: RestockData, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
-            palette: WarehousePalette::dark(),
             data,
             focus_field: RestockFocusField::None,
             printable_preview: None,
@@ -423,6 +441,13 @@ impl RestockView {
             }
             return;
         }
+        if (event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform)
+            && !event.prefer_character_input
+        {
+            return;
+        }
         if let Some(text) = event.keystroke.key_char.as_deref()
             && !text.is_empty()
             && text.chars().all(|c| c.is_ascii_digit())
@@ -446,26 +471,264 @@ impl Focusable for RestockView {
 
 impl Render for RestockView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
+        let p = active_palette(cx);
 
-        let mut cards = div().flex().flex_col().gap_3();
-        for (g_idx, group) in self.data.suggestion_groups.iter().enumerate() {
-            let mut lines_box = div().flex().flex_col().gap_1p5();
-            for (l_idx, line) in group.items.iter().enumerate() {
-                let focused = matches!(
-                    self.focus_field,
-                    RestockFocusField::LineQty {
-                        group_idx,
-                        line_idx
-                    } if group_idx == g_idx && line_idx == l_idx
-                );
-                lines_box = lines_box.child(
+        let mut cards = div().flex_shrink_0().flex().flex_col().gap_3();
+        if self.data.suggestion_groups.is_empty() {
+            cards = cards.child(render_section_panel(
+                p,
+                "restock-empty-suggestions",
+                None,
+                "Sin sugerencias de reposición",
+                None,
+                None,
+                render_empty_state(
+                    p,
+                    IconName::CheckCircle,
+                    "Todo el inventario supera el mínimo configurado",
+                    Some("No hay artículos pendientes de reposición hoy.".into()),
+                )
+                .into_any_element(),
+            ));
+        } else {
+            for (g_idx, group) in self.data.suggestion_groups.iter().enumerate() {
+                let mut lines_table = div()
+                    .id(ElementId::Name(format!("restock-lines-{g_idx}").into()))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .child(render_table_header(
+                        p,
+                        "ARTÍCULO · ACTUAL / MÍN / PAR",
+                        "CANTIDAD A PEDIR",
+                    ));
+                let total_lines = group.items.len();
+                for (l_idx, line) in group.items.iter().enumerate() {
+                    let focused = matches!(
+                        self.focus_field,
+                        RestockFocusField::LineQty {
+                            group_idx,
+                            line_idx
+                        } if group_idx == g_idx && line_idx == l_idx
+                    );
+                    lines_table = lines_table.child(
+                        div()
+                            .id(ElementId::Name(format!("restock-line-{g_idx}-{l_idx}").into()))
+                            .px_3()
+                            .py_2()
+                            .when(l_idx + 1 < total_lines, |r| {
+                                r.border_b_1().border_color(p.border_subtle)
+                            })
+                            .hover(move |s| s.bg(p.elevated_bg))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_BODY))
+                                            .line_height(px(24.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(line.item_name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(FONT_UI)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_muted)
+                                            .child(format!(
+                                                "Actual: {} · Mín: {} · Par: {} ({})",
+                                                line.current_qty,
+                                                line.min_stock,
+                                                line.par_level,
+                                                unit_label_es(line.base_unit, line.par_level)
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(
+                                        format!("restock-qty-{g_idx}-{l_idx}").into(),
+                                    ))
+                                    .flex_shrink_0()
+                                    .min_w(px(72.0))
+                                    .min_h(px(QUICK_ACTION_MIN_PX))
+                                    .px_2p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if focused {
+                                        p.border_active
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .bg(p.surface_bg)
+                                    .hover(move |s| {
+                                        if focused {
+                                            s
+                                        } else {
+                                            s.border_color(p.border_strong)
+                                        }
+                                    })
+                                    .font_family(FONT_DISPLAY)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_SUBHEADING))
+                                    .line_height(px(24.0))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(p.text_primary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_field = RestockFocusField::LineQty {
+                                            group_idx: g_idx,
+                                            line_idx: l_idx,
+                                        };
+                                        this.focus_handle.focus(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(line.suggested_qty_text.clone()),
+                            ),
+                    );
+                }
+
+                let blind = group.blind_receiving;
+                let header_toggle = render_filter_chip(
+                    p,
+                    ElementId::Name(format!("restock-blind-{g_idx}").into()),
+                    None,
+                    if blind {
+                        "Recepción a ciegas"
+                    } else {
+                        "Recepción estándar"
+                    },
+                    blind,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_group_blind_receiving(g_idx, !blind, cx);
+                    }),
+                )
+                .into_any_element();
+
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(lines_table)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(render_button(
+                                p,
+                                ElementId::Name(format!("restock-wa-{g_idx}").into()),
+                                None,
+                                "Copiar para WhatsApp",
+                                Some(IconName::Copy),
+                                if g_idx == 0 {
+                                    ButtonVariant::Primary
+                                } else {
+                                    ButtonVariant::Ink
+                                },
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.copy_whatsapp_for_group(g_idx, window, cx);
+                                }),
+                            ))
+                            .child(render_button(
+                                p,
+                                ElementId::Name(format!("restock-print-{g_idx}").into()),
+                                None,
+                                "Vista imprimible",
+                                Some(IconName::Printer),
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_printable_preview(g_idx, cx);
+                                }),
+                            ))
+                            .child(render_button(
+                                p,
+                                ElementId::Name(format!("restock-save-{g_idx}").into()),
+                                None,
+                                "Guardar borrador",
+                                Some(IconName::Check),
+                                ButtonVariant::Ink,
+                                ButtonSize::Sm,
+                                !self.data.permissions.can_manage(),
+                                cx.listener(move |this, _, window, cx| {
+                                    this.submit_draft_for_group(g_idx, window, cx);
+                                }),
+                            )),
+                    )
+                    .into_any_element();
+
+                cards = cards.child(render_section_panel(
+                    p,
+                    ElementId::Name(format!("restock-card-{g_idx}").into()),
+                    None,
+                    group.supplier_name.clone(),
+                    Some(format!("{} artículo(s) sugerido(s)", group.items.len()).into()),
+                    Some(header_toggle),
+                    body,
+                ));
+            }
+        }
+
+        let mut orders_table = div()
+            .id("restock-orders-table")
+            .flex()
+            .flex_col()
+            .child(render_table_header(p, "PROVEEDOR · ESTADO · LÍNEAS", "ACCIONES"));
+        if self.data.orders.is_empty() {
+            orders_table = orders_table.child(render_empty_state(
+                p,
+                IconName::ArrowsClockwise,
+                "Sin órdenes de reposición registradas",
+                None,
+            ));
+        } else {
+            let total_orders = self.data.orders.len();
+            for (idx, ord) in self.data.orders.iter().enumerate() {
+                let (_icon, st_label) = ord.status.badge();
+                let (st_icon, st_tone) = ord.status.icon_and_tone();
+                let ord_id = ord.id;
+                let ord_ver = ord.version;
+                let can_send = ord.status == RestockOrderStatusVm::Draft
+                    && self.data.permissions.can_manage();
+                let can_receive = matches!(
+                    ord.status,
+                    RestockOrderStatusVm::Sent | RestockOrderStatusVm::Receiving
+                ) && self.data.permissions.can_use();
+
+                orders_table = orders_table.child(
                     div()
-                        .id(ElementId::Name(format!("restock-line-{g_idx}-{l_idx}").into()))
-                        .p_2()
-                        .rounded_sm()
-                        .bg(p.elevated_bg)
+                        .id(ElementId::Name(format!("restock-order-row-{ord_id}").into()))
+                        .px_3()
+                        .py_2p5()
+                        .when(idx + 1 < total_orders, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap_2()
@@ -473,288 +736,85 @@ impl Render for RestockView {
                             div()
                                 .flex()
                                 .flex_col()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(p.text_primary)
-                                        .child(line.item_name.clone()),
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(render_status_badge(p, st_tone, st_icon, st_label))
+                                        .child(
+                                            div()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(
+                                                    ord.supplier_name
+                                                        .clone()
+                                                        .unwrap_or_else(|| {
+                                                            "Sin proveedor".to_string()
+                                                        }),
+                                                ),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .font_family(FONT_UI)
                                         .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
                                         .text_color(p.text_muted)
                                         .child(format!(
-                                            "Actual: {} · Mín: {} · Par: {} ({})",
-                                            line.current_qty,
-                                            line.min_stock,
-                                            line.par_level,
-                                            unit_label_es(line.base_unit, line.par_level)
+                                            "{} líneas · {}",
+                                            ord.items.len(),
+                                            if ord.blind_receiving {
+                                                "Recepción a ciegas"
+                                            } else {
+                                                "Recepción estándar"
+                                            }
                                         )),
                                 ),
                         )
                         .child(
                             div()
-                                .id(ElementId::Name(format!("restock-qty-{g_idx}-{l_idx}").into()))
-                                .min_w(px(64.0))
-                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                .px_2()
-                                .rounded_sm()
-                                .border_1()
-                                .border_color(if focused { p.border_active } else { p.border_subtle })
-                                .bg(p.app_bg)
-                                .text_xs()
-                                .font_features(tabular_nums())
-                                .text_color(p.text_primary)
                                 .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.focus_field = RestockFocusField::LineQty {
-                                        group_idx: g_idx,
-                                        line_idx: l_idx,
-                                    };
-                                    this.focus_handle.focus(window, cx);
-                                    cx.notify();
-                                }))
-                                .child(line.suggested_qty_text.clone()),
+                                .gap_2()
+                                .when(can_send, |el| {
+                                    el.child(render_button(
+                                        p,
+                                        ElementId::Name(format!("restock-send-{ord_id}").into()),
+                                        None,
+                                        "Marcar como enviada",
+                                        Some(IconName::ArrowRight),
+                                        ButtonVariant::Ink,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.trigger_send_order(ord_id, ord_ver, window, cx);
+                                        }),
+                                    ))
+                                })
+                                .when(can_receive, |el| {
+                                    el.child(render_button(
+                                        p,
+                                        ElementId::Name(format!("restock-recv-{ord_id}").into()),
+                                        None,
+                                        "Recibir pedido",
+                                        Some(IconName::Truck),
+                                        ButtonVariant::Ink,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.trigger_open_receiving(ord_id, window, cx);
+                                        }),
+                                    ))
+                                }),
                         ),
                 );
             }
-
-            let blind = group.blind_receiving;
-            cards = cards.child(
-                div()
-                    .id(ElementId::Name(format!("restock-card-{g_idx}").into()))
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(group.supplier_name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("restock-blind-{g_idx}").into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_2p5()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(if blind { p.border_active } else { p.border_subtle })
-                                    .bg(p.elevated_bg)
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_group_blind_receiving(g_idx, !blind, cx);
-                                    }))
-                                    .child(if blind {
-                                        "☑ Recepción a ciegas"
-                                    } else {
-                                        "☐ Recepción estándar"
-                                    }),
-                            ),
-                    )
-                    .child(lines_box)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("restock-wa-{g_idx}").into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .rounded_sm()
-                                    .bg(p.ok_bg)
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.ok_fg)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.copy_whatsapp_for_group(g_idx, window, cx);
-                                    }))
-                                    .child("⎘ Copiar para WhatsApp"),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("restock-print-{g_idx}").into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.elevated_bg)
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_printable_preview(g_idx, cx);
-                                    }))
-                                    .child("⎙ Vista imprimible"),
-                            )
-                            .child(
-                                div()
-                                    .id(ElementId::Name(format!("restock-save-{g_idx}").into()))
-                                    .min_h(px(QUICK_ACTION_MIN_PX))
-                                    .px_3()
-                                    .rounded_sm()
-                                    .bg(p.accent_bg)
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.accent_fg)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.submit_draft_for_group(g_idx, window, cx);
-                                    }))
-                                    .child("✎ Guardar borrador"),
-                            ),
-                    ),
-            );
-        }
-
-        let mut orders_box = div().flex().flex_col().gap_2();
-        for ord in &self.data.orders {
-            let (icon, st_label) = ord.status.badge();
-            let ord_id = ord.id;
-            let ord_ver = ord.version;
-            let can_send =
-                ord.status == RestockOrderStatusVm::Draft && self.data.permissions.can_manage();
-            let can_receive = matches!(
-                ord.status,
-                RestockOrderStatusVm::Sent | RestockOrderStatusVm::Receiving
-            ) && self.data.permissions.can_use();
-
-            orders_box = orders_box.child(
-                div()
-                    .p_2p5()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .px_2()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(p.elevated_bg)
-                                            .text_xs()
-                                            .text_color(p.text_primary)
-                                            .child(format!("{icon} {st_label}")),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .child(
-                                                ord.supplier_name
-                                                    .clone()
-                                                    .unwrap_or_else(|| "Sin proveedor".to_string()),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_features(tabular_nums())
-                                    .text_color(p.text_muted)
-                                    .child(format!(
-                                        "{} líneas · {}",
-                                        ord.items.len(),
-                                        if ord.blind_receiving {
-                                            "Recepción a ciegas"
-                                        } else {
-                                            "Recepción estándar"
-                                        }
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .when(can_send, |el| {
-                                el.child(
-                                    div()
-                                        .id(ElementId::Name(format!("restock-send-{ord_id}").into()))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_sm()
-                                        .bg(p.accent_bg)
-                                        .text_xs()
-                                        .text_color(p.accent_fg)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.trigger_send_order(ord_id, ord_ver, window, cx);
-                                        }))
-                                        .child("→ Marcar como enviada"),
-                                )
-                            })
-                            .when(can_receive, |el| {
-                                el.child(
-                                    div()
-                                        .id(ElementId::Name(format!("restock-recv-{ord_id}").into()))
-                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                        .px_3()
-                                        .rounded_sm()
-                                        .bg(p.ok_bg)
-                                        .text_xs()
-                                        .text_color(p.ok_fg)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.trigger_open_receiving(ord_id, window, cx);
-                                        }))
-                                        .child("⇩ Recibir pedido"),
-                                )
-                            }),
-                    ),
-            );
         }
 
         div()
@@ -762,55 +822,50 @@ impl Render for RestockView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_5()
             .bg(p.app_bg)
-            .child(
-                div()
-                    .text_lg()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(p.text_primary)
-                    .child("↻ Reposición por proveedor — ¿Qué toca pedir hoy?"),
-            )
+            .font_family(FONT_UI)
+            .child(render_page_header(
+                p,
+                "Reposición por proveedor",
+                Some("¿Qué toca pedir hoy? Copia el pedido en formato WhatsApp o guarda un borrador.".into()),
+                None,
+            ))
             .when_some(self.feedback.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .rounded_sm()
-                        .bg(p.elevated_bg)
-                        .border_1()
-                        .border_color(p.border_active)
-                        .text_xs()
-                        .text_color(p.text_primary)
-                        .child(msg),
-                )
+                el.child(render_feedback_banner(p, None, msg))
             })
             .when_some(self.printable_preview.clone(), |el, txt| {
-                el.child(
+                el.child(render_section_panel(
+                    p,
+                    "restock-printable-preview",
+                    Some("restock-printable-preview".to_string()),
+                    "Vista previa imprimible",
+                    None,
+                    None,
                     div()
-                        .id("restock-printable-preview")
-                        .debug_selector(|| "restock-printable-preview".to_string())
-                        .p_3()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .bg(p.surface_bg)
-                        .text_xs()
+                        .max_w(px(520.0))
+                        .font_family(FONT_UI)
+                        .font_features(tabular_nums())
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(20.0))
                         .text_color(p.text_primary)
-                        .child(txt),
-                )
+                        .child(txt)
+                        .into_any_element(),
+                ))
             })
             .child(cards)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(p.text_primary)
-                    .child("Órdenes de reposición registradas"),
-            )
-            .child(orders_box)
+            .child(render_section_panel_flush(
+                p,
+                "restock-orders-section",
+                None,
+                "Órdenes de reposición registradas",
+                None,
+                None,
+                orders_table.into_any_element(),
+            ))
     }
 }
