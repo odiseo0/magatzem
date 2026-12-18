@@ -237,20 +237,22 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     });
     cx.run_until_parked();
 
-    let items = saved_items.lock().unwrap();
-    assert_eq!(items.len(), 1);
-    assert_eq!(items[0].name, "Bomba");
-    assert_eq!(items[0].base_unit, CountingUnit::Unit);
-    assert_eq!(items[0].item_kind, ItemKind::ReusableAsset);
-    assert_eq!(items[0].asset_status, Some(AssetStatus::Operational));
-    assert_eq!(items[0].photo_media_id, Some(media_id));
-    assert_eq!(items[0].uoms.len(), 1);
+    {
+        let items = saved_items.lock().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].name, "Bomba");
+        assert_eq!(items[0].base_unit, CountingUnit::Unit);
+        assert_eq!(items[0].item_kind, ItemKind::ReusableAsset);
+        assert_eq!(items[0].asset_status, Some(AssetStatus::Operational));
+        assert_eq!(items[0].photo_media_id, Some(media_id));
+        assert_eq!(items[0].uoms.len(), 1);
 
-    assert_eq!(saved_locs.lock().unwrap().len(), 1);
-    let sups = saved_sups.lock().unwrap();
-    assert_eq!(sups.len(), 1);
-    assert_eq!(sups[0].email.as_deref(), Some("a@b.c"));
-    assert_eq!(sups[0].notes.as_deref(), Some("OK"));
+        assert_eq!(saved_locs.lock().unwrap().len(), 1);
+        let sups = saved_sups.lock().unwrap();
+        assert_eq!(sups.len(), 1);
+        assert_eq!(sups[0].email.as_deref(), Some("a@b.c"));
+        assert_eq!(sups[0].notes.as_deref(), Some("OK"));
+    }
 
     // Verify search resets on tab switch, numeric filter rejects letters, Tab cycles fields,
     // Ctrl+V pastes clipboard text, and restore_failed_submission preserves draft.

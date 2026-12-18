@@ -294,7 +294,7 @@ struct SupplierDraft {
 
 #[derive(Debug, Clone)]
 enum PendingCatalogSubmit {
-    Item(ItemDraft),
+    Item(Box<ItemDraft>),
     Location(LocationDraft),
     Supplier(SupplierDraft),
 }
@@ -454,7 +454,7 @@ impl CatalogView {
             match snap {
                 PendingCatalogSubmit::Item(draft) => {
                     self.active_tab = CatalogTab::Items;
-                    self.item_draft = draft;
+                    self.item_draft = *draft;
                     self.active_modal = Some(CatalogModal::Item);
                     self.focus_field = CatalogFocusField::ItemName;
                 }
@@ -774,7 +774,7 @@ impl CatalogView {
                 .flatten(),
             uoms: self.item_draft.uoms.clone(),
         };
-        self.pending_submit = Some(PendingCatalogSubmit::Item(self.item_draft.clone()));
+        self.pending_submit = Some(PendingCatalogSubmit::Item(Box::new(self.item_draft.clone())));
         self.feedback = None;
         self.item_draft = ItemDraft::default();
         self.active_modal = None;
