@@ -6,24 +6,33 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
-    BatchStatus, CaptureMethod, ExpiryBand, ItemKind, MovementKind, RfidTagStatus, RfidTagType,
-    RfidTargetType, WorkspacePermissions,
+    AssetStatus, BatchStatus, CaptureMethod, ExpiryBand, ItemKind, MovementKind, RfidTagStatus,
+    RfidTagType, RfidTargetType, WorkspacePermissions,
 };
 use uuid::Uuid;
 
 use crate::catalog_view::CatalogItemVm;
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
-    render_feedback_banner, render_kpi_tile, render_page_header, render_section_panel,
-    render_section_panel_flush, render_status_badge, render_table_header, render_tech_tag,
-    render_text_field,
+    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
+    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
+    render_filter_chip, render_kpi_tile, render_modal, render_page_header, render_section_panel,
+    render_section_panel_flush, render_status_badge, render_table_columns_header,
+    render_table_scroll_wrap, render_tech_tag, render_text_field, table_min_width_px,
 };
 use crate::dashboard::unit_label_es;
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
-use crate::icons::IconName;
+use crate::icons::{IconName, icon};
 use crate::theme::{
     TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, WarehousePalette, active_palette, tabular_nums,
 };
+
+/// Active modal dialog inside [`ItemDetailView`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemDetailModal {
+    Transfer,
+    BatchIntake,
+    Quarantine { batch_id: Uuid, version: i64 },
+}
 
 /// Explicit keyboard target preventing text edits inside Ficha from triggering global shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -159,11 +168,34 @@ pub const fn expiry_band_badge(band: ExpiryBand) -> (&'static str, &'static str)
     }
 }
 
-/// Detailed Item View (`Ficha de Artículo`) showing balances, FEFO batches, quarantine,
-/// `transfer_out` moves, compact batch intake, Multi-UOMs, RFID tags, and Kardex history.
+#[derive(Debug, Clone)]
+enum PendingItemDetailSubmit {
+    Transfer {
+        src: Option<Uuid>,
+        dst: Option<Uuid>,
+        qty: String,
+        reason: String,
+    },
+    BatchIntake {
+        loc: Option<Uuid>,
+        code: String,
+        expires_at: String,
+        qty: String,
+        reason: String,
+    },
+    Quarantine {
+        batch_id: Uuid,
+        version: i64,
+        reason: String,
+    },
+}
+
+/// Detailed Item View (`Ficha técnica`) showing structured item specs, balances, FEFO batches,
+/// modal-driven transfers/batch intake/quarantine, Multi-UOMs, RFID tags, and movement history.
 pub struct ItemDetailView {
     focus_handle: FocusHandle,
     data: Option<ItemDetailData>,
+    active_modal: Option<ItemDetailModal>,
     focus_field: ItemDetailFocusField,
     transfer_src_loc: Option<Uuid>,
     transfer_dst_loc: Option<Uuid>,
@@ -175,6 +207,7 @@ pub struct ItemDetailView {
     intake_qty: String,
     intake_reason: String,
     quarantine_reason: String,
+    pending_submit: Option<PendingItemDetailSubmit>,
     feedback: Option<SharedString>,
     on_transfer: Option<TransferOutHandler>,
     on_batch_intake: Option<BatchIntakeHandler>,
@@ -190,6 +223,7 @@ impl ItemDetailView {
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             data: None,
+            active_modal: None,
             focus_field: ItemDetailFocusField::None,
             transfer_src_loc: None,
             transfer_dst_loc: None,
@@ -201,6 +235,7 @@ impl ItemDetailView {
             intake_qty: "1".to_string(),
             intake_reason: String::new(),
             quarantine_reason: String::new(),
+            pending_submit: None,
             feedback: None,
             on_transfer: None,
             on_batch_intake: None,
@@ -256,7 +291,7 @@ impl ItemDetailView {
         cx.notify();
     }
 
-    /// Pre-populates the compact «Ingresar lote con vencimiento» form (reused from Conteo Rápido).
+    /// Pre-populates and opens the «Ingresar lote con vencimiento» modal (reused from Conteo Rápido).
     pub fn prepare_batch_intake(
         &mut self,
         location_id: Uuid,
@@ -265,8 +300,127 @@ impl ItemDetailView {
     ) {
         self.intake_loc = Some(location_id);
         self.intake_qty = suggested_qty.max(1).to_string();
+        self.active_modal = Some(ItemDetailModal::BatchIntake);
         self.focus_field = ItemDetailFocusField::BatchCode;
         self.feedback = None;
+        cx.notify();
+    }
+
+    #[must_use]
+    pub const fn active_modal(&self) -> Option<ItemDetailModal> {
+        self.active_modal
+    }
+
+    pub fn open_transfer_modal(&mut self, source_loc: Option<Uuid>, cx: &mut Context<Self>) {
+        if let Some(src) = source_loc {
+            self.transfer_src_loc = Some(src);
+            if self.transfer_dst_loc == Some(src) || self.transfer_dst_loc.is_none() {
+                self.transfer_dst_loc = self
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.all_locations.iter().map(|(id, _)| *id).find(|id| *id != src));
+            }
+        }
+        self.active_modal = Some(ItemDetailModal::Transfer);
+        self.focus_field = ItemDetailFocusField::TransferQty;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub fn open_batch_intake_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_modal = Some(ItemDetailModal::BatchIntake);
+        self.focus_field = ItemDetailFocusField::BatchCode;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub fn open_quarantine_modal(
+        &mut self,
+        batch_id: Uuid,
+        version: i64,
+        cx: &mut Context<Self>,
+    ) {
+        self.quarantine_reason.clear();
+        self.active_modal = Some(ItemDetailModal::Quarantine { batch_id, version });
+        self.focus_field = ItemDetailFocusField::QuarantineReason;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    fn reset_transfer_draft(&mut self) {
+        self.transfer_qty = "1".to_string();
+        self.transfer_reason.clear();
+    }
+
+    fn reset_batch_intake_draft(&mut self) {
+        self.intake_batch_code.clear();
+        self.intake_expires_at.clear();
+        self.intake_qty = "1".to_string();
+        self.intake_reason.clear();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        match self.active_modal {
+            Some(ItemDetailModal::Transfer) => self.reset_transfer_draft(),
+            Some(ItemDetailModal::BatchIntake) => self.reset_batch_intake_draft(),
+            Some(ItemDetailModal::Quarantine { .. }) => self.quarantine_reason.clear(),
+            None => {}
+        }
+        self.active_modal = None;
+        self.focus_field = ItemDetailFocusField::None;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    /// Clears the pending submit snapshot after the background persistence succeeded.
+    pub fn confirm_submission(&mut self) {
+        self.pending_submit = None;
+    }
+
+    /// Reopens the corresponding modal with typed draft intact when async persistence fails.
+    pub fn restore_failed_submission(&mut self, error: SharedString, cx: &mut Context<Self>) {
+        if let Some(snap) = self.pending_submit.take() {
+            match snap {
+                PendingItemDetailSubmit::Transfer {
+                    src,
+                    dst,
+                    qty,
+                    reason,
+                } => {
+                    self.transfer_src_loc = src;
+                    self.transfer_dst_loc = dst;
+                    self.transfer_qty = qty;
+                    self.transfer_reason = reason;
+                    self.active_modal = Some(ItemDetailModal::Transfer);
+                    self.focus_field = ItemDetailFocusField::TransferQty;
+                }
+                PendingItemDetailSubmit::BatchIntake {
+                    loc,
+                    code,
+                    expires_at,
+                    qty,
+                    reason,
+                } => {
+                    self.intake_loc = loc;
+                    self.intake_batch_code = code;
+                    self.intake_expires_at = expires_at;
+                    self.intake_qty = qty;
+                    self.intake_reason = reason;
+                    self.active_modal = Some(ItemDetailModal::BatchIntake);
+                    self.focus_field = ItemDetailFocusField::BatchCode;
+                }
+                PendingItemDetailSubmit::Quarantine {
+                    batch_id,
+                    version,
+                    reason,
+                } => {
+                    self.quarantine_reason = reason;
+                    self.active_modal = Some(ItemDetailModal::Quarantine { batch_id, version });
+                    self.focus_field = ItemDetailFocusField::QuarantineReason;
+                }
+            }
+        }
+        self.feedback = Some(error);
         cx.notify();
     }
 
@@ -326,6 +480,54 @@ impl ItemDetailView {
         cx.notify();
     }
 
+    pub fn set_transfer_source(&mut self, source_location_id: Uuid, cx: &mut Context<Self>) {
+        self.transfer_src_loc = Some(source_location_id);
+        if self.transfer_dst_loc == Some(source_location_id)
+            && let Some(alt) = self
+                .data
+                .as_ref()
+                .and_then(|d| d.all_locations.iter().map(|(id, _)| *id).find(|id| *id != source_location_id))
+        {
+            self.transfer_dst_loc = Some(alt);
+        }
+        cx.notify();
+    }
+
+    pub fn set_transfer_destination(&mut self, target_location_id: Uuid, cx: &mut Context<Self>) {
+        self.transfer_dst_loc = Some(target_location_id);
+        if self.transfer_src_loc == Some(target_location_id)
+            && let Some(alt) = self
+                .data
+                .as_ref()
+                .and_then(|d| {
+                    d.balances
+                        .iter()
+                        .filter(|b| b.folded_qty > 0 && b.location_id != target_location_id)
+                        .map(|b| b.location_id)
+                        .next()
+                        .or_else(|| {
+                            d.all_locations
+                                .iter()
+                                .map(|(id, _)| *id)
+                                .find(|id| *id != target_location_id)
+                        })
+                })
+        {
+            self.transfer_src_loc = Some(alt);
+        }
+        cx.notify();
+    }
+
+    #[must_use]
+    pub const fn transfer_locations(&self) -> (Option<Uuid>, Option<Uuid>) {
+        (self.transfer_src_loc, self.transfer_dst_loc)
+    }
+
+    #[must_use]
+    pub fn transfer_reason(&self) -> &str {
+        &self.transfer_reason
+    }
+
     pub fn set_intake_location(&mut self, location_id: Uuid, cx: &mut Context<Self>) {
         self.intake_loc = Some(location_id);
         cx.notify();
@@ -373,8 +575,16 @@ impl ItemDetailView {
             qty,
             reason: non_empty(&self.transfer_reason),
         };
+        self.pending_submit = Some(PendingItemDetailSubmit::Transfer {
+            src: self.transfer_src_loc,
+            dst: self.transfer_dst_loc,
+            qty: self.transfer_qty.clone(),
+            reason: self.transfer_reason.clone(),
+        });
         self.feedback = None;
-        self.transfer_reason.clear();
+        self.reset_transfer_draft();
+        self.active_modal = None;
+        self.focus_field = ItemDetailFocusField::None;
         cx.notify();
 
         if let Some(handler) = self.on_transfer.clone() {
@@ -432,10 +642,17 @@ impl ItemDetailView {
             expires_at,
             reason: non_empty(&self.intake_reason),
         };
+        self.pending_submit = Some(PendingItemDetailSubmit::BatchIntake {
+            loc: self.intake_loc,
+            code: self.intake_batch_code.clone(),
+            expires_at: self.intake_expires_at.clone(),
+            qty: self.intake_qty.clone(),
+            reason: self.intake_reason.clone(),
+        });
         self.feedback = None;
-        self.intake_batch_code.clear();
-        self.intake_expires_at.clear();
-        self.intake_reason.clear();
+        self.reset_batch_intake_draft();
+        self.active_modal = None;
+        self.focus_field = ItemDetailFocusField::None;
         cx.notify();
 
         if let Some(handler) = self.on_batch_intake.clone() {
@@ -473,8 +690,15 @@ impl ItemDetailView {
             expected_version,
             reason,
         };
+        self.pending_submit = Some(PendingItemDetailSubmit::Quarantine {
+            batch_id,
+            version: expected_version,
+            reason: self.quarantine_reason.clone(),
+        });
         self.feedback = None;
         self.quarantine_reason.clear();
+        self.active_modal = None;
+        self.focus_field = ItemDetailFocusField::None;
         cx.notify();
 
         if let Some(handler) = self.on_quarantine_batch.clone() {
@@ -513,21 +737,45 @@ impl ItemDetailView {
     }
 
     fn set_data_internal(&mut self, data: ItemDetailData) {
-        if self.transfer_src_loc.is_none() {
+        let item_changed = self.data.as_ref().map(|d| d.item.id) != Some(data.item.id);
+        if item_changed {
+            self.active_modal = None;
+            self.focus_field = ItemDetailFocusField::None;
+            self.feedback = None;
+            self.pending_submit = None;
+            self.reset_transfer_draft();
+            self.reset_batch_intake_draft();
+            self.quarantine_reason.clear();
+            self.transfer_src_loc = None;
+            self.transfer_dst_loc = None;
+            self.intake_loc = None;
+        }
+        if self
+            .transfer_src_loc
+            .is_none_or(|id| !data.all_locations.iter().any(|(lid, _)| *lid == id))
+        {
             self.transfer_src_loc = data
                 .balances
-                .first()
+                .iter()
+                .find(|b| b.folded_qty > 0)
+                .or_else(|| data.balances.first())
                 .map(|b| b.location_id)
                 .or_else(|| data.all_locations.first().map(|(id, _)| *id));
         }
-        if self.transfer_dst_loc.is_none() {
+        if self
+            .transfer_dst_loc
+            .is_none_or(|id| !data.all_locations.iter().any(|(lid, _)| *lid == id))
+        {
             self.transfer_dst_loc = data
                 .all_locations
                 .iter()
                 .map(|(id, _)| *id)
                 .find(|id| Some(*id) != self.transfer_src_loc);
         }
-        if self.intake_loc.is_none() {
+        if self
+            .intake_loc
+            .is_none_or(|id| !data.all_locations.iter().any(|(lid, _)| *lid == id))
+        {
             self.intake_loc = data
                 .item
                 .default_location_id
@@ -555,12 +803,51 @@ impl ItemDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_field == ItemDetailFocusField::None {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.active_modal.is_some() {
+                self.close_modal(cx);
+            } else {
+                self.focus_field = ItemDetailFocusField::None;
+                cx.notify();
+            }
             return;
         }
-        if event.keystroke.key.eq_ignore_ascii_case("escape") {
-            self.focus_field = ItemDetailFocusField::None;
+        if event.keystroke.key.eq_ignore_ascii_case("tab")
+            && let Some(modal) = self.active_modal
+        {
+            let rev = event.keystroke.modifiers.shift;
+            self.focus_field = match modal {
+                ItemDetailModal::Transfer => match self.focus_field {
+                    ItemDetailFocusField::TransferQty => ItemDetailFocusField::TransferReason,
+                    ItemDetailFocusField::TransferReason => ItemDetailFocusField::TransferQty,
+                    _ => ItemDetailFocusField::TransferQty,
+                },
+                ItemDetailModal::BatchIntake => {
+                    let order = [
+                        ItemDetailFocusField::BatchCode,
+                        ItemDetailFocusField::BatchExpiresAt,
+                        ItemDetailFocusField::BatchQty,
+                        ItemDetailFocusField::BatchReason,
+                    ];
+                    let pos = order.iter().position(|f| *f == self.focus_field);
+                    match pos {
+                        Some(i) => {
+                            let next = if rev {
+                                (i + order.len() - 1) % order.len()
+                            } else {
+                                (i + 1) % order.len()
+                            };
+                            order[next]
+                        }
+                        None => order[0],
+                    }
+                }
+                ItemDetailModal::Quarantine { .. } => ItemDetailFocusField::QuarantineReason,
+            };
             cx.notify();
+            return;
+        }
+        if self.focus_field == ItemDetailFocusField::None {
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("backspace") {
@@ -582,7 +869,33 @@ impl ItemDetailView {
                 | ItemDetailFocusField::BatchReason => {
                     self.submit_batch_intake(window, cx);
                 }
-                _ => {}
+                ItemDetailFocusField::QuarantineReason => {
+                    if let Some(ItemDetailModal::Quarantine { batch_id, version }) =
+                        self.active_modal
+                    {
+                        self.trigger_quarantine(batch_id, version, window, cx);
+                    }
+                }
+                ItemDetailFocusField::None => {}
+            }
+            return;
+        }
+        let field = self.focus_field;
+        let char_allowed = |c: char| -> bool {
+            match field {
+                ItemDetailFocusField::TransferQty | ItemDetailFocusField::BatchQty => {
+                    c.is_ascii_digit()
+                }
+                ItemDetailFocusField::BatchExpiresAt => c.is_ascii_digit() || c == '-',
+                _ => true,
+            }
+        };
+        if is_paste_shortcut(event) {
+            if let Some(pasted) = read_clipboard_sanitized(cx, char_allowed)
+                && let Some(buf) = self.active_field_mut()
+            {
+                buf.push_str(&pasted);
+                cx.notify();
             }
             return;
         }
@@ -595,7 +908,7 @@ impl ItemDetailView {
         }
         if let Some(text) = event.keystroke.key_char.as_deref()
             && !text.is_empty()
-            && text.chars().all(|c| !c.is_control())
+            && text.chars().all(|c| !c.is_control() && char_allowed(c))
             && let Some(buf) = self.active_field_mut()
         {
             buf.push_str(text);
@@ -630,6 +943,512 @@ impl ItemDetailView {
             }),
         )
     }
+
+    fn render_overview_panel(
+        &self,
+        p: WarehousePalette,
+        data: &ItemDetailData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let (kind_tone, kind_icon, kind_label) = match data.item.item_kind {
+            ItemKind::Consumable => (StatusTone::Neutral, IconName::Cube, "Consumible"),
+            ItemKind::ExpirableConsumable => (StatusTone::Warning, IconName::Clock, "Caducable (FEFO)"),
+            ItemKind::ReusableAsset => (StatusTone::Accent, IconName::Wrench, "Activo reutilizable"),
+        };
+
+        let photo_id = data.item.photo_media_id;
+        let needs_photo_download = photo_id.is_some() && data.photo_local_path.is_none();
+        let photo_status = match (data.item.photo_media_id, data.photo_local_path.as_deref()) {
+            (Some(_), Some(_)) => "Fotografía disponible en caché local",
+            (Some(_), None) => "Fotografía disponible en el servidor",
+            (None, _) => "Sin fotografía asignada",
+        };
+
+        let mut specs_grid = div()
+            .flex_1()
+            .min_w(px(280.0))
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(spec_cell(
+                p,
+                "TIPO",
+                render_status_badge(p, kind_tone, kind_icon, kind_label).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "SKU",
+                render_tech_tag(p, data.item.sku.as_deref().unwrap_or("Sin SKU")).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "CÓDIGO BARRAS",
+                spec_text(p, data.item.barcode.as_deref().unwrap_or("—")).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "CATEGORÍA",
+                spec_text(p, &data.item.category).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "UNIDAD BASE",
+                spec_text(p, unit_label_es(data.item.base_unit, 2)).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "MÍNIMO / PAR",
+                spec_text(p, &format!("{} / {}", data.item.min_stock, data.item.par_level))
+                    .into_any_element(),
+            ));
+
+        if data.item.item_kind == ItemKind::ReusableAsset {
+            if let Some(status) = data.item.asset_status {
+                specs_grid = specs_grid.child(spec_cell(
+                    p,
+                    "ESTADO ACTIVO",
+                    render_tech_tag(p, asset_status_label(status)).into_any_element(),
+                ));
+            }
+            if let Some(date) = data.item.next_maintenance_date.as_deref() {
+                specs_grid = specs_grid.child(spec_cell(
+                    p,
+                    "PRÓX. MANTENIMIENTO",
+                    spec_text(p, date).into_any_element(),
+                ));
+            }
+            if let Some(notes) = data.item.maintenance_notes.as_deref() {
+                specs_grid = specs_grid.child(spec_cell(
+                    p,
+                    "NOTAS MANTENIMIENTO",
+                    spec_text(p, notes).into_any_element(),
+                ));
+            }
+        }
+
+        let photo_box = div()
+            .w(px(210.0))
+            .flex_shrink_0()
+            .p_3()
+            .rounded_sm()
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.elevated_bg)
+            .flex()
+            .flex_col()
+            .items_start()
+            .justify_between()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(IconName::Camera, 18.0, p.text_muted))
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(16.0))
+                            .text_color(p.text_secondary)
+                            .child(photo_status),
+                    ),
+            )
+            .when(needs_photo_download, |el| {
+                let mid = photo_id.expect("checked Some");
+                el.child(render_button(
+                    p,
+                    "btn-fetch-item-photo",
+                    None,
+                    "Descargar foto",
+                    Some(IconName::Camera),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Sm,
+                    false,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(handler) = this.on_fetch_photo.clone() {
+                            handler(mid, window, cx);
+                        }
+                    }),
+                ))
+            });
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_stretch()
+                    .gap_4()
+                    .child(photo_box)
+                    .child(specs_grid),
+            )
+            .when(!data.item.uoms.is_empty(), |col| {
+                let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("Presentaciones:"),
+                );
+                for uom in &data.item.uoms {
+                    row = row.child(render_tech_tag(
+                        p,
+                        format!("{} · {} (×{})", uom.uom_code, uom.uom_label, uom.factor_to_base),
+                    ));
+                }
+                col.child(row)
+            })
+            .when(!data.rfid_tags.is_empty(), |col| {
+                let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_muted)
+                        .child("Etiquetas RFID:"),
+                );
+                for tag in &data.rfid_tags {
+                    row = row.child(render_tech_tag(p, tag.epc.clone()));
+                }
+                col.child(row)
+            })
+            .into_any_element();
+
+        render_section_panel(
+            p,
+            "detail-overview-section",
+            None,
+            "Resumen técnico",
+            Some("Propiedades, unidades de medida y referencia visual del artículo.".into()),
+            None,
+            body,
+        )
+    }
+
+    fn render_transfer_modal(
+        &self,
+        p: WarehousePalette,
+        data: &ItemDetailData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut src_pills = div().flex().flex_wrap().gap_1p5();
+        for (loc_id, loc_name) in &data.all_locations {
+            let lid = *loc_id;
+            let qty_hint = data
+                .balances
+                .iter()
+                .find(|b| b.location_id == lid)
+                .map_or(0, |b| b.folded_qty);
+            src_pills = src_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("transfer-src-{lid}").into()),
+                None,
+                format!("{loc_name} ({qty_hint})"),
+                self.transfer_src_loc == Some(lid),
+                cx.listener(move |this, _, _, cx| {
+                    this.set_transfer_source(lid, cx);
+                }),
+            ));
+        }
+
+        let mut dst_pills = div().flex().flex_wrap().gap_1p5();
+        for (loc_id, loc_name) in &data.all_locations {
+            let lid = *loc_id;
+            dst_pills = dst_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("transfer-dst-{lid}").into()),
+                None,
+                loc_name.clone(),
+                self.transfer_dst_loc == Some(lid),
+                cx.listener(move |this, _, _, cx| {
+                    this.set_transfer_destination(lid, cx);
+                }),
+            ));
+        }
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.feedback.clone(), |el, msg| {
+                el.child(render_feedback_banner(p, None, msg))
+            })
+            .child(modal_label(p, "Ubicación de origen *"))
+            .child(src_pills)
+            .child(modal_label(p, "Ubicación de destino *"))
+            .child(dst_pills)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().w(px(160.0)).child(self.render_input(
+                        p,
+                        "transfer-field-qty",
+                        "Cantidad traslado *",
+                        &self.transfer_qty,
+                        "1",
+                        ItemDetailFocusField::TransferQty,
+                        cx,
+                    )))
+                    .child(div().flex_1().min_w(px(220.0)).child(self.render_input(
+                        p,
+                        "transfer-field-reason",
+                        "Motivo (opcional)",
+                        &self.transfer_reason,
+                        "Reposición estantería",
+                        ItemDetailFocusField::TransferReason,
+                        cx,
+                    ))),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_button(
+                p,
+                "btn-cancel-transfer-modal",
+                None,
+                "Cancelar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal(cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "btn-submit-transfer",
+                Some("btn-submit-transfer".to_string()),
+                "Confirmar traslado",
+                Some(IconName::ArrowsLeftRight),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.submit_transfer(window, cx);
+                }),
+            ))
+            .into_any_element();
+
+        render_modal(
+            p,
+            "item-transfer-modal",
+            Some("item-transfer-modal".to_string()),
+            "Trasladar existencias",
+            Some(format!("Mover unidades de «{}» entre ubicaciones.", data.item.name).into()),
+            600.0,
+            body,
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
+
+    fn render_batch_intake_modal(
+        &self,
+        p: WarehousePalette,
+        data: &ItemDetailData,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut loc_pills = div().flex().flex_wrap().gap_1p5();
+        for (loc_id, loc_name) in &data.all_locations {
+            let lid = *loc_id;
+            loc_pills = loc_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("intake-loc-{lid}").into()),
+                None,
+                loc_name.clone(),
+                self.intake_loc == Some(lid),
+                cx.listener(move |this, _, _, cx| {
+                    this.set_intake_location(lid, cx);
+                }),
+            ));
+        }
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.feedback.clone(), |el, msg| {
+                el.child(render_feedback_banner(p, None, msg))
+            })
+            .child(modal_label(p, "Ubicación destino *"))
+            .child(loc_pills)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(div().flex_1().min_w(px(180.0)).child(self.render_input(
+                        p,
+                        "intake-field-batch-code",
+                        "Código lote *",
+                        &self.intake_batch_code,
+                        "LOT-2026-01",
+                        ItemDetailFocusField::BatchCode,
+                        cx,
+                    )))
+                    .child(div().w(px(210.0)).child(self.render_input(
+                        p,
+                        "intake-field-expires-at",
+                        "Caducidad (AAAA-MM-DD) *",
+                        &self.intake_expires_at,
+                        "2027-06-30",
+                        ItemDetailFocusField::BatchExpiresAt,
+                        cx,
+                    )))
+                    .child(div().w(px(130.0)).child(self.render_input(
+                        p,
+                        "intake-field-qty",
+                        "Cantidad *",
+                        &self.intake_qty,
+                        "1",
+                        ItemDetailFocusField::BatchQty,
+                        cx,
+                    ))),
+            )
+            .child(self.render_input(
+                p,
+                "intake-field-reason",
+                "Motivo (opcional)",
+                &self.intake_reason,
+                "Recepción o ajuste de inventario",
+                ItemDetailFocusField::BatchReason,
+                cx,
+            ))
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_button(
+                p,
+                "btn-cancel-batch-modal",
+                None,
+                "Cancelar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal(cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "btn-submit-batch-intake",
+                Some("btn-submit-batch-intake".to_string()),
+                "Ingresar lote",
+                Some(IconName::Plus),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.submit_batch_intake(window, cx);
+                }),
+            ))
+            .into_any_element();
+
+        render_modal(
+            p,
+            "item-batch-modal",
+            Some("item-batch-modal".to_string()),
+            "Ingresar lote con vencimiento",
+            Some("Registra lote y fecha de caducidad para orden FEFO automático.".into()),
+            620.0,
+            body,
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
+
+    fn render_quarantine_modal(
+        &self,
+        p: WarehousePalette,
+        batch_id: Uuid,
+        version: i64,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.feedback.clone(), |el, msg| {
+                el.child(render_feedback_banner(p, None, msg))
+            })
+            .child(self.render_input(
+                p,
+                "batch-quarantine-reason",
+                "Motivo para cuarentena *",
+                &self.quarantine_reason,
+                "Ej. Envase dañado o sospecha de contaminación",
+                ItemDetailFocusField::QuarantineReason,
+                cx,
+            ))
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_button(
+                p,
+                "btn-cancel-quarantine-modal",
+                None,
+                "Cancelar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal(cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "btn-confirm-quarantine-modal",
+                None,
+                "Confirmar cuarentena",
+                Some(IconName::Warning),
+                ButtonVariant::Danger,
+                ButtonSize::Md,
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.trigger_quarantine(batch_id, version, window, cx);
+                }),
+            ))
+            .into_any_element();
+
+        render_modal(
+            p,
+            "item-quarantine-modal",
+            Some("item-quarantine-modal".to_string()),
+            "Poner lote en cuarentena",
+            Some("El lote quedará bloqueado para salidas hasta que sea liberado.".into()),
+            520.0,
+            body,
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
 }
 
 impl Focusable for ItemDetailView {
@@ -661,11 +1480,9 @@ impl Render for ItemDetailView {
 
         let unit = unit_label_es(data.item.base_unit, data.total_folded_qty);
         let sku_tag = data.item.sku.as_deref().unwrap_or("SIN SKU").to_string();
-        let photo_badge = match (data.item.photo_media_id, data.photo_local_path.as_deref()) {
-            (Some(_), Some(path)) => format!("Fotografía en caché: {path}"),
-            (Some(_), None) => "Fotografía disponible en el servidor".to_string(),
-            (None, _) => "Sin fotografía asignada".to_string(),
-        };
+        let is_expirable = data.item.item_kind == ItemKind::ExpirableConsumable;
+        let can_use = data.permissions.can_use();
+        let can_manage = data.permissions.can_manage();
 
         let kpi_strip = div()
             .flex_shrink_0()
@@ -698,24 +1515,36 @@ impl Render for ItemDetailView {
             ))
             .child(render_kpi_tile(
                 p,
-                "detail-kpi-kardex",
+                "detail-kpi-movements",
                 None,
                 "MOVIMIENTOS · RFID",
                 format!("{} · {}", data.movements.len(), data.rfid_tags.len()),
-                Some("Historial Kardex inmutable".into()),
+                Some(
+                    if is_expirable {
+                        format!("{} lotes registrados", data.batches.len())
+                    } else if data.rfid_tags.is_empty() {
+                        "Historial de movimientos".to_string()
+                    } else {
+                        format!("{} etiqueta(s) RFID", data.rfid_tags.len())
+                    }
+                    .into(),
+                ),
                 IconName::Broadcast,
                 StatusTone::Neutral,
                 false,
                 None,
             ));
 
+        let balance_cols = [
+            TableColumn::flex("UBICACIÓN", 200.0, TableAlign::Left),
+            TableColumn::fixed("EXISTENCIA", 140.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 140.0, TableAlign::Right),
+        ];
         let mut balances_table = div()
             .id("detail-balances-table")
-            .border_t_1()
-            .border_color(p.border_subtle)
             .flex()
             .flex_col()
-            .child(render_table_header(p, "UBICACIÓN", "EXISTENCIA"));
+            .child(render_table_columns_header(p, &balance_cols));
         if data.balances.is_empty() {
             balances_table = balances_table.child(render_empty_state(
                 p,
@@ -725,23 +1554,25 @@ impl Render for ItemDetailView {
             ));
         } else {
             let total = data.balances.len();
+            let can_transfer = can_use && data.all_locations.len() >= 2;
             for (idx, bal) in data.balances.iter().enumerate() {
+                let src_loc = bal.location_id;
                 balances_table = balances_table.child(
                     div()
                         .px_3()
-                        .py_2()
+                        .py_2p5()
                         .when(idx + 1 < total, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
+                        .hover(move |s| s.bg(p.elevated_bg))
                         .font_features(tabular_nums())
                         .flex()
                         .items_center()
-                        .justify_between()
                         .gap_3()
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(200.0))
                                 .truncate()
                                 .font_family(FONT_UI)
                                 .text_size(px(TYPE_BODY))
@@ -752,31 +1583,62 @@ impl Render for ItemDetailView {
                         )
                         .child(
                             div()
+                                .w(px(140.0))
                                 .flex_shrink_0()
                                 .font_family(FONT_DISPLAY)
                                 .text_size(px(TYPE_SUBHEADING))
                                 .line_height(px(24.0))
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(p.text_primary)
+                                .text_right()
                                 .child(format!("{} {unit}", bal.folded_qty)),
+                        )
+                        .child(
+                            div()
+                                .w(px(140.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .when(can_transfer, |el| {
+                                    el.child(render_button(
+                                        p,
+                                        ElementId::Name(format!("btn-row-transfer-{src_loc}").into()),
+                                        None,
+                                        "Trasladar",
+                                        Some(IconName::ArrowsLeftRight),
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_transfer_modal(Some(src_loc), cx);
+                                            this.focus_handle.focus(window, cx);
+                                        }),
+                                    ))
+                                }),
                         ),
                 );
             }
         }
 
+        let batch_cols = [
+            TableColumn::fixed("LOTE", 120.0, TableAlign::Left),
+            TableColumn::flex("UBICACIÓN", 136.0, TableAlign::Left),
+            TableColumn::fixed("CADUCIDAD", 132.0, TableAlign::Left),
+            TableColumn::fixed("ESTADO", 136.0, TableAlign::Left),
+            TableColumn::fixed("CANTIDAD", 104.0, TableAlign::Right),
+            TableColumn::fixed("ACCIÓN", 124.0, TableAlign::Right),
+        ];
         let mut batches_table = div()
             .id("detail-batches-table")
-            .border_t_1()
-            .border_color(p.border_subtle)
             .flex()
             .flex_col()
-            .child(render_table_header(p, "LOTE · UBICACIÓN · CADUCIDAD", "CANTIDAD · ACCIÓN"));
+            .child(render_table_columns_header(p, &batch_cols));
         if data.batches.is_empty() {
             batches_table = batches_table.child(render_empty_state(
                 p,
                 IconName::Clock,
                 "Sin lotes registrados",
-                None,
+                Some("Pulsa «Ingresar lote» arriba para dar de alta un lote con vencimiento.".into()),
             ));
         } else {
             let total = data.batches.len();
@@ -798,7 +1660,6 @@ impl Render for ItemDetailView {
                 let batch_id_opt = b.id;
                 let version = b.version;
                 let is_quarantined = b.status == BatchStatus::Quarantined;
-                let can_manage = data.permissions.can_manage();
 
                 batches_table = batches_table.child(
                     div()
@@ -807,69 +1668,100 @@ impl Render for ItemDetailView {
                         .when(idx + 1 < total, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
+                        .hover(move |s| s.bg(p.elevated_bg))
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
                         .gap_3()
+                        // Col 1: LOTE
                         .child(
                             div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(render_tech_tag(p, b.batch_code.clone())),
+                        )
+                        // Col 2: UBICACIÓN
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(136.0))
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(b.location_name.clone()),
+                        )
+                        // Col 3: CADUCIDAD
+                        .child(
+                            div()
+                                .w(px(132.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
-                                .gap_1()
+                                .gap_0p5()
                                 .font_features(tabular_nums())
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .font_family(FONT_UI)
-                                                .text_size(px(TYPE_BODY))
-                                                .line_height(px(24.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(format!(
-                                                    "{} · {} · Vence {}",
-                                                    b.batch_code, b.location_name, b.expires_at
-                                                )),
-                                        )
-                                        .child(render_status_badge(
-                                            p, band_tone, band_icon, band_label,
-                                        )),
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(16.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(b.expires_at.clone()),
                                 )
+                                .child(render_status_badge(p, band_tone, band_icon, band_label)),
+                        )
+                        // Col 4: ESTADO
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
                                 .child(
                                     div()
                                         .font_family(FONT_UI)
                                         .text_size(px(TYPE_CAPTION))
                                         .line_height(px(20.0))
-                                        .text_color(p.text_muted)
-                                        .child(format!(
-                                            "Estado: {status_txt}{}",
-                                            b.quarantine_reason
-                                                .as_deref()
-                                                .map(|r| format!(" ({r})"))
-                                                .unwrap_or_default()
-                                        )),
-                                ),
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(status_txt),
+                                )
+                                .when_some(b.quarantine_reason.clone(), |col, r| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(16.0))
+                                            .text_color(p.text_muted)
+                                            .child(r),
+                                    )
+                                }),
                         )
+                        // Col 5: CANTIDAD
                         .child(
                             div()
+                                .w(px(104.0))
+                                .flex_shrink_0()
+                                .font_family(FONT_DISPLAY)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_SUBHEADING))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(p.text_primary)
+                                .text_right()
+                                .child(format!("{} {unit}", b.qty_remaining)),
+                        )
+                        // Col 6: ACCIÓN
+                        .child(
+                            div()
+                                .w(px(124.0))
+                                .flex_shrink_0()
                                 .flex()
-                                .items_center()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .font_family(FONT_DISPLAY)
-                                        .font_features(tabular_nums())
-                                        .text_size(px(TYPE_SUBHEADING))
-                                        .line_height(px(24.0))
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(p.text_primary)
-                                        .child(format!("{} {unit}", b.qty_remaining)),
-                                )
+                                .justify_end()
                                 .when(can_manage && batch_id_opt.is_some(), |el| {
                                     let batch_id = batch_id_opt.expect("checked Some");
                                     if is_quarantined {
@@ -899,9 +1791,8 @@ impl Render for ItemDetailView {
                                             ButtonSize::Sm,
                                             false,
                                             cx.listener(move |this, _, window, cx| {
-                                                this.trigger_quarantine(
-                                                    batch_id, version, window, cx,
-                                                );
+                                                this.open_quarantine_modal(batch_id, version, cx);
+                                                this.focus_handle.focus(window, cx);
                                             }),
                                         ))
                                     } else {
@@ -913,73 +1804,134 @@ impl Render for ItemDetailView {
             }
         }
 
-        let mut kardex_table = div()
-            .id("detail-kardex-table")
+        let movement_cols = [
+            TableColumn::fixed("MOVIMIENTO", 136.0, TableAlign::Left),
+            TableColumn::fixed("CAPTURA", 104.0, TableAlign::Left),
+            TableColumn::flex("UBICACIÓN / RUTA", 156.0, TableAlign::Left),
+            TableColumn::fixed("DELTA", 80.0, TableAlign::Right),
+            TableColumn::fixed("MOTIVO", 144.0, TableAlign::Left),
+            TableColumn::fixed("FECHA", 148.0, TableAlign::Right),
+        ];
+        let mut movements_table = div()
+            .id("detail-movements-table")
             .flex()
             .flex_col()
-            .child(render_table_header(p, "MOVIMIENTO · RUTA · DELTA", "FECHA"));
+            .child(render_table_columns_header(p, &movement_cols));
         if data.movements.is_empty() {
-            kardex_table = kardex_table.child(render_empty_state(
+            movements_table = movements_table.child(render_empty_state(
                 p,
                 IconName::ClipboardText,
-                "Sin movimientos registrados en Kardex",
+                "Sin movimientos registrados",
                 None,
             ));
         } else {
             let total = data.movements.len();
             for (idx, mv) in data.movements.iter().enumerate() {
                 let route = match mv.target_location_name.as_deref() {
-                    Some(dst) => format!("{} -> {dst}", mv.location_name),
+                    Some(dst) => format!("{} → {dst}", mv.location_name),
                     None => mv.location_name.clone(),
                 };
-                kardex_table = kardex_table.child(
+                let delta_color = if mv.qty_delta > 0 {
+                    p.ok_fg
+                } else if mv.qty_delta < 0 {
+                    p.warning_fg
+                } else {
+                    p.text_muted
+                };
+                let delta_text = if mv.qty_delta > 0 {
+                    format!("+{}", mv.qty_delta)
+                } else {
+                    mv.qty_delta.to_string()
+                };
+                movements_table = movements_table.child(
                     div()
                         .px_3()
                         .py_2()
                         .when(idx + 1 < total, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
+                        .hover(move |s| s.bg(p.elevated_bg))
                         .font_features(tabular_nums())
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_3()
+                        // Col 1: MOVIMIENTO
                         .child(
                             div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .truncate()
                                 .font_family(FONT_UI)
                                 .text_size(px(TYPE_CAPTION))
                                 .line_height(px(20.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
-                                .child(format!(
-                                    "{} ({}) · {route} · Δ {}{}",
-                                    movement_kind_label(mv.movement_kind),
-                                    capture_method_label(mv.capture_method),
-                                    mv.qty_delta,
-                                    mv.reason
-                                        .as_deref()
-                                        .map(|r| format!(" · {r}"))
-                                        .unwrap_or_default()
-                                )),
+                                .child(movement_kind_label(mv.movement_kind)),
                         )
+                        // Col 2: CAPTURA
                         .child(
                             div()
+                                .w(px(104.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(render_tech_tag(p, capture_method_label(mv.capture_method))),
+                        )
+                        // Col 3: UBICACIÓN / RUTA
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(156.0))
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(route),
+                        )
+                        // Col 4: DELTA
+                        .child(
+                            div()
+                                .w(px(80.0))
+                                .flex_shrink_0()
+                                .font_family(FONT_DISPLAY)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_BODY))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(delta_color)
+                                .text_right()
+                                .child(delta_text),
+                        )
+                        // Col 5: MOTIVO
+                        .child(
+                            div()
+                                .w(px(144.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_muted)
+                                .child(mv.reason.as_deref().unwrap_or("—").to_string()),
+                        )
+                        // Col 6: FECHA
+                        .child(
+                            div()
+                                .w(px(148.0))
+                                .flex_shrink_0()
+                                .truncate()
                                 .font_family(FONT_UI)
                                 .font_features(tabular_nums())
                                 .text_size(px(TYPE_CAPTION))
                                 .line_height(px(20.0))
                                 .text_color(p.text_muted)
+                                .text_right()
                                 .child(mv.occurred_at.clone()),
                         ),
                 );
             }
         }
-
-        let is_expirable = data.item.item_kind == ItemKind::ExpirableConsumable;
-        let can_use = data.permissions.can_use();
-        let can_manage = data.permissions.can_manage();
-        let photo_id = data.item.photo_media_id;
-        let needs_photo_download = photo_id.is_some() && data.photo_local_path.is_none();
 
         let header_actions = div()
             .flex()
@@ -1002,223 +1954,183 @@ impl Render for ItemDetailView {
                 }),
             ));
 
-        let balances_body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(balances_table)
-            .when(can_use, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_end()
-                        .gap_2()
-                        .child(self.render_input(
-                            p,
-                            "transfer-field-qty",
-                            "Cantidad traslado",
-                            &self.transfer_qty,
-                            "1",
-                            ItemDetailFocusField::TransferQty,
-                            cx,
-                        ))
-                        .child(self.render_input(
-                            p,
-                            "transfer-field-reason",
-                            "Motivo",
-                            &self.transfer_reason,
-                            "Reposición estantería",
-                            ItemDetailFocusField::TransferReason,
-                            cx,
-                        ))
-                        .child(render_button(
-                            p,
-                            "btn-submit-transfer",
-                            None,
-                            "Confirmar traslado",
-                            Some(IconName::ArrowsLeftRight),
-                            ButtonVariant::Ink,
-                            ButtonSize::Sm,
-                            false,
-                            cx.listener(|this, _, window, cx| {
-                                this.submit_transfer(window, cx);
-                            }),
-                        )),
-                )
-            })
-            .into_any_element();
+        let balances_cta = (can_use && data.all_locations.len() >= 2).then(|| {
+            render_button(
+                p,
+                "btn-open-transfer-modal",
+                Some("btn-open-transfer-modal".to_string()),
+                "Nuevo traslado",
+                Some(IconName::ArrowsLeftRight),
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.open_transfer_modal(None, cx);
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .into_any_element()
+        });
+
+        let batch_cta = can_use.then(|| {
+            render_button(
+                p,
+                "btn-open-batch-modal",
+                Some("btn-open-batch-modal".to_string()),
+                "Ingresar lote",
+                Some(IconName::Plus),
+                ButtonVariant::Primary,
+                ButtonSize::Sm,
+                false,
+                cx.listener(|this, _, window, cx| {
+                    this.open_batch_intake_modal(cx);
+                    this.focus_handle.focus(window, cx);
+                }),
+            )
+            .into_any_element()
+        });
+
+        let modal = match self.active_modal {
+            Some(ItemDetailModal::Transfer) => {
+                Some(self.render_transfer_modal(p, data, cx).into_any_element())
+            }
+            Some(ItemDetailModal::BatchIntake) => Some(
+                self.render_batch_intake_modal(p, data, cx)
+                    .into_any_element(),
+            ),
+            Some(ItemDetailModal::Quarantine { batch_id, version }) => Some(
+                self.render_quarantine_modal(p, batch_id, version, cx)
+                    .into_any_element(),
+            ),
+            None => None,
+        };
 
         div()
             .id("item-detail-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
             .bg(p.app_bg)
             .font_family(FONT_UI)
             .text_color(p.text_primary)
-            .child(render_page_header(
-                p,
-                data.item.name.clone(),
-                Some("Ficha técnica de saldos, lotes FEFO, traslados y Kardex.".into()),
-                Some(header_actions.into_any_element()),
-            ))
-            .child(kpi_strip)
             .child(
                 div()
-                    .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_bg)
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .font_family(FONT_UI)
-                            .text_size(px(TYPE_CAPTION))
-                            .line_height(px(20.0))
-                            .text_color(p.text_muted)
-                            .child(crate::icons::icon(IconName::Camera, 16.0, p.text_muted))
-                            .child(div().flex_1().min_w_0().truncate().child(photo_badge)),
-                    )
-                    .when(needs_photo_download, |el| {
-                        let mid = photo_id.expect("checked Some");
-                        el.child(render_button(
-                            p,
-                            "btn-fetch-item-photo",
-                            None,
-                            "Descargar foto",
-                            Some(IconName::Camera),
-                            ButtonVariant::Secondary,
-                            ButtonSize::Sm,
-                            false,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(handler) = this.on_fetch_photo.clone() {
-                                    handler(mid, window, cx);
-                                }
-                            }),
-                        ))
-                    }),
-            )
-            .when_some(self.feedback.clone(), |el, msg| {
-                el.child(render_feedback_banner(p, None, msg))
-            })
-            .child(render_section_panel(
-                p,
-                "detail-balances-section",
-                None,
-                "Saldos por ubicación y traslados",
-                Some("Traslados entre ubicaciones del almacén.".into()),
-                None,
-                balances_body,
-            ))
-            .when(is_expirable, |el| {
-                let fefo_body = div()
+                    .id("item-detail-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_3()
-                    .when(can_use, |sec| {
-                        sec.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_end()
-                                .gap_2()
-                                .child(self.render_input(
-                                    p,
-                                    "intake-field-batch-code",
-                                    "Código lote *",
-                                    &self.intake_batch_code,
-                                    "LOT-2026-01",
-                                    ItemDetailFocusField::BatchCode,
-                                    cx,
-                                ))
-                                .child(self.render_input(
-                                    p,
-                                    "intake-field-expires-at",
-                                    "Caducidad (AAAA-MM-DD) *",
-                                    &self.intake_expires_at,
-                                    "2027-06-30",
-                                    ItemDetailFocusField::BatchExpiresAt,
-                                    cx,
-                                ))
-                                .child(self.render_input(
-                                    p,
-                                    "intake-field-qty",
-                                    "Cantidad *",
-                                    &self.intake_qty,
-                                    "1",
-                                    ItemDetailFocusField::BatchQty,
-                                    cx,
-                                ))
-                                .child(render_button(
-                                    p,
-                                    "btn-submit-batch-intake",
-                                    None,
-                                    "Ingresar lote con vencimiento",
-                                    Some(IconName::Plus),
-                                    ButtonVariant::Primary,
-                                    ButtonSize::Sm,
-                                    false,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.submit_batch_intake(window, cx);
-                                    }),
-                                )),
-                        )
+                    .p_5()
+                    .child(render_page_header(
+                        p,
+                        data.item.name.clone(),
+                        Some("Ficha técnica de existencias, lotes, traslados e historial de movimientos.".into()),
+                        Some(header_actions.into_any_element()),
+                    ))
+                    .child(kpi_strip)
+                    .when(self.active_modal.is_none(), |el| {
+                        el.when_some(self.feedback.clone(), |el2, msg| {
+                            el2.child(render_feedback_banner(p, None, msg))
+                        })
                     })
-                    .when(can_manage, |sec| {
-                        sec.child(self.render_input(
+                    .child(self.render_overview_panel(p, data, cx))
+                    .child(render_section_panel_flush(
+                        p,
+                        "detail-balances-section",
+                        None,
+                        "Saldos por ubicación",
+                        Some("Existencias actuales y traslados entre ubicaciones del almacén.".into()),
+                        balances_cta,
+                        render_table_scroll_wrap(
+                            "detail-balances-scroll",
+                            table_min_width_px(&balance_cols, 0.0),
+                            balances_table.into_any_element(),
+                        )
+                        .into_any_element(),
+                    ))
+                    .when(is_expirable, |el| {
+                        el.child(render_section_panel_flush(
                             p,
-                            "batch-quarantine-reason",
-                            "Motivo para cuarentena",
-                            &self.quarantine_reason,
-                            "Obligatorio al poner en cuarentena",
-                            ItemDetailFocusField::QuarantineReason,
-                            cx,
+                            "fefo-batches-section",
+                            Some("fefo-batches-section".to_string()),
+                            "Lotes FEFO e ingreso con vencimiento",
+                            Some("Orden automático por fecha de caducidad más próxima.".into()),
+                            batch_cta,
+                            render_table_scroll_wrap(
+                                "detail-batches-scroll",
+                                table_min_width_px(&batch_cols, 0.0),
+                                batches_table.into_any_element(),
+                            )
+                            .into_any_element(),
                         ))
                     })
-                    .child(batches_table)
-                    .into_any_element();
+                    .child(render_section_panel_flush(
+                        p,
+                        "detail-movements-section",
+                        None,
+                        format!("Historial de movimientos ({})", data.movements.len()),
+                        Some("Registro cronológico de entradas, salidas y traslados.".into()),
+                        None,
+                        render_table_scroll_wrap(
+                            "detail-movements-scroll",
+                            table_min_width_px(&movement_cols, 0.0),
+                            movements_table.into_any_element(),
+                        )
+                        .into_any_element(),
+                    )),
+            )
+            .when_some(modal, |root, modal_el| root.child(modal_el))
+    }
+}
 
-                el.child(render_section_panel(
-                    p,
-                    "fefo-batches-section",
-                    Some("fefo-batches-section".to_string()),
-                    "Lotes FEFO e ingreso con vencimiento",
-                    Some("Orden automático por fecha de caducidad más próxima.".into()),
-                    None,
-                    fefo_body,
-                ))
-            })
-            .child(render_section_panel_flush(
-                p,
-                "detail-kardex-section",
-                None,
-                format!(
-                    "Historial Kardex ({}) · RFID vinculados ({})",
-                    data.movements.len(),
-                    data.rfid_tags.len()
-                ),
-                Some("Registro histórico inmutable de entradas, salidas y traslados.".into()),
-                None,
-                kardex_table.into_any_element(),
-            ))
+fn spec_cell(p: WarehousePalette, label: &'static str, value: gpui::AnyElement) -> impl IntoElement {
+    div()
+        .min_w(px(140.0))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .font_family(FONT_UI)
+                .text_size(px(TYPE_CAPTION))
+                .line_height(px(16.0))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(p.text_muted)
+                .child(label),
+        )
+        .child(value)
+}
+
+fn spec_text(p: WarehousePalette, text: &str) -> impl IntoElement {
+    div()
+        .font_family(FONT_UI)
+        .font_features(tabular_nums())
+        .text_size(px(TYPE_BODY))
+        .line_height(px(24.0))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(p.text_primary)
+        .child(text.to_string())
+}
+
+fn modal_label(p: WarehousePalette, text: &'static str) -> impl IntoElement {
+    div()
+        .font_family(FONT_UI)
+        .text_size(px(TYPE_CAPTION))
+        .line_height(px(16.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(p.text_secondary)
+        .child(text)
+}
+
+fn asset_status_label(status: AssetStatus) -> &'static str {
+    match status {
+        AssetStatus::Operational => "Operativo",
+        AssetStatus::Maintenance => "Mantenimiento",
+        AssetStatus::Damaged => "Dañado",
+        AssetStatus::Retired => "Retirado",
+        AssetStatus::InSterilization => "Esterilización",
     }
 }
 

@@ -612,7 +612,7 @@ impl DesktopAppService {
                 phone: req.phone,
                 email: req.email,
                 avg_lead_time_days: req.avg_lead_time_days,
-                notes: None,
+                notes: req.notes,
                 status: None,
             })?;
             op.entity_id
@@ -625,7 +625,7 @@ impl DesktopAppService {
                 phone: req.phone,
                 email: req.email,
                 avg_lead_time_days: req.avg_lead_time_days,
-                notes: None,
+                notes: req.notes,
             })?;
             op.entity_id
         };
@@ -1152,6 +1152,7 @@ fn read_catalog_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Cat
             phone: sup.phone,
             email: sup.email,
             avg_lead_time_days: sup.avg_lead_time_days,
+            notes: sup.notes,
             version: sup.version,
         })
         .collect();

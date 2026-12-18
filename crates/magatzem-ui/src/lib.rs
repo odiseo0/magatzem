@@ -23,17 +23,21 @@ pub use analytics_view::{
 
 pub use catalog_view::{
     CatalogData, CatalogFocusField, CatalogItemUomVm, CatalogItemVm, CatalogLocationVm,
-    CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest,
+    CatalogModal, CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest,
     CatalogSupplierVm, CatalogTab, CatalogView, OpenItemFromCatalogHandler, PickItemPhotoHandler,
     SaveCatalogItemHandler, SaveCatalogLocationHandler, SaveCatalogSupplierHandler,
 };
 pub use components::{
-    BannerTone, ButtonSize, ButtonVariant, KpiClickHandler, StatusTone, infer_feedback_tone,
-    render_banner, render_button, render_count_pill, render_empty_state,
-    render_empty_state_with_action, render_feedback_banner, render_filter_chip, render_kpi_tile,
-    render_page_header, render_search_bar, render_section_panel, render_section_panel_flush,
-    render_segmented_tab, render_status_badge, render_stepper_button, render_table_header,
-    render_table_shell, render_tech_tag, render_text_field,
+    BannerTone, ButtonSize, ButtonVariant, KpiClickHandler, StatusTone, TableAlign, TableColumn,
+    infer_feedback_tone, is_paste_shortcut, read_clipboard_sanitized, render_banner,
+    render_button, render_count_pill, render_embedded_search_bar, render_empty_state,
+    render_empty_state_with_action, render_feedback_banner, render_filter_chip,
+    render_inline_text_input, render_kpi_tile, render_modal, render_numeric_input,
+    render_page_header, render_search_bar, render_search_bar_plain, render_section_panel,
+    render_section_panel_flush, render_segmented_tab, render_status_badge, render_stepper_button,
+    render_table_columns_header, render_table_columns_header_with_inset, render_table_header,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, render_text_field,
+    table_min_width_px,
 };
 pub use cycle_count_view::{
     CycleCountBatchIntakeTarget, CycleCountData, CycleCountFocusField, CycleCountLineVm,
@@ -61,9 +65,9 @@ pub use incidents_view::{
 pub use item_detail::{
     BatchIntakeHandler, BatchIntakeRequest, FetchItemPhotoHandler, ItemDetailBackHandler,
     ItemDetailBatchVm, ItemDetailData, ItemDetailFocusField, ItemDetailLocationBalanceVm,
-    ItemDetailMovementVm, ItemDetailRfidTagVm, ItemDetailView, QuarantineBatchHandler,
-    QuarantineBatchRequest, ReleaseBatchHandler, ReleaseBatchRequest, TransferOutHandler,
-    TransferOutRequest, expiry_band_badge,
+    ItemDetailModal, ItemDetailMovementVm, ItemDetailRfidTagVm, ItemDetailView,
+    QuarantineBatchHandler, QuarantineBatchRequest, ReleaseBatchHandler, ReleaseBatchRequest,
+    TransferOutHandler, TransferOutRequest, expiry_band_badge,
 };
 pub use navigation::{AppSection, NavGroup, render_sidebar, visible_sections};
 pub use receiving_view::{

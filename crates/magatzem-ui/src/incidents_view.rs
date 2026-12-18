@@ -9,13 +9,16 @@ use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
-    render_feedback_banner, render_filter_chip, render_page_header, render_section_panel,
-    render_status_badge, render_table_header, render_table_shell, render_text_field,
+    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
+    read_clipboard_sanitized, render_button, render_empty_state, render_empty_state_with_action,
+    render_feedback_banner, render_filter_chip, render_inline_text_input, render_kpi_tile,
+    render_modal, render_page_header, render_status_badge, render_table_columns_header,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, render_text_field,
+    table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
-use crate::theme::{TYPE_BODY, TYPE_CAPTION, active_palette, tabular_nums};
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, active_palette, tabular_nums};
 
 /// Incident classification aligned with `IncidentType` (`contracts/api-v1/schemas.json`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,6 +76,7 @@ impl IncidentStatusVm {
 pub enum IncidentFocusField {
     #[default]
     None,
+    ItemFilter,
     Notes,
 }
 
@@ -130,10 +134,23 @@ pub type ResolveIncidentHandler =
     Arc<dyn Fn(ResolveIncidentRequest, &mut Window, &mut App) + Send + Sync>;
 pub type PickIncidentPhotoHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
 
-/// Fast Incident capture (<10 s with photo) & open/resolved incident inbox (`Incidencias`).
+#[derive(Debug, Clone)]
+struct IncidentDraftSnapshot {
+    kind: IncidentKindVm,
+    item_id: Option<Uuid>,
+    location_id: Option<Uuid>,
+    photo_media_id: Option<Uuid>,
+    photo_label: Option<String>,
+    notes: String,
+    item_filter: String,
+}
+
+/// Incident capture modal & open/resolved incident inbox (`Incidencias`).
 pub struct IncidentsView {
     focus_handle: FocusHandle,
     data: IncidentsData,
+    modal_open: bool,
+    status_filter: Option<IncidentStatusVm>,
     focus_field: IncidentFocusField,
     draft_kind: IncidentKindVm,
     draft_item_id: Option<Uuid>,
@@ -141,6 +158,8 @@ pub struct IncidentsView {
     draft_photo_media_id: Option<Uuid>,
     draft_photo_label: Option<String>,
     draft_notes: String,
+    draft_item_filter: String,
+    pending_submit: Option<IncidentDraftSnapshot>,
     feedback: Option<SharedString>,
     on_create: Option<CreateIncidentHandler>,
     on_resolve: Option<ResolveIncidentHandler>,
@@ -153,6 +172,8 @@ impl IncidentsView {
         Self {
             focus_handle: cx.focus_handle(),
             data,
+            modal_open: false,
+            status_filter: None,
             focus_field: IncidentFocusField::None,
             draft_kind: IncidentKindVm::Damaged,
             draft_item_id: None,
@@ -160,6 +181,8 @@ impl IncidentsView {
             draft_photo_media_id: None,
             draft_photo_label: None,
             draft_notes: String::new(),
+            draft_item_filter: String::new(),
+            pending_submit: None,
             feedback: None,
             on_create: None,
             on_resolve: None,
@@ -190,6 +213,69 @@ impl IncidentsView {
         cx.notify();
     }
 
+    fn reset_draft(&mut self) {
+        self.draft_kind = IncidentKindVm::Damaged;
+        self.draft_item_id = None;
+        self.draft_location_id = None;
+        self.draft_photo_media_id = None;
+        self.draft_photo_label = None;
+        self.draft_notes.clear();
+        self.draft_item_filter.clear();
+    }
+
+    pub fn open_create_modal(&mut self, cx: &mut Context<Self>) {
+        self.reset_draft();
+        self.pending_submit = None;
+        self.modal_open = true;
+        self.focus_field = IncidentFocusField::Notes;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.reset_draft();
+        self.modal_open = false;
+        self.focus_field = IncidentFocusField::None;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    /// Clears the pending submit snapshot after the background persistence succeeded.
+    pub fn confirm_submission(&mut self) {
+        self.pending_submit = None;
+    }
+
+    /// Reopens the incident modal with its previous draft intact when async persistence fails.
+    pub fn restore_failed_submission(&mut self, error: SharedString, cx: &mut Context<Self>) {
+        if let Some(snap) = self.pending_submit.take() {
+            self.draft_kind = snap.kind;
+            self.draft_item_id = snap.item_id;
+            self.draft_location_id = snap.location_id;
+            self.draft_photo_media_id = snap.photo_media_id;
+            self.draft_photo_label = snap.photo_label;
+            self.draft_notes = snap.notes;
+            self.draft_item_filter = snap.item_filter;
+            self.modal_open = true;
+            self.focus_field = IncidentFocusField::Notes;
+        }
+        self.feedback = Some(error);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub const fn is_modal_open(&self) -> bool {
+        self.modal_open
+    }
+
+    pub fn toggle_status_filter(&mut self, status: IncidentStatusVm, cx: &mut Context<Self>) {
+        if self.status_filter == Some(status) {
+            self.status_filter = None;
+        } else {
+            self.status_filter = Some(status);
+        }
+        cx.notify();
+    }
+
     pub fn set_draft_kind(&mut self, kind: IncidentKindVm, cx: &mut Context<Self>) {
         self.draft_kind = kind;
         cx.notify();
@@ -214,6 +300,26 @@ impl IncidentsView {
         self.draft_photo_media_id = Some(media_id);
         self.draft_photo_label = Some(label);
         self.feedback = None;
+        cx.notify();
+    }
+
+    #[must_use]
+    pub fn draft_item_filter(&self) -> &str {
+        &self.draft_item_filter
+    }
+
+    #[must_use]
+    pub fn draft_notes(&self) -> &str {
+        &self.draft_notes
+    }
+
+    #[must_use]
+    pub const fn focus_field(&self) -> IncidentFocusField {
+        self.focus_field
+    }
+
+    pub fn set_draft_item_filter(&mut self, filter: impl Into<String>, cx: &mut Context<Self>) {
+        self.draft_item_filter = filter.into();
         cx.notify();
     }
 
@@ -270,9 +376,18 @@ impl IncidentsView {
             photo_media_id: self.draft_photo_media_id,
             notes: (!notes.is_empty()).then(|| notes.to_string()),
         };
-        self.draft_notes.clear();
-        self.draft_photo_media_id = None;
-        self.draft_photo_label = None;
+        self.pending_submit = Some(IncidentDraftSnapshot {
+            kind: self.draft_kind,
+            item_id: self.draft_item_id,
+            location_id: self.draft_location_id,
+            photo_media_id: self.draft_photo_media_id,
+            photo_label: self.draft_photo_label.clone(),
+            notes: self.draft_notes.clone(),
+            item_filter: self.draft_item_filter.clone(),
+        });
+        self.reset_draft();
+        self.modal_open = false;
+        self.focus_field = IncidentFocusField::None;
         self.feedback = None;
         cx.notify();
 
@@ -319,20 +434,53 @@ impl IncidentsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_field != IncidentFocusField::Notes {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.modal_open {
+                self.close_modal(cx);
+            } else {
+                self.focus_field = IncidentFocusField::None;
+                cx.notify();
+            }
             return;
         }
-        if event.keystroke.key.eq_ignore_ascii_case("escape") {
-            self.focus_field = IncidentFocusField::None;
+        if event.keystroke.key.eq_ignore_ascii_case("tab") && self.modal_open {
+            if self.data.items.len() > 8 {
+                self.focus_field = match self.focus_field {
+                    IncidentFocusField::ItemFilter => IncidentFocusField::Notes,
+                    IncidentFocusField::Notes | IncidentFocusField::None => {
+                        IncidentFocusField::ItemFilter
+                    }
+                };
+            } else {
+                self.focus_field = IncidentFocusField::Notes;
+            }
             cx.notify();
             return;
         }
-        if event.keystroke.key.eq_ignore_ascii_case("enter") {
+        if event.keystroke.key.eq_ignore_ascii_case("enter")
+            && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+            && self.modal_open
+        {
             self.submit_incident(window, cx);
             return;
         }
+        let active_buf = match self.focus_field {
+            IncidentFocusField::ItemFilter => Some(&mut self.draft_item_filter),
+            IncidentFocusField::Notes => Some(&mut self.draft_notes),
+            IncidentFocusField::None => None,
+        };
+        let Some(buf) = active_buf else {
+            return;
+        };
         if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if self.draft_notes.pop().is_some() {
+            if buf.pop().is_some() {
+                cx.notify();
+            }
+            return;
+        }
+        if is_paste_shortcut(event) {
+            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
+                buf.push_str(&pasted);
                 cx.notify();
             }
             return;
@@ -348,22 +496,12 @@ impl IncidentsView {
             && !text.is_empty()
             && text.chars().all(|c| !c.is_control())
         {
-            self.draft_notes.push_str(text);
+            buf.push_str(text);
             cx.notify();
         }
     }
-}
 
-impl Focusable for IncidentsView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl Render for IncidentsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = active_palette(cx);
-
+    fn render_create_modal(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let mut kind_pills = div().flex().flex_wrap().gap_1p5();
         for kind in IncidentKindVm::ALL {
             let active = self.draft_kind == kind;
@@ -379,22 +517,328 @@ impl Render for IncidentsView {
             ));
         }
 
-        let mut list_table = render_table_shell(p, "incidents-table").child(render_table_header(
-            p,
-            "ESTADO · TIPO · DETALLE",
-            "ACCIONES",
-        ));
-
-        if self.data.incidents.is_empty() {
-            list_table = list_table.child(render_empty_state(
+        let item_needle = self.draft_item_filter.trim().to_lowercase();
+        let mut item_pills = div()
+            .id("inc-item-pills-scroll")
+            .max_h(px(132.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap_1p5()
+            .child(render_filter_chip(
                 p,
-                IconName::CheckCircle,
-                "Sin incidencias registradas",
-                Some("Reporta daños, faltantes o códigos faltantes en menos de 10 s.".into()),
+                "inc-item-none",
+                None,
+                "Sin artículo",
+                self.draft_item_id.is_none(),
+                cx.listener(|this, _, _, cx| {
+                    this.set_draft_item(None, cx);
+                }),
             ));
+        for (idx, (item_id, item_name)) in self.data.items.iter().enumerate() {
+            let iid = *item_id;
+            let selected = self.draft_item_id == Some(iid);
+            if !item_needle.is_empty()
+                && !selected
+                && !item_name.to_lowercase().contains(&item_needle)
+            {
+                continue;
+            }
+            item_pills = item_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("inc-item-{iid}").into()),
+                Some(format!("inc-item-idx-{idx}")),
+                item_name.clone(),
+                selected,
+                cx.listener(move |this, _, _, cx| {
+                    this.set_draft_item(Some(iid), cx);
+                }),
+            ));
+        }
+
+        let mut loc_pills = div()
+            .flex()
+            .flex_wrap()
+            .gap_1p5()
+            .child(render_filter_chip(
+                p,
+                "inc-loc-none",
+                None,
+                "Sin ubicación",
+                self.draft_location_id.is_none(),
+                cx.listener(|this, _, _, cx| {
+                    this.set_draft_location(None, cx);
+                }),
+            ));
+        for (loc_id, loc_name) in &self.data.locations {
+            let lid = *loc_id;
+            loc_pills = loc_pills.child(render_filter_chip(
+                p,
+                ElementId::Name(format!("inc-loc-{lid}").into()),
+                None,
+                loc_name.clone(),
+                self.draft_location_id == Some(lid),
+                cx.listener(move |this, _, _, cx| {
+                    this.set_draft_location(Some(lid), cx);
+                }),
+            ));
+        }
+
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.feedback.clone(), |el, msg| {
+                el.child(render_feedback_banner(p, None, msg))
+            })
+            .child(modal_section_label(p, "Tipo de incidencia *"))
+            .child(kind_pills)
+            .when(!self.data.items.is_empty(), |el| {
+                el.child(modal_section_label(p, "Artículo relacionado (opcional)"))
+                    .when(self.data.items.len() > 8, |inner| {
+                        inner.child(render_inline_text_input(
+                            p,
+                            "inc-item-filter-input",
+                            Some("inc-item-filter-input".to_string()),
+                            &self.draft_item_filter,
+                            "Filtrar artículo por nombre...",
+                            220.0,
+                            self.focus_field == IncidentFocusField::ItemFilter,
+                            cx.listener(|this, _, window, cx| {
+                                this.set_focus_field(IncidentFocusField::ItemFilter, cx);
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        ))
+                    })
+                    .child(item_pills)
+            })
+            .when(!self.data.locations.is_empty(), |el| {
+                el.child(modal_section_label(p, "Ubicación (opcional)"))
+                    .child(loc_pills)
+            })
+            .child(render_text_field(
+                p,
+                "inc-notes-input",
+                Some("inc-notes-input".to_string()),
+                "Notas de incidencia",
+                &self.draft_notes,
+                "Describe brevemente lo ocurrido...",
+                self.focus_field == IncidentFocusField::Notes,
+                None,
+                cx.listener(|this, _, window, cx| {
+                    this.set_focus_field(IncidentFocusField::Notes, cx);
+                    this.focus_handle.focus(window, cx);
+                }),
+            ))
+            .child(
+                div().flex().items_center().child(render_button(
+                    p,
+                    "inc-pick-photo",
+                    None,
+                    match &self.draft_photo_label {
+                        Some(lbl) => format!("Foto: {lbl}"),
+                        None => "Adjuntar fotografía de evidencia".to_string(),
+                    },
+                    Some(IconName::Camera),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    !self.data.permissions.can_use(),
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_pick_photo(window, cx);
+                    }),
+                )),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_button(
+                p,
+                "inc-modal-cancel",
+                None,
+                "Cancelar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal(cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "inc-submit",
+                Some("inc-submit".to_string()),
+                "Reportar incidencia",
+                Some(IconName::Warning),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
+                !self.data.permissions.can_use(),
+                cx.listener(|this, _, window, cx| {
+                    this.submit_incident(window, cx);
+                }),
+            ))
+            .into_any_element();
+
+        render_modal(
+            p,
+            "incident-create-modal",
+            Some("incident-create-modal".to_string()),
+            "Nueva incidencia",
+            Some("Registra daños, mermas, faltantes o etiquetas RFID desconocidas.".into()),
+            640.0,
+            body,
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
+}
+
+impl Focusable for IncidentsView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for IncidentsView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = active_palette(cx);
+        let can_use = self.data.permissions.can_use();
+
+        let open_count = self
+            .data
+            .incidents
+            .iter()
+            .filter(|i| i.status == IncidentStatusVm::Open)
+            .count();
+        let resolved_count = self
+            .data
+            .incidents
+            .iter()
+            .filter(|i| i.status == IncidentStatusVm::Resolved)
+            .count();
+        let dismissed_count = self
+            .data
+            .incidents
+            .iter()
+            .filter(|i| i.status == IncidentStatusVm::Dismissed)
+            .count();
+
+        let kpi_strip = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .gap_3()
+            .child(render_kpi_tile(
+                p,
+                "inc-kpi-open",
+                None,
+                "ABIERTAS",
+                open_count.to_string(),
+                Some("Pendientes de revisión".into()),
+                IconName::Warning,
+                if open_count > 0 {
+                    StatusTone::Warning
+                } else {
+                    StatusTone::Ok
+                },
+                self.status_filter == Some(IncidentStatusVm::Open),
+                Some(Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_status_filter(IncidentStatusVm::Open, cx);
+                }))),
+            ))
+            .child(render_kpi_tile(
+                p,
+                "inc-kpi-resolved",
+                None,
+                "RESUELTAS",
+                resolved_count.to_string(),
+                Some("Cerradas con acción".into()),
+                IconName::CheckCircle,
+                StatusTone::Ok,
+                self.status_filter == Some(IncidentStatusVm::Resolved),
+                Some(Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_status_filter(IncidentStatusVm::Resolved, cx);
+                }))),
+            ))
+            .child(render_kpi_tile(
+                p,
+                "inc-kpi-dismissed",
+                None,
+                "DESCARTADAS",
+                dismissed_count.to_string(),
+                Some("Cerradas sin impacto".into()),
+                IconName::XCircle,
+                StatusTone::Neutral,
+                self.status_filter == Some(IncidentStatusVm::Dismissed),
+                Some(Box::new(cx.listener(|this, _, _, cx| {
+                    this.toggle_status_filter(IncidentStatusVm::Dismissed, cx);
+                }))),
+            ));
+
+        let filtered: Vec<&IncidentVm> = self
+            .data
+            .incidents
+            .iter()
+            .filter(|inc| self.status_filter.is_none_or(|st| inc.status == st))
+            .collect();
+
+        let inc_cols = [
+            TableColumn::fixed("ESTADO", 108.0, TableAlign::Left),
+            TableColumn::fixed("TIPO", 136.0, TableAlign::Left),
+            TableColumn::fixed("ARTÍCULO", 148.0, TableAlign::Left),
+            TableColumn::fixed("UBICACIÓN", 120.0, TableAlign::Left),
+            TableColumn::flex("NOTAS / EVIDENCIA", 168.0, TableAlign::Left),
+            TableColumn::fixed("ACCIONES", 172.0, TableAlign::Right),
+        ];
+        let mut rows_wrap = div()
+            .flex()
+            .flex_col()
+            .child(render_table_columns_header(p, &inc_cols));
+
+        if filtered.is_empty() {
+            if !self.data.incidents.is_empty() && self.status_filter.is_some() {
+                rows_wrap = rows_wrap.child(render_empty_state_with_action(
+                    p,
+                    IconName::CheckCircle,
+                    "Sin incidencias en esta categoría",
+                    Some("No hay incidencias que coincidan con el filtro de estado activo.".into()),
+                    Some(
+                        render_button(
+                            p,
+                            "inc-clear-status-filter",
+                            Some("inc-clear-status-filter".to_string()),
+                            "Ver todas",
+                            Some(IconName::X),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.status_filter = None;
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                    ),
+                ));
+            } else {
+                rows_wrap = rows_wrap.child(render_empty_state(
+                    p,
+                    IconName::CheckCircle,
+                    "Sin incidencias registradas",
+                    Some(
+                        "Reporta daños, mermas, faltantes o códigos faltantes desde «Reportar incidencia»."
+                            .into(),
+                    ),
+                ));
+            }
         } else {
-            let total = self.data.incidents.len();
-            for (idx, inc) in self.data.incidents.iter().enumerate() {
+            let total = filtered.len();
+            for (idx, inc) in filtered.into_iter().enumerate() {
                 let (_icon, status_txt) = inc.status.badge();
                 let (st_tone, st_icon) = match inc.status {
                     IncidentStatusVm::Open => (StatusTone::Warning, IconName::Warning),
@@ -402,9 +846,14 @@ impl Render for IncidentsView {
                     IncidentStatusVm::Dismissed => (StatusTone::Neutral, IconName::XCircle),
                 };
                 let inc_id = inc.id;
-                let is_open =
-                    inc.status == IncidentStatusVm::Open && self.data.permissions.can_use();
-                list_table = list_table.child(
+                let is_open = inc.status == IncidentStatusVm::Open && can_use;
+                let notes_text = inc
+                    .notes
+                    .as_deref()
+                    .or(inc.unknown_epc.as_deref())
+                    .unwrap_or("Sin notas");
+
+                rows_wrap = rows_wrap.child(
                     div()
                         .id(ElementId::Name(format!("inc-row-{inc_id}").into()))
                         .px_3()
@@ -414,66 +863,95 @@ impl Render for IncidentsView {
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
                         .flex()
-                        .flex_wrap()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_3()
+                        // Col 1: ESTADO
                         .child(
                             div()
+                                .w(px(108.0))
+                                .flex_shrink_0()
                                 .flex()
-                                .flex_col()
-                                .gap_1()
+                                .items_center()
+                                .child(render_status_badge(p, st_tone, st_icon, status_txt)),
+                        )
+                        // Col 2: TIPO
+                        .child(
+                            div()
+                                .w(px(136.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_BODY))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(inc.kind.label_es()),
+                        )
+                        // Col 3: ARTÍCULO
+                        .child(
+                            div()
+                                .w(px(148.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(inc.item_name.as_deref().unwrap_or("Sin artículo").to_string()),
+                        )
+                        // Col 4: UBICACIÓN
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .child(
+                                    inc.location_name
+                                        .as_deref()
+                                        .unwrap_or("Sin ubicación")
+                                        .to_string(),
+                                ),
+                        )
+                        // Col 5: NOTAS / EVIDENCIA
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(168.0))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(render_status_badge(
-                                            p, st_tone, st_icon, status_txt,
-                                        ))
-                                        .child(
-                                            div()
-                                                .font_family(FONT_UI)
-                                                .text_size(px(TYPE_BODY))
-                                                .line_height(px(24.0))
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .child(inc.kind.label_es()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .max_w(px(520.0))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
                                         .font_family(FONT_UI)
                                         .text_size(px(TYPE_CAPTION))
                                         .line_height(px(20.0))
                                         .text_color(p.text_muted)
-                                        .child(format!(
-                                            "{}{}{}{}",
-                                            inc.item_name.as_deref().unwrap_or("Sin artículo"),
-                                            inc.location_name
-                                                .as_deref()
-                                                .map(|l| format!(" · {l}"))
-                                                .unwrap_or_default(),
-                                            inc.notes
-                                                .as_deref()
-                                                .map(|n| format!(" — {n}"))
-                                                .unwrap_or_default(),
-                                            if inc.photo_media_id.is_some() {
-                                                " · Foto adjunta"
-                                            } else {
-                                                ""
-                                            }
-                                        )),
-                                ),
+                                        .child(notes_text.to_string()),
+                                )
+                                .when(inc.photo_media_id.is_some(), |el| {
+                                    el.child(render_tech_tag(p, "Con foto"))
+                                }),
                         )
-                        .when(is_open, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .gap_3()
-                                    .child(render_button(
+                        // Col 6: ACCIONES
+                        .child(
+                            div()
+                                .w(px(172.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .gap_2()
+                                .when(is_open, |el| {
+                                    el.child(render_button(
                                         p,
                                         ElementId::Name(format!("inc-res-{inc_id}").into()),
                                         None,
@@ -508,102 +986,82 @@ impl Render for IncidentsView {
                                                 cx,
                                             );
                                         }),
-                                    )),
-                            )
-                        }),
+                                    ))
+                                }),
+                        ),
                 );
             }
         }
+        let list_table = render_table_shell(p, "incidents-table").child(render_table_scroll_wrap(
+            "incidents-table-scroll",
+            table_min_width_px(&inc_cols, 0.0),
+            rows_wrap.into_any_element(),
+        ));
 
-        let form_body = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(kind_pills)
-            .child(render_text_field(
+        let header_cta = can_use.then(|| {
+            render_button(
                 p,
-                "inc-notes-input",
-                None,
-                "Notas de incidencia",
-                &self.draft_notes,
-                "Nota breve de la incidencia (clic para escribir)...",
-                self.focus_field == IncidentFocusField::Notes,
-                None,
+                "btn-new-incident",
+                Some("btn-new-incident".to_string()),
+                "Reportar incidencia",
+                Some(IconName::Plus),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
+                false,
                 cx.listener(|this, _, window, cx| {
-                    this.set_focus_field(IncidentFocusField::Notes, cx);
+                    this.open_create_modal(cx);
                     this.focus_handle.focus(window, cx);
                 }),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(render_button(
-                        p,
-                        "inc-pick-photo",
-                        None,
-                        match &self.draft_photo_label {
-                            Some(lbl) => format!("Foto: {lbl}"),
-                            None => "Adjuntar foto".to_string(),
-                        },
-                        Some(IconName::Camera),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Md,
-                        !self.data.permissions.can_use(),
-                        cx.listener(|this, _, window, cx| {
-                            this.trigger_pick_photo(window, cx);
-                        }),
-                    ))
-                    .child(render_button(
-                        p,
-                        "inc-submit",
-                        None,
-                        "Reportar incidencia",
-                        Some(IconName::Warning),
-                        ButtonVariant::Primary,
-                        ButtonSize::Md,
-                        !self.data.permissions.can_use(),
-                        cx.listener(|this, _, window, cx| {
-                            this.submit_incident(window, cx);
-                        }),
-                    )),
             )
-            .into_any_element();
+            .into_any_element()
+        });
+
+        let modal = self
+            .modal_open
+            .then(|| self.render_create_modal(p, cx).into_any_element());
 
         div()
             .id("incidents-view")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
             .bg(p.app_bg)
             .font_family(FONT_UI)
             .font_features(tabular_nums())
-            .child(render_page_header(
-                p,
-                "Incidencias rápidas (<10 s)",
-                Some("Registra daños, mermas, faltantes o etiquetas RFID desconocidas con fotografía de evidencia.".into()),
-                None,
-            ))
-            .when_some(self.feedback.clone(), |el, msg| {
-                el.child(render_feedback_banner(p, None, msg))
-            })
-            .child(render_section_panel(
-                p,
-                "incidents-form-panel",
-                None,
-                "Nueva incidencia",
-                None,
-                None,
-                form_body,
-            ))
-            .child(list_table)
+            .child(
+                div()
+                    .id("incidents-view-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .child(render_page_header(
+                        p,
+                        "Incidencias",
+                        Some("Registra daños, mermas, faltantes o etiquetas RFID desconocidas con fotografía de evidencia.".into()),
+                        header_cta,
+                    ))
+                    .child(kpi_strip)
+                    .when(!self.modal_open, |el| {
+                        el.when_some(self.feedback.clone(), |el2, msg| {
+                            el2.child(render_feedback_banner(p, None, msg))
+                        })
+                    })
+                    .child(list_table),
+            )
+            .when_some(modal, |root, modal_el| root.child(modal_el))
     }
+}
+
+fn modal_section_label(p: WarehousePalette, text: &'static str) -> impl IntoElement {
+    div()
+        .font_family(FONT_UI)
+        .text_size(px(TYPE_CAPTION))
+        .line_height(px(16.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(p.text_secondary)
+        .child(text)
 }

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext, Focusable, VisualTestContext};
+use gpui::{AppContext, Focusable, KeyDownEvent, Keystroke, Modifiers, PlatformInput, VisualTestContext};
 use magatzem_core::whatsapp::{UomPackDisplay, format_whatsapp_order};
 use magatzem_core::{CountingUnit, UomFactor, WorkspacePermissions};
 use magatzem_ui::{
@@ -101,7 +101,47 @@ async fn restock_view_copies_clean_whatsapp_order_and_transitions_draft_to_sent(
         assert!(v.copy_whatsapp_for_group(0, window, cx));
         assert!(v.printable_preview().unwrap().contains("2 cajas"));
         assert!(!v.printable_preview().unwrap().contains('<'));
+        assert!(!v.is_preview_modal_open());
+        v.toggle_printable_preview(0, cx);
+        assert!(v.is_preview_modal_open());
     });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("restock-printable-preview").is_some());
+
+    // Simulate clicking line qty while preview is open wouldn't happen, or ensure LineQty state isn't mutated while preview is open:
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "9".to_string(),
+                    key_char: Some("9".to_string()),
+                },
+                is_held: false,
+                prefer_character_input: true,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "escape".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(&cx, |v, _| {
+        assert!(!v.is_preview_modal_open());
+        assert!(v.build_whatsapp_text(0).unwrap().contains("2 cajas"));
+    });
+    assert!(cx.debug_bounds("restock-printable-preview").is_none());
 
     let clip = cx
         .update(|_window, cx| cx.read_from_clipboard().and_then(|item| item.text()))

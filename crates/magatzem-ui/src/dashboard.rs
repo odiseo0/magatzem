@@ -13,13 +13,15 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
-    render_empty_state_with_action, render_feedback_banner, render_filter_chip, render_kpi_tile,
-    render_page_header, render_search_bar, render_section_panel, render_status_badge,
-    render_stepper_button, render_table_header, render_table_shell,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn,
+    is_paste_shortcut, read_clipboard_sanitized, render_banner, render_button,
+    render_embedded_search_bar, render_empty_state_with_action, render_feedback_banner,
+    render_filter_chip, render_kpi_tile, render_page_header, render_section_panel,
+    render_status_badge, render_stepper_button, render_table_columns_header,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, table_min_width_px,
 };
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
-use crate::icons::IconName;
+use crate::icons::{IconName, icon};
 use crate::review_panel::{
     ConflictDiscardRequest, FailedMediaViewModel, PendingReviewViewModel, render_review_panel,
 };
@@ -234,6 +236,7 @@ pub struct DailyDashboardView {
     focus_handle: FocusHandle,
     data: DashboardData,
     filters: DashboardFilterState,
+    filters_expanded: bool,
     focus_target: FocusTarget,
     auth_prompt_visible: bool,
     auth_waiting_browser: bool,
@@ -262,6 +265,7 @@ impl DailyDashboardView {
             focus_handle: cx.focus_handle(),
             data,
             filters: DashboardFilterState::default(),
+            filters_expanded: false,
             focus_target: FocusTarget::Search,
             auth_prompt_visible: false,
             auth_waiting_browser: false,
@@ -620,6 +624,26 @@ impl DailyDashboardView {
         cx.notify();
     }
 
+    /// Toggles whether the dashboard filter drawer (`Tipo` and `Ubicación`) is expanded.
+    pub fn toggle_filters_expanded(&mut self, cx: &mut Context<Self>) {
+        self.filters_expanded = !self.filters_expanded;
+        cx.notify();
+    }
+
+    /// Sets whether the dashboard filter drawer is expanded.
+    pub fn set_filters_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
+        if self.filters_expanded != expanded {
+            self.filters_expanded = expanded;
+            cx.notify();
+        }
+    }
+
+    /// Returns whether the dashboard filter drawer is currently expanded.
+    #[must_use]
+    pub const fn filters_expanded(&self) -> bool {
+        self.filters_expanded
+    }
+
     /// Updates or toggles the active top-band alert filter.
     pub fn set_alert_filter(&mut self, alert_filter: AlertFilter, cx: &mut Context<Self>) {
         if self.filters.alert_filter == alert_filter && alert_filter != AlertFilter::All {
@@ -825,6 +849,15 @@ impl DailyDashboardView {
             self.filters.search_query = scanned;
             self.feedback_banner = None;
             cx.notify();
+            return;
+        }
+
+        if is_paste_shortcut(event) {
+            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
+                self.filters.search_query.push_str(&pasted);
+                self.feedback_banner = None;
+                cx.notify();
+            }
             return;
         }
 
@@ -1193,34 +1226,141 @@ impl DailyDashboardView {
 
         let search_focused =
             self.focus_target() == FocusTarget::Search && !self.auth_prompt_visible;
+        let container_border = p.border_subtle;
+        let active_kind_label = self.filters.item_kind.map(|k| match k {
+            ItemKind::Consumable => "Tipo: Consumibles",
+            ItemKind::ExpirableConsumable => "Tipo: Caducables",
+            ItemKind::ReusableAsset => "Tipo: Activos",
+        });
+        let active_loc_label = self.filters.location_id.and_then(|id| {
+            self.data
+                .locations
+                .iter()
+                .find(|l| l.id == id)
+                .map(|l| format!("Ubicación: {}", l.name))
+        });
+        let has_drawer_filters = active_kind_label.is_some() || active_loc_label.is_some();
+        let active_filter_count =
+            usize::from(active_kind_label.is_some()) + usize::from(active_loc_label.is_some());
+
+        let toggle_label = if self.filters_expanded {
+            if active_filter_count > 0 {
+                format!("Filtros ({active_filter_count}) · Ocultar")
+            } else {
+                "Filtros · Ocultar".to_string()
+            }
+        } else if active_filter_count > 0 {
+            format!("Filtros ({active_filter_count}) · Desplegar")
+        } else {
+            "Filtros · Desplegar".to_string()
+        };
 
         div()
+            .id("dashboard-search-filter-card")
+            .debug_selector(|| "dashboard-search-filter-card".to_string())
             .flex_shrink_0()
+            .rounded_md()
+            .border_1()
+            .border_color(container_border)
+            .bg(p.surface_bg)
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_2()
-            .child(render_search_bar(
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .bg(p.elevated_bg)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(render_button(
+                                p,
+                                "dashboard-filters-toggle",
+                                Some("dashboard-filters-toggle".to_string()),
+                                toggle_label,
+                                Some(IconName::SlidersHorizontal),
+                                if self.filters_expanded || has_drawer_filters {
+                                    ButtonVariant::Ink
+                                } else {
+                                    ButtonVariant::Secondary
+                                },
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_filters_expanded(cx);
+                                }),
+                            ))
+                            .when(!self.filters_expanded, |summary| {
+                                summary
+                                    .when_some(active_kind_label, |s, lbl| {
+                                        s.child(render_tech_tag(p, lbl))
+                                    })
+                                    .when_some(active_loc_label, |s, lbl| {
+                                        s.child(render_tech_tag(p, lbl))
+                                    })
+                            }),
+                    )
+                    .when(has_drawer_filters, |right| {
+                        right.child(render_button(
+                            p,
+                            "dashboard-clear-drawer-filters",
+                            None,
+                            "Limpiar filtros",
+                            Some(IconName::X),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.filters.item_kind = None;
+                                this.filters.location_id = None;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
+            .when(self.filters_expanded, |card| {
+                card.child(
+                    div()
+                        .id("dashboard-filters-drawer")
+                        .debug_selector(|| "dashboard-filters-drawer".to_string())
+                        .px_3()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.surface_bg)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_4()
+                        .child(kind_row)
+                        .child(loc_row),
+                )
+            })
+            .child(render_embedded_search_bar(
                 p,
                 "search-filter-box",
                 &self.filters.search_query,
                 "Buscar por nombre, SKU, código o ubicación (teclea o escanea)...",
                 search_focused,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.set_focus_target(FocusTarget::Search, cx);
+                    this.focus_handle.focus(window, cx);
                 }),
                 cx.listener(|this, _, _, cx| {
                     this.set_search_query("", cx);
                 }),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_4()
-                    .child(kind_row)
-                    .child(loc_row),
-            )
     }
 
     fn render_row(
@@ -1272,146 +1412,157 @@ impl DailyDashboardView {
             .bg(p.surface_bg)
             .hover(move |s| s.bg(p.elevated_bg))
             .flex()
-            .flex_wrap()
             .items_center()
-            .justify_between()
-            .gap_4()
-            // Left: Identity, location, and text+icon traffic-light status (Serial Position + Von Restorff).
+            .gap_3()
+            // Col 1: ARTÍCULO (Name + SKU · Category)
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(180.0))
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .min_w(px(280.0))
+                    .gap_0p5()
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_BODY))
-                                    .line_height(px(24.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(row.name.clone()),
-                            )
-                            .child(render_status_badge(p, badge_tone, badge_icon, badge.label)),
+                            .truncate()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_BODY))
+                            .line_height(px(24.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child(row.name.clone()),
                     )
                     .child(
                         div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
+                            .truncate()
                             .font_family(FONT_UI)
                             .font_features(tabular_nums())
                             .text_size(px(TYPE_CAPTION))
                             .line_height(px(20.0))
                             .text_color(p.text_muted)
-                            .child(format!("{sku_text} · {loc_text} · {}", row.category))
-                            .when_some(expiry_tag, |meta, (tone, ic, tag)| {
-                                meta.child(render_status_badge(p, tone, ic, tag))
+                            .child(format!("{sku_text} · {}", row.category)),
+                    ),
+            )
+            // Col 2: ESTADO (Traffic-light badge + optional expiry badge)
+            .child(
+                div()
+                    .w(px(164.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .child(render_status_badge(p, badge_tone, badge_icon, badge.label))
+                    .when_some(expiry_tag, |col, (tone, ic, tag)| {
+                        col.child(render_status_badge(p, tone, ic, tag))
+                    }),
+            )
+            // Col 3: UBICACIÓN
+            .child(
+                div()
+                    .w(px(140.0))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(icon(IconName::MapPin, 14.0, p.text_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(20.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .child(loc_text.to_string()),
+                    ),
+            )
+            // Col 4: EXISTENCIAS
+            .child(
+                div()
+                    .w(px(132.0))
+                    .flex_shrink_0()
+                    .font_features(tabular_nums())
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .child(
+                        div()
+                            .font_family(FONT_DISPLAY)
+                            .text_size(px(TYPE_SUBHEADING))
+                            .line_height(px(24.0))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child(format!("{} {unit}", row.folded_qty)),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(20.0))
+                            .text_color(p.text_muted)
+                            .child(if row.item_total_folded_qty != row.folded_qty {
+                                format!(
+                                    "Total {} · Mín {} · Par {}",
+                                    row.item_total_folded_qty,
+                                    row.min_stock,
+                                    row.par_level
+                                )
+                            } else {
+                                format!("Mín {} · Par {}", row.min_stock, row.par_level)
                             }),
                     ),
             )
-            // Center-right: Folded quantity and min/par thresholds with tabular-nums.
+            // Col 5: ACCIONES (-1 / +1 / Ficha)
             .child(
                 div()
+                    .w(px(184.0))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_4()
-                    .font_features(tabular_nums())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_end()
-                            .child(
-                                div()
-                                    .font_family(FONT_DISPLAY)
-                                    .text_size(px(TYPE_SUBHEADING))
-                                    .line_height(px(24.0))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!("{} {unit}", row.folded_qty)),
-                            )
-                            .child(
-                                div()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_muted)
-                                    .child(if row.item_total_folded_qty != row.folded_qty {
-                                        format!(
-                                            "Total {} · Mín {} · Par {}",
-                                            row.item_total_folded_qty,
-                                            row.min_stock,
-                                            row.par_level
-                                        )
-                                    } else {
-                                        format!("Mín {} · Par {}", row.min_stock, row.par_level)
-                                    }),
-                            ),
-                    )
-                    // Far right: Ergonomic >= 36px -1 / +1 neutral high-contrast controls (Fitts's Law + Von Restorff).
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(render_stepper_button(
-                                p,
-                                ElementId::Name(minus_id.clone().into()),
-                                minus_id,
-                                "-1",
-                                false,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.trigger_quick_adjust(
-                                        item_id,
-                                        location_id,
-                                        -1,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .child(render_stepper_button(
-                                p,
-                                ElementId::Name(plus_id.clone().into()),
-                                plus_id,
-                                "+1",
-                                true,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.trigger_quick_adjust(
-                                        item_id,
-                                        location_id,
-                                        1,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ))
-                            .when(has_open_item, |actions| {
-                                actions.child(render_button(
-                                    p,
-                                    ElementId::Name(detail_id.clone().into()),
-                                    Some(detail_id),
-                                    "Ficha",
-                                    Some(IconName::ArrowRight),
-                                    ButtonVariant::Ghost,
-                                    ButtonSize::Sm,
-                                    false,
-                                    cx.listener(move |this, _, window, cx| {
-                                        if let Some(handler) = this.on_open_item.clone() {
-                                            handler(item_id, window, cx);
-                                        }
-                                    }),
-                                ))
+                    .justify_end()
+                    .gap_2()
+                    .child(render_stepper_button(
+                        p,
+                        ElementId::Name(minus_id.clone().into()),
+                        minus_id,
+                        "-1",
+                        false,
+                        cx.listener(move |this, _, window, cx| {
+                            this.trigger_quick_adjust(item_id, location_id, -1, window, cx);
+                        }),
+                    ))
+                    .child(render_stepper_button(
+                        p,
+                        ElementId::Name(plus_id.clone().into()),
+                        plus_id,
+                        "+1",
+                        true,
+                        cx.listener(move |this, _, window, cx| {
+                            this.trigger_quick_adjust(item_id, location_id, 1, window, cx);
+                        }),
+                    ))
+                    .when(has_open_item, |actions| {
+                        actions.child(render_button(
+                            p,
+                            ElementId::Name(detail_id.clone().into()),
+                            Some(detail_id),
+                            "Ficha",
+                            Some(IconName::ArrowRight),
+                            ButtonVariant::Ghost,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(move |this, _, window, cx| {
+                                if let Some(handler) = this.on_open_item.clone() {
+                                    handler(item_id, window, cx);
+                                }
                             }),
-                    ),
+                        ))
+                    }),
             )
     }
 }
@@ -1493,13 +1644,24 @@ impl Render for DailyDashboardView {
             }
         }
 
-        let table = render_table_shell(p, "dashboard-table-shell")
-            .child(render_table_header(
-                p,
-                "ARTÍCULO · ESTADO · UBICACIÓN",
-                "EXISTENCIAS · AJUSTE RÁPIDO",
-            ))
-            .child(list_rows);
+        let cols = [
+            TableColumn::flex("ARTÍCULO", 180.0, TableAlign::Left),
+            TableColumn::fixed("ESTADO", 164.0, TableAlign::Left),
+            TableColumn::fixed("UBICACIÓN", 140.0, TableAlign::Left),
+            TableColumn::fixed("EXISTENCIAS", 132.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 184.0, TableAlign::Right),
+        ];
+        let table_content = div()
+            .flex()
+            .flex_col()
+            .child(render_table_columns_header(p, &cols))
+            .child(list_rows)
+            .into_any_element();
+        let table = render_table_shell(p, "dashboard-table-shell").child(render_table_scroll_wrap(
+            "dashboard-table-scroll",
+            table_min_width_px(&cols, 0.0),
+            table_content,
+        ));
 
         div()
             .id("daily-dashboard-root")

@@ -1524,6 +1524,7 @@ impl DesktopRootView {
                 match outcome {
                     Ok((incidents, dashboard)) => {
                         root.incidents.update(cx, |view, cx| {
+                            view.confirm_submission();
                             view.replace_data(incidents, cx);
                             view.set_feedback(Some(success_msg.into()), cx);
                         });
@@ -1537,7 +1538,7 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.incidents.update(cx, |view, cx| {
-                            view.set_feedback(Some(msg.into()), cx);
+                            view.restore_failed_submission(msg.into(), cx);
                         });
                     }
                 }
@@ -1842,6 +1843,7 @@ impl DesktopRootView {
                 match outcome {
                     Ok((_id, catalog, dashboard)) => {
                         root.catalog.update(cx, |view, cx| {
+                            view.confirm_submission();
                             view.replace_data(catalog, cx);
                             view.set_feedback(Some(success_msg.into()), cx);
                         });
@@ -1855,7 +1857,7 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.catalog.update(cx, |view, cx| {
-                            view.set_feedback(Some(msg.into()), cx);
+                            view.restore_failed_submission(msg.into(), cx);
                         });
                     }
                 }
@@ -1919,6 +1921,7 @@ impl DesktopRootView {
                 match outcome {
                     Ok((detail, dashboard)) => {
                         root.item_detail.update(cx, |view, cx| {
+                            view.confirm_submission();
                             view.replace_data(detail, cx);
                             view.set_feedback(Some(success_msg.into()), cx);
                         });
@@ -1932,7 +1935,7 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.item_detail.update(cx, |view, cx| {
-                            view.set_feedback(Some(msg.into()), cx);
+                            view.restore_failed_submission(msg.into(), cx);
                         });
                     }
                 }

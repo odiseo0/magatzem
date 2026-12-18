@@ -9,10 +9,10 @@ use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
-    render_feedback_banner, render_kpi_tile, render_page_header, render_section_panel,
-    render_section_panel_flush, render_segmented_tab, render_status_badge, render_table_header,
-    render_tech_tag,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, render_banner,
+    render_button, render_feedback_banner, render_kpi_tile, render_page_header,
+    render_section_panel, render_section_panel_flush, render_segmented_tab, render_status_badge,
+    render_table_columns_header, render_table_scroll_wrap, render_tech_tag, table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -485,11 +485,20 @@ impl Render for AnalyticsView {
             }
 
             if let Some(abc) = &self.data.abc {
+                let abc_cols = [
+                    TableColumn::fixed("CLASE", 64.0, TableAlign::Left),
+                    TableColumn::flex("ARTÍCULO", 164.0, TableAlign::Left),
+                    TableColumn::fixed("CATEGORÍA", 108.0, TableAlign::Left),
+                    TableColumn::fixed("SALIDAS", 76.0, TableAlign::Right),
+                    TableColumn::fixed("VALOR", 96.0, TableAlign::Right),
+                    TableColumn::fixed("SHARE / ACUM.", 120.0, TableAlign::Right),
+                    TableColumn::fixed("ESTADO", 152.0, TableAlign::Right),
+                ];
                 let mut abc_table = div()
                     .id("analytics-abc-table")
                     .flex()
                     .flex_col()
-                    .child(render_table_header(p, "CLASE · ARTÍCULO", "CONSUMO · ESTADO"));
+                    .child(render_table_columns_header(p, &abc_cols));
                 let total = abc.items.len();
                 for (idx, item) in abc.items.iter().enumerate() {
                     let (st_tone, st_icon, st_label) = if item.is_stockout_or_low_stock {
@@ -507,47 +516,82 @@ impl Render for AnalyticsView {
                             })
                             .hover(move |s| s.bg(p.elevated_bg))
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .justify_between()
                             .gap_3()
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(render_tech_tag(p, item.class.clone()))
-                                    .child(
-                                        div()
-                                            .font_family(FONT_UI)
-                                            .text_size(px(TYPE_BODY))
-                                            .line_height(px(24.0))
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(format!("{} · {}", item.name, item.category)),
-                                    ),
+                                    .w(px(64.0))
+                                    .flex_shrink_0()
+                                    .child(render_tech_tag(p, item.class.clone())),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_3()
+                                    .flex_1()
+                                    .min_w(px(164.0))
+                                    .truncate()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_BODY))
+                                    .line_height(px(24.0))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(item.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(108.0))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_secondary)
+                                    .child(item.category.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(76.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI)
                                     .font_features(tabular_nums())
-                                    .child(
-                                        div()
-                                            .font_family(FONT_UI)
-                                            .text_size(px(TYPE_CAPTION))
-                                            .line_height(px(20.0))
-                                            .text_color(p.text_muted)
-                                            .child(format!(
-                                                "Salidas: {} · Valor: {} ({}% / acum {}%)",
-                                                item.total_outflow_qty,
-                                                item.consumption_value,
-                                                item.value_share_pct,
-                                                item.cumulative_share_pct
-                                            )),
-                                    )
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_secondary)
+                                    .text_right()
+                                    .child(item.total_outflow_qty.to_string()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_primary)
+                                    .text_right()
+                                    .child(item.consumption_value.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(120.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_muted)
+                                    .text_right()
+                                    .child(format!(
+                                        "{}% / {}%",
+                                        item.value_share_pct, item.cumulative_share_pct
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(152.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
                                     .child(render_status_badge(
                                         p,
                                         st_tone,
@@ -582,21 +626,34 @@ impl Render for AnalyticsView {
                         )
                         .into_any_element(),
                     ),
-                    abc_table.into_any_element(),
+                    render_table_scroll_wrap(
+                        "analytics-abc-scroll",
+                        table_min_width_px(&abc_cols, 0.0),
+                        abc_table.into_any_element(),
+                    )
+                    .into_any_element(),
                 ));
             }
 
             if !self.data.recommendations.is_empty() {
+                let rop_cols = [
+                    TableColumn::flex("ARTÍCULO", 180.0, TableAlign::Left),
+                    TableColumn::fixed("CATEGORÍA", 120.0, TableAlign::Left),
+                    TableColumn::fixed("CONSUMO/D", 96.0, TableAlign::Right),
+                    TableColumn::fixed("ROP ACT → REC", 116.0, TableAlign::Right),
+                    TableColumn::fixed("ACTUAL / PAR", 116.0, TableAlign::Right),
+                    TableColumn::fixed("PEDIDO SUGERIDO", 132.0, TableAlign::Right),
+                ];
                 let mut rop_table = div()
                     .id("analytics-rop-table")
                     .flex()
                     .flex_col()
-                    .child(render_table_header(p, "ARTÍCULO · CATEGORÍA", "CONSUMO · ROP · EOQ"));
+                    .child(render_table_columns_header(p, &rop_cols));
                 let total = self.data.recommendations.len();
                 for (idx, rec) in self.data.recommendations.iter().enumerate() {
                     let order_text = rec
                         .recommended_order_qty
-                        .map_or_else(|| "EOQ N/D".to_string(), |q| format!("Pedir {q}"));
+                        .map_or_else(|| "N/D".to_string(), |q| format!("{q} uds"));
                     rop_table = rop_table.child(
                         div()
                             .id(ElementId::Name(format!("analytics-rop-row-{idx}").into()))
@@ -607,35 +664,77 @@ impl Render for AnalyticsView {
                             })
                             .hover(move |s| s.bg(p.elevated_bg))
                             .flex()
-                            .flex_wrap()
-                            .justify_between()
                             .items_center()
                             .gap_3()
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .truncate()
                                     .font_family(FONT_UI)
                                     .text_size(px(TYPE_BODY))
                                     .line_height(px(24.0))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(p.text_primary)
-                                    .child(format!("{} · {}", rec.name, rec.category)),
+                                    .child(rec.name.clone()),
                             )
                             .child(
                                 div()
+                                    .w(px(120.0))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_secondary)
+                                    .child(rec.category.clone()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(96.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_secondary)
+                                    .text_right()
+                                    .child(format!("{}/d", rec.daily_consumption)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
+                                    .font_family(FONT_UI)
+                                    .font_features(tabular_nums())
+                                    .text_size(px(TYPE_CAPTION))
+                                    .line_height(px(20.0))
+                                    .text_color(p.text_primary)
+                                    .text_right()
+                                    .child(format!(
+                                        "{} → {}",
+                                        rec.current_min_stock, rec.recommended_min_stock
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w(px(116.0))
+                                    .flex_shrink_0()
                                     .font_family(FONT_UI)
                                     .font_features(tabular_nums())
                                     .text_size(px(TYPE_CAPTION))
                                     .line_height(px(20.0))
                                     .text_color(p.text_muted)
-                                    .child(format!(
-                                        "Consumo {}/d · ROP {}->{} · Par {} · Actual {} · {}",
-                                        rec.daily_consumption,
-                                        rec.current_min_stock,
-                                        rec.recommended_min_stock,
-                                        rec.current_par_level,
-                                        rec.current_qty,
-                                        order_text
-                                    )),
+                                    .text_right()
+                                    .child(format!("{} / {}", rec.current_qty, rec.current_par_level)),
+                            )
+                            .child(
+                                div()
+                                    .w(px(132.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .child(render_tech_tag(p, order_text)),
                             ),
                     );
                 }
@@ -646,7 +745,12 @@ impl Render for AnalyticsView {
                     "Recomendaciones ROP / EOQ",
                     None,
                     None,
-                    rop_table.into_any_element(),
+                    render_table_scroll_wrap(
+                        "analytics-rop-scroll",
+                        table_min_width_px(&rop_cols, 0.0),
+                        rop_table.into_any_element(),
+                    )
+                    .into_any_element(),
                 ));
             }
 

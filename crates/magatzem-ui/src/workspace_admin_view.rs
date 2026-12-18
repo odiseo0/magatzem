@@ -14,10 +14,12 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, render_banner, render_button,
-    render_empty_state, render_feedback_banner, render_filter_chip, render_page_header,
-    render_section_panel, render_segmented_tab, render_status_badge, render_table_header,
-    render_table_shell, render_tech_tag, render_text_field,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn,
+    is_paste_shortcut, read_clipboard_sanitized, render_banner, render_button, render_empty_state,
+    render_feedback_banner, render_filter_chip, render_page_header, render_section_panel,
+    render_segmented_tab, render_status_badge, render_table_columns_header,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, render_text_field,
+    table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -690,6 +692,19 @@ impl WorkspaceAdminView {
             self.trigger_lookup_epc(None, window, cx);
             return;
         }
+        if is_paste_shortcut(event) {
+            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
+                match self.focused_field {
+                    AdminFocusField::TokenName => self.token_name_text.push_str(&pasted),
+                    AdminFocusField::RfidEpc => self.rfid_epc_text.push_str(&pasted),
+                    AdminFocusField::RfidTid => self.rfid_tid_text.push_str(&pasted),
+                    AdminFocusField::RfidLookupEpc => self.rfid_lookup_text.push_str(&pasted),
+                    AdminFocusField::None => {}
+                }
+                cx.notify();
+            }
+            return;
+        }
         if (event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
             || event.keystroke.modifiers.platform)
@@ -824,10 +839,18 @@ impl Render for WorkspaceAdminView {
                         );
                     }
 
-                    let mut table = render_table_shell(p, "admin-members-table")
-                        .child(render_table_header(p, "MIEMBRO · ROL", "PERMISOS RBAC"));
+                    let member_cols = [
+                        TableColumn::flex("MIEMBRO", 220.0, TableAlign::Left),
+                        TableColumn::fixed("ROL", 116.0, TableAlign::Left),
+                        TableColumn::fixed("ESTADO", 104.0, TableAlign::Left),
+                        TableColumn::fixed("PERMISOS RBAC", 340.0, TableAlign::Right),
+                    ];
+                    let mut table_rows = div()
+                        .flex()
+                        .flex_col()
+                        .child(render_table_columns_header(p, &member_cols));
                     if self.data.members.is_empty() {
-                        table = table.child(render_empty_state(
+                        table_rows = table_rows.child(render_empty_state(
                             p,
                             IconName::Users,
                             "Sin miembros cargados",
@@ -843,59 +866,14 @@ impl Render for WorkspaceAdminView {
                                 WorkspaceRole::Member => "Operador",
                                 WorkspaceRole::Integration => "Integración",
                             };
-                            let mut row = div()
-                                .id(ElementId::Name(format!("admin-member-row-{idx}").into()))
-                                .px_3()
-                                .py_2p5()
-                                .when(idx + 1 < total, |r| {
-                                    r.border_b_1().border_color(p.border_subtle)
-                                })
-                                .hover(move |s| s.bg(p.elevated_bg))
+                            let mut btn_row = div()
+                                .w(px(340.0))
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .justify_between()
-                                .gap_3()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .font_family(FONT_UI)
-                                                        .text_size(px(TYPE_BODY))
-                                                        .line_height(px(24.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(p.text_primary)
-                                                        .child(format!(
-                                                            "{} ({})",
-                                                            member.full_name, member.email
-                                                        )),
-                                                )
-                                                .child(render_tech_tag(p, role_label)),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(FONT_UI)
-                                                .font_features(tabular_nums())
-                                                .text_size(px(TYPE_CAPTION))
-                                                .line_height(px(20.0))
-                                                .text_color(p.text_muted)
-                                                .child(format!(
-                                                    "v{} · estado {}",
-                                                    member.version,
-                                                    status_label_es(&member.status)
-                                                )),
-                                        ),
-                                );
-
+                                .justify_end()
+                                .gap_1p5();
                             if is_online {
                                 let toggles = [
                                     ("read", "Lectura", "inventory_read", perms.can_read()),
@@ -908,7 +886,6 @@ impl Render for WorkspaceAdminView {
                                         perms.can_read_analytics(),
                                     ),
                                 ];
-                                let mut btn_row = div().flex().flex_wrap().items_center().gap_2();
                                 for (slug, label, field, active) in toggles {
                                     btn_row = btn_row.child(render_filter_chip(
                                         p,
@@ -925,11 +902,79 @@ impl Render for WorkspaceAdminView {
                                         }),
                                     ));
                                 }
-                                row = row.child(btn_row);
                             }
-                            table = table.child(row);
+
+                            let row = div()
+                                .id(ElementId::Name(format!("admin-member-row-{idx}").into()))
+                                .px_3()
+                                .py_2p5()
+                                .when(idx + 1 < total, |r| {
+                                    r.border_b_1().border_color(p.border_subtle)
+                                })
+                                .hover(move |s| s.bg(p.elevated_bg))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(member.full_name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(FONT_UI)
+                                                .text_size(px(TYPE_CAPTION))
+                                                .line_height(px(16.0))
+                                                .text_color(p.text_muted)
+                                                .child(member.email.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .child(render_tech_tag(p, role_label)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(104.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .child(format!(
+                                            "{} · v{}",
+                                            status_label_es(&member.status),
+                                            member.version
+                                        )),
+                                )
+                                .child(btn_row);
+                            table_rows = table_rows.child(row);
                         }
                     }
+                    let table = render_table_shell(p, "admin-members-table").child(
+                        render_table_scroll_wrap(
+                            "admin-members-scroll",
+                            table_min_width_px(&member_cols, 0.0),
+                            table_rows.into_any_element(),
+                        ),
+                    );
                     panel = panel.child(table);
                     panel.into_any_element()
                 }
@@ -1128,10 +1173,19 @@ impl Render for WorkspaceAdminView {
                         ));
                     }
 
-                    let mut tokens_table = render_table_shell(p, "admin-tokens-table")
-                        .child(render_table_header(p, "TOKEN · PREFIJO · SCOPES", "ESTADO · ACCIÓN"));
+                    let token_cols = [
+                        TableColumn::flex("TOKEN", 180.0, TableAlign::Left),
+                        TableColumn::fixed("PREFIJO", 116.0, TableAlign::Left),
+                        TableColumn::fixed("SCOPES", 220.0, TableAlign::Left),
+                        TableColumn::fixed("ESTADO", 116.0, TableAlign::Left),
+                        TableColumn::fixed("ACCIÓN", 104.0, TableAlign::Right),
+                    ];
+                    let mut token_rows = div()
+                        .flex()
+                        .flex_col()
+                        .child(render_table_columns_header(p, &token_cols));
                     if self.data.tokens.is_empty() {
-                        tokens_table = tokens_table.child(render_empty_state(
+                        token_rows = token_rows.child(render_empty_state(
                             p,
                             IconName::Key,
                             "Sin tokens de integración activos",
@@ -1142,7 +1196,7 @@ impl Render for WorkspaceAdminView {
                         for (idx, tok) in self.data.tokens.iter().enumerate() {
                             let tok_id = tok.id;
                             let is_active = tok.status == "active";
-                            tokens_table = tokens_table.child(
+                            token_rows = token_rows.child(
                                 div()
                                     .id(ElementId::Name(format!("admin-token-row-{idx}").into()))
                                     .px_3()
@@ -1152,31 +1206,44 @@ impl Render for WorkspaceAdminView {
                                     })
                                     .hover(move |s| s.bg(p.elevated_bg))
                                     .flex()
-                                    .flex_wrap()
                                     .items_center()
-                                    .justify_between()
                                     .gap_3()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_UI)
-                                                    .font_features(tabular_nums())
-                                                    .text_size(px(TYPE_BODY))
-                                                    .line_height(px(24.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(p.text_primary)
-                                                    .child(format!(
-                                                        "{} · {}… · [{}]",
-                                                        tok.name,
-                                                        tok.token_prefix,
-                                                        tok.scopes.join(", "),
-                                                    )),
-                                            )
+                                            .flex_1()
+                                            .min_w(px(180.0))
+                                            .truncate()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_BODY))
+                                            .line_height(px(24.0))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(tok.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(116.0))
+                                            .flex_shrink_0()
+                                            .child(render_tech_tag(
+                                                p,
+                                                format!("{}…", tok.token_prefix),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(220.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_secondary)
+                                            .child(tok.scopes.join(", ")),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(116.0))
+                                            .flex_shrink_0()
                                             .child(render_status_badge(
                                                 p,
                                                 if is_active {
@@ -1196,26 +1263,42 @@ impl Render for WorkspaceAdminView {
                                                 },
                                             )),
                                     )
-                                    .when(is_online && is_active, |row| {
-                                        row.child(render_button(
-                                            p,
-                                            ElementId::Name(
-                                                format!("admin-revoke-token-{idx}").into(),
-                                            ),
-                                            None,
-                                            "Revocar",
-                                            Some(IconName::X),
-                                            ButtonVariant::Danger,
-                                            ButtonSize::Sm,
-                                            false,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.trigger_revoke_token(tok_id, window, cx);
+                                    .child(
+                                        div()
+                                            .w(px(104.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .when(is_online && is_active, |row| {
+                                                row.child(render_button(
+                                                    p,
+                                                    ElementId::Name(
+                                                        format!("admin-revoke-token-{idx}").into(),
+                                                    ),
+                                                    None,
+                                                    "Revocar",
+                                                    Some(IconName::X),
+                                                    ButtonVariant::Danger,
+                                                    ButtonSize::Sm,
+                                                    false,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.trigger_revoke_token(
+                                                            tok_id, window, cx,
+                                                        );
+                                                    }),
+                                                ))
                                             }),
-                                        ))
-                                    }),
+                                    ),
                             );
                         }
                     }
+                    let tokens_table = render_table_shell(p, "admin-tokens-table").child(
+                        render_table_scroll_wrap(
+                            "admin-tokens-scroll",
+                            table_min_width_px(&token_cols, 0.0),
+                            token_rows.into_any_element(),
+                        ),
+                    );
                     panel = panel.child(tokens_table);
                     panel.into_any_element()
                 }
@@ -1391,10 +1474,20 @@ impl Render for WorkspaceAdminView {
                         ));
                     }
 
-                    let mut rfid_table = render_table_shell(p, "admin-rfid-table")
-                        .child(render_table_header(p, "EPC · TIPO · DESTINO · ESTADO", "ACCIÓN"));
+                    let rfid_cols = [
+                        TableColumn::flex("EPC", 200.0, TableAlign::Left),
+                        TableColumn::fixed("TIPO", 84.0, TableAlign::Left),
+                        TableColumn::fixed("DESTINO", 120.0, TableAlign::Left),
+                        TableColumn::fixed("ESTADO", 128.0, TableAlign::Left),
+                        TableColumn::fixed("VERSIÓN", 76.0, TableAlign::Right),
+                        TableColumn::fixed("ACCIÓN", 96.0, TableAlign::Right),
+                    ];
+                    let mut rfid_rows = div()
+                        .flex()
+                        .flex_col()
+                        .child(render_table_columns_header(p, &rfid_cols));
                     if self.data.rfid_tags.is_empty() {
-                        rfid_table = rfid_table.child(render_empty_state(
+                        rfid_rows = rfid_rows.child(render_empty_state(
                             p,
                             IconName::Broadcast,
                             "Sin etiquetas RFID registradas",
@@ -1405,7 +1498,7 @@ impl Render for WorkspaceAdminView {
                         for (idx, tag) in self.data.rfid_tags.iter().enumerate() {
                             let tag_id = tag.id;
                             let (st_tone, st_icon, st_label) = tag_status_badge(tag.status);
-                            rfid_table = rfid_table.child(
+                            rfid_rows = rfid_rows.child(
                                 div()
                                     .id(ElementId::Name(format!("admin-rfid-row-{idx}").into()))
                                     .px_3()
@@ -1416,56 +1509,88 @@ impl Render for WorkspaceAdminView {
                                     .hover(move |s| s.bg(p.elevated_bg))
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .gap_2()
+                                    .gap_3()
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap_2()
-                                            .font_features(tabular_nums())
-                                            .child(render_tech_tag(p, tag.epc.clone()))
-                                            .child(
-                                                div()
-                                                    .font_family(FONT_UI)
-                                                    .text_size(px(TYPE_BODY))
-                                                    .line_height(px(24.0))
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .text_color(p.text_primary)
-                                                    .child(format!(
-                                                        "{}/{} · v{}",
-                                                        tag_type_label(tag.tag_type),
-                                                        target_type_label(tag.target_type),
-                                                        tag.version
-                                                    )),
-                                            )
+                                            .min_w(px(200.0))
+                                            .overflow_hidden()
+                                            .child(render_tech_tag(p, tag.epc.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(84.0))
+                                            .flex_shrink_0()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_primary)
+                                            .child(tag_type_label(tag.tag_type)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(120.0))
+                                            .flex_shrink_0()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_secondary)
+                                            .child(target_type_label(tag.target_type)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(128.0))
+                                            .flex_shrink_0()
                                             .child(render_status_badge(
                                                 p, st_tone, st_icon, st_label,
                                             )),
                                     )
-                                    .when(can_manage, |row| {
-                                        row.child(render_button(
-                                            p,
-                                            ElementId::Name(
-                                                format!("admin-rfid-edit-{idx}").into(),
-                                            ),
-                                            None,
-                                            "Editar",
-                                            None,
-                                            ButtonVariant::Secondary,
-                                            ButtonSize::Sm,
-                                            false,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.select_rfid_for_edit(tag_id, cx);
+                                    .child(
+                                        div()
+                                            .w(px(76.0))
+                                            .flex_shrink_0()
+                                            .font_family(FONT_UI)
+                                            .font_features(tabular_nums())
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(20.0))
+                                            .text_color(p.text_muted)
+                                            .text_right()
+                                            .child(format!("v{}", tag.version)),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(96.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .when(can_manage, |row| {
+                                                row.child(render_button(
+                                                    p,
+                                                    ElementId::Name(
+                                                        format!("admin-rfid-edit-{idx}").into(),
+                                                    ),
+                                                    None,
+                                                    "Editar",
+                                                    None,
+                                                    ButtonVariant::Secondary,
+                                                    ButtonSize::Sm,
+                                                    false,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.select_rfid_for_edit(tag_id, cx);
+                                                    }),
+                                                ))
                                             }),
-                                        ))
-                                    }),
+                                    ),
                             );
                         }
                     }
+                    let rfid_table = render_table_shell(p, "admin-rfid-table").child(
+                        render_table_scroll_wrap(
+                            "admin-rfid-scroll",
+                            table_min_width_px(&rfid_cols, 0.0),
+                            rfid_rows.into_any_element(),
+                        ),
+                    );
                     panel = panel.child(rfid_table);
                     panel.into_any_element()
                 }

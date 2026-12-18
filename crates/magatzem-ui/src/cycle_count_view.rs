@@ -11,15 +11,17 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
-    render_feedback_banner, render_filter_chip, render_page_header, render_status_badge,
-    render_table_header, render_table_shell, render_tech_tag, render_text_field,
+    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
+    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
+    render_filter_chip, render_numeric_input, render_page_header, render_status_badge,
+    render_table_columns_header_with_inset, render_table_scroll_wrap, render_table_shell,
+    render_tech_tag, render_text_field, table_min_width_px,
 };
 use crate::dashboard::{HidKeyHandler, unit_label_es};
-use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::fonts::FONT_UI;
 use crate::icons::{IconName, icon};
 use crate::theme::{
-    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, active_palette, tabular_nums,
+    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, active_palette, tabular_nums,
 };
 
 /// Explicit keyboard target preventing numeric row entry or reason typing from triggering HID scans.
@@ -413,6 +415,31 @@ impl CycleCountView {
             return;
         }
 
+        if is_paste_shortcut(event) {
+            match self.focus_field {
+                CycleCountFocusField::RowQty => {
+                    if let Some(text) = read_clipboard_sanitized(cx, |c| c.is_ascii_digit())
+                        && let Some(row) = self.data.rows.get_mut(self.selected_index)
+                    {
+                        if row.counted_text == "0" {
+                            row.counted_text.clear();
+                        }
+                        row.counted_text.push_str(&text);
+                        row.confirmed = false;
+                        cx.notify();
+                    }
+                }
+                CycleCountFocusField::Reason => {
+                    if let Some(text) = read_clipboard_sanitized(cx, |_| true) {
+                        self.reason.push_str(&text);
+                        cx.notify();
+                    }
+                }
+                CycleCountFocusField::None => {}
+            }
+            return;
+        }
+
         if (event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
             || event.keystroke.modifiers.platform)
@@ -480,14 +507,21 @@ impl Render for CycleCountView {
 
         let confirmed_count = self.data.rows.iter().filter(|r| r.confirmed).count();
         let mut has_blocked_surplus = false;
-        let mut table = render_table_shell(p, "cc-rows-table").child(render_table_header(
-            p,
-            "ARTÍCULO · SKU · ESTADO",
-            "SISTEMA · CONTEO · DELTA",
-        ));
+        let cc_cols = [
+            TableColumn::flex("ARTÍCULO", 168.0, TableAlign::Left),
+            TableColumn::fixed("SKU", 112.0, TableAlign::Left),
+            TableColumn::fixed("UNIDAD", 76.0, TableAlign::Left),
+            TableColumn::fixed("SISTEMA", 76.0, TableAlign::Right),
+            TableColumn::fixed("CONTEO", 100.0, TableAlign::Center),
+            TableColumn::fixed("DIFERENCIA", 228.0, TableAlign::Right),
+        ];
+        let mut rows_wrap = div()
+            .flex()
+            .flex_col()
+            .child(render_table_columns_header_with_inset(p, 3.0, &cc_cols));
 
         if self.data.rows.is_empty() {
-            table = table.child(render_empty_state(
+            rows_wrap = rows_wrap.child(render_empty_state(
                 p,
                 IconName::ClipboardText,
                 "Sin artículos en la ubicación seleccionada",
@@ -551,7 +585,7 @@ impl Render for CycleCountView {
                 let loc_id = row.location_id;
                 let batch_btn_id = format!("cc-open-batch-{idx}");
 
-                table = table.child(
+                rows_wrap = rows_wrap.child(
                     div()
                         .id(ElementId::Name(format!("cc-row-{idx}").into()))
                         .flex_shrink_0()
@@ -582,100 +616,118 @@ impl Render for CycleCountView {
                                 .px_3()
                                 .py_2p5()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
-                                .justify_between()
                                 .gap_3()
+                                // Col 1: ARTÍCULO
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w(px(168.0))
+                                        .overflow_hidden()
                                         .flex()
-                                        .flex_col()
-                                        .gap_1()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(
+                                            if row.confirmed {
+                                                IconName::CheckCircle
+                                            } else {
+                                                IconName::Clock
+                                            },
+                                            16.0,
+                                            if row.confirmed {
+                                                p.ok_fg
+                                            } else {
+                                                p.text_muted
+                                            },
+                                        ))
                                         .child(
                                             div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(icon(
-                                                    if row.confirmed {
-                                                        IconName::CheckCircle
-                                                    } else {
-                                                        IconName::Clock
-                                                    },
-                                                    16.0,
-                                                    if row.confirmed {
-                                                        p.ok_fg
-                                                    } else {
-                                                        p.text_muted
-                                                    },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .font_family(FONT_UI)
-                                                        .text_size(px(TYPE_BODY))
-                                                        .line_height(px(24.0))
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .text_color(p.text_primary)
-                                                        .child(row.name.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
                                                 .font_family(FONT_UI)
-                                                .font_features(tabular_nums())
+                                                .text_size(px(TYPE_BODY))
+                                                .line_height(px(24.0))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .child(row.name.clone()),
+                                        ),
+                                )
+                                // Col 2: SKU
+                                .child(
+                                    div()
+                                        .w(px(112.0))
+                                        .flex_shrink_0()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .items_center()
+                                        .child(match row.sku.as_deref() {
+                                            Some(sku) => render_tech_tag(p, sku.to_string())
+                                                .into_any_element(),
+                                            None => div()
+                                                .font_family(FONT_UI)
                                                 .text_size(px(TYPE_CAPTION))
                                                 .line_height(px(20.0))
                                                 .text_color(p.text_muted)
-                                                .child(format!(
-                                                    "SKU: {} · Unidad: {}",
-                                                    row.sku.as_deref().unwrap_or("—"),
-                                                    unit_label_es(row.base_unit, row.system_qty)
-                                                )),
-                                        ),
+                                                .child("—")
+                                                .into_any_element(),
+                                        }),
                                 )
+                                // Col 3: UNIDAD
                                 .child(
                                     div()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .child(unit_label_es(row.base_unit, row.system_qty)),
+                                )
+                                // Col 4: SISTEMA
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_secondary)
+                                        .text_right()
+                                        .child(row.system_qty.to_string()),
+                                )
+                                // Col 5: CONTEO
+                                .child(
+                                    div()
+                                        .w(px(100.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_center()
+                                        .child(render_numeric_input(
+                                            p,
+                                            ElementId::Name(format!("cc-qty-input-{idx}").into()),
+                                            None,
+                                            &row.counted_text,
+                                            active && self.focus_field == CycleCountFocusField::RowQty,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.select_row(idx, cx);
+                                                this.focus_handle.focus(window, cx);
+                                            }),
+                                        )),
+                                )
+                                // Col 6: DIFERENCIA
+                                .child(
+                                    div()
+                                        .w(px(228.0))
+                                        .flex_shrink_0()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap_3()
+                                        .justify_end()
+                                        .gap_2()
                                         .font_features(tabular_nums())
-                                        .child(
-                                            div()
-                                                .font_family(FONT_UI)
-                                                .text_size(px(TYPE_CAPTION))
-                                                .line_height(px(20.0))
-                                                .text_color(p.text_muted)
-                                                .child(format!("Sistema: {}", row.system_qty)),
-                                        )
-                                        .child(
-                                            div()
-                                                .min_w(px(76.0))
-                                                .min_h(px(QUICK_ACTION_MIN_PX))
-                                                .px_2p5()
-                                                .rounded_sm()
-                                                .border_1()
-                                                .border_color(
-                                                    if active
-                                                        && self.focus_field
-                                                            == CycleCountFocusField::RowQty
-                                                    {
-                                                        p.border_active
-                                                    } else {
-                                                        p.border_subtle
-                                                    },
-                                                )
-                                                .bg(p.surface_bg)
-                                                .font_family(FONT_DISPLAY)
-                                                .text_size(px(TYPE_SUBHEADING))
-                                                .line_height(px(24.0))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(p.text_primary)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(row.counted_text.clone()),
-                                        )
                                         .child(render_status_badge(
                                             p,
                                             delta_tone,
@@ -687,7 +739,7 @@ impl Render for CycleCountView {
                                                 p,
                                                 ElementId::Name(batch_btn_id.clone().into()),
                                                 Some(batch_btn_id),
-                                                "Ingresar lote con vencimiento",
+                                                "Ingresar lote",
                                                 Some(IconName::Plus),
                                                 ButtonVariant::Secondary,
                                                 ButtonSize::Sm,
@@ -714,6 +766,11 @@ impl Render for CycleCountView {
                 );
             }
         }
+        let table = render_table_shell(p, "cc-rows-table").child(render_table_scroll_wrap(
+            "cc-rows-scroll",
+            table_min_width_px(&cc_cols, 3.0),
+            rows_wrap.into_any_element(),
+        ));
 
         div()
             .id("cycle-count-view")
@@ -769,7 +826,7 @@ impl Render for CycleCountView {
                 Some("cc-reason-input".to_string()),
                 "Motivo del conteo (opcional)",
                 &self.reason,
-                "Motivo opcional del conteo (clic para escribir)...",
+                "Ej. Conteo semanal de pasillo...",
                 self.focus_field == CycleCountFocusField::Reason,
                 None,
                 cx.listener(|this, _, window, cx| {

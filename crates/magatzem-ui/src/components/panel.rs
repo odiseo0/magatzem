@@ -1,7 +1,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Div, ElementId, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, Styled, div, px,
+    Stateful, StatefulInteractiveElement, Styled, div, px,
 };
 
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
@@ -282,6 +282,128 @@ pub fn render_table_shell(p: WarehousePalette, id: impl Into<ElementId>) -> Stat
         .overflow_hidden()
         .flex()
         .flex_col()
+}
+
+/// Computes the minimum table row width (in pixels) needed for columns + `px_3()` padding + `gap_3()` spacing.
+#[must_use]
+pub fn table_min_width_px(columns: &[TableColumn], extra_left_px: f32) -> f32 {
+    let col_sum: f32 = columns
+        .iter()
+        .map(|col| col.width_px.or(col.min_width_px).unwrap_or(140.0))
+        .sum();
+    let gaps = 12.0 * (columns.len().saturating_sub(1) as f32);
+    24.0 + extra_left_px + col_sum + gaps
+}
+
+/// Wraps a multi-column table body so header and rows scroll horizontally together on narrow windows.
+pub fn render_table_scroll_wrap(
+    id: impl Into<ElementId>,
+    min_width_px: f32,
+    content: AnyElement,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .w_full()
+        .overflow_x_scroll()
+        .child(
+            div()
+                .w_full()
+                .min_w(px(min_width_px))
+                .flex()
+                .flex_col()
+                .child(content),
+        )
+}
+
+/// Horizontal alignment for aligned multi-column table headers and rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Column definition for [`render_table_columns_header`].
+#[derive(Debug, Clone)]
+pub struct TableColumn {
+    pub label: SharedString,
+    pub width_px: Option<f32>,
+    pub min_width_px: Option<f32>,
+    pub align: TableAlign,
+}
+
+impl TableColumn {
+    /// Flexible primary column (`flex_1` with optional `min_w`).
+    #[must_use]
+    pub fn flex(label: impl Into<SharedString>, min_width_px: f32, align: TableAlign) -> Self {
+        Self {
+            label: label.into(),
+            width_px: None,
+            min_width_px: Some(min_width_px),
+            align,
+        }
+    }
+
+    /// Fixed-width column (`w(px(width_px)).flex_shrink_0()`).
+    #[must_use]
+    pub fn fixed(label: impl Into<SharedString>, width_px: f32, align: TableAlign) -> Self {
+        Self {
+            label: label.into(),
+            width_px: Some(width_px),
+            min_width_px: None,
+            align,
+        }
+    }
+}
+
+/// Renders an aligned multi-column table header strip (`12 px` uppercase `elevated_bg`).
+pub fn render_table_columns_header(
+    p: WarehousePalette,
+    columns: &[TableColumn],
+) -> impl IntoElement {
+    render_table_columns_header_with_inset(p, 0.0, columns)
+}
+
+/// Renders an aligned multi-column table header strip with an optional extra left inset (e.g., `3 px` row status bar).
+pub fn render_table_columns_header_with_inset(
+    p: WarehousePalette,
+    left_inset_px: f32,
+    columns: &[TableColumn],
+) -> impl IntoElement {
+    let mut row = div()
+        .flex_shrink_0()
+        .pl(px(12.0 + left_inset_px))
+        .pr_3()
+        .py_2()
+        .border_b_1()
+        .border_color(p.border_subtle)
+        .bg(p.elevated_bg)
+        .font_family(FONT_UI)
+        .text_size(px(TYPE_CAPTION))
+        .line_height(px(16.0))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(p.text_muted)
+        .flex()
+        .items_center()
+        .gap_3();
+
+    for col in columns {
+        let mut cell = div().overflow_hidden().flex().items_center();
+        cell = match col.align {
+            TableAlign::Left => cell.justify_start().text_left(),
+            TableAlign::Center => cell.justify_center().text_center(),
+            TableAlign::Right => cell.justify_end().text_right(),
+        };
+        if let Some(w) = col.width_px {
+            cell = cell.w(px(w)).flex_shrink_0();
+        } else {
+            cell = cell
+                .flex_1()
+                .min_w(px(col.min_width_px.unwrap_or(140.0)));
+        }
+        row = row.child(cell.child(div().truncate().child(col.label.clone())));
+    }
+    row
 }
 
 /// Renders a sticky-style compact table header strip (`12 px` uppercase `elevated_bg`).

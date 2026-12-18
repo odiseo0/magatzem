@@ -9,17 +9,17 @@ use magatzem_core::{CaptureMethod, CountingUnit, ItemKind, WorkspacePermissions}
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, render_button, render_empty_state,
-    render_feedback_banner, render_filter_chip, render_page_header, render_status_badge,
-    render_table_header, render_table_shell, render_tech_tag,
+    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
+    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
+    render_filter_chip, render_numeric_input, render_page_header, render_status_badge,
+    render_table_columns_header_with_inset, render_table_scroll_wrap, render_table_shell,
+    render_tech_tag, render_text_field, table_min_width_px,
 };
 use crate::dashboard::{HidKeyHandler, unit_label_es};
-use crate::fonts::{FONT_DISPLAY, FONT_UI};
+use crate::fonts::FONT_UI;
 use crate::icons::IconName;
 use crate::restock_view::RestockOrderStatusVm;
-use crate::theme::{
-    QUICK_ACTION_MIN_PX, TYPE_BODY, TYPE_CAPTION, TYPE_SUBHEADING, active_palette, tabular_nums,
-};
+use crate::theme::{TYPE_BODY, TYPE_CAPTION, active_palette};
 
 /// Active keyboard input field inside [`ReceivingView`], isolating edits from HID barcode scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -366,6 +366,41 @@ impl ReceivingView {
             return;
         }
 
+        if is_paste_shortcut(event) {
+            let pasted = match field {
+                ReceivingFocusField::CountedQty => {
+                    read_clipboard_sanitized(cx, |c| c.is_ascii_digit())
+                }
+                ReceivingFocusField::ExpiresAt => {
+                    read_clipboard_sanitized(cx, |c| c.is_ascii_digit() || c == '-')
+                }
+                ReceivingFocusField::UnitCost => read_clipboard_sanitized(cx, |c| {
+                    c.is_ascii_digit() || c == '.' || c == ','
+                }),
+                ReceivingFocusField::BatchCode => read_clipboard_sanitized(cx, |_| true),
+                ReceivingFocusField::None => None,
+            };
+            if let Some(text) = pasted
+                && let Some(order) = self.selected_order_mut()
+                && let Some(line) = order.lines.get_mut(target_line)
+            {
+                match field {
+                    ReceivingFocusField::CountedQty => {
+                        if line.counted_text == "0" {
+                            line.counted_text.clear();
+                        }
+                        line.counted_text.push_str(&text);
+                    }
+                    ReceivingFocusField::BatchCode => line.batch_code.push_str(&text),
+                    ReceivingFocusField::ExpiresAt => line.expires_at.push_str(&text),
+                    ReceivingFocusField::UnitCost => line.unit_cost.push_str(&text),
+                    ReceivingFocusField::None => {}
+                }
+                cx.notify();
+            }
+            return;
+        }
+
         if (event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
             || event.keystroke.modifiers.platform)
@@ -437,11 +472,29 @@ impl Render for ReceivingView {
             ));
         }
 
-        let mut table = render_table_shell(p, "recv-lines-table").child(render_table_header(
-            p,
-            "ARTÍCULO · SKU · LOTE FEFO",
-            "SOLICITADO · CONTEO FÍSICO",
-        ));
+        let reveal_expected = current
+            .as_ref()
+            .is_some_and(|o| !o.blind_receiving || o.status == RestockOrderStatusVm::Received);
+        let mut header_cols = vec![
+            TableColumn::flex("ARTÍCULO", 180.0, TableAlign::Left),
+            TableColumn::fixed("SKU", 116.0, TableAlign::Left),
+        ];
+        if reveal_expected {
+            header_cols.push(TableColumn::fixed("SOLICITADO", 112.0, TableAlign::Right));
+        }
+        header_cols.push(TableColumn::fixed("CONTEO FÍSICO", 136.0, TableAlign::Center));
+        if reveal_expected {
+            header_cols.push(TableColumn::fixed("DIFERENCIA", 132.0, TableAlign::Right));
+        }
+
+        let mut table_rows = div()
+            .flex()
+            .flex_col()
+            .child(render_table_columns_header_with_inset(
+                p,
+                3.0,
+                &header_cols,
+            ));
         let can_confirm = current.as_ref().is_some_and(|o| {
             matches!(
                 o.status,
@@ -461,7 +514,7 @@ impl Render for ReceivingView {
                 !order.blind_receiving || order.status == RestockOrderStatusVm::Received;
 
             if order.lines.is_empty() {
-                table = table.child(render_empty_state(
+                table_rows = table_rows.child(render_empty_state(
                     p,
                     IconName::Truck,
                     "Orden sin líneas",
@@ -476,9 +529,8 @@ impl Render for ReceivingView {
                     let expiry_sel = format!("recv-batch-expiry-{idx}");
                     let discrepancy = line.discrepancy_qty;
                     let is_selected = self.selected_line == idx;
-                    let focus_field = self.focus_field;
 
-                    table = table.child(
+                    table_rows = table_rows.child(
                         div()
                             .id(ElementId::Name(format!("recv-line-{idx}").into()))
                             .flex_shrink_0()
@@ -510,17 +562,20 @@ impl Render for ReceivingView {
                                     .child(
                                         div()
                                             .flex()
-                                            .flex_wrap()
                                             .items_center()
-                                            .justify_between()
-                                            .gap_2()
+                                            .gap_3()
+                                            // Col 1: ARTÍCULO
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w(px(180.0))
+                                                    .overflow_hidden()
                                                     .flex()
                                                     .flex_col()
                                                     .gap_0p5()
                                                     .child(
                                                         div()
+                                                            .truncate()
                                                             .font_family(FONT_UI)
                                                             .text_size(px(TYPE_BODY))
                                                             .line_height(px(24.0))
@@ -533,27 +588,41 @@ impl Render for ReceivingView {
                                                     .child(
                                                         div()
                                                             .font_family(FONT_UI)
-                                                            .font_features(tabular_nums())
+                                                            .text_size(px(TYPE_CAPTION))
+                                                            .line_height(px(16.0))
+                                                            .text_color(p.text_muted)
+                                                            .child(unit_label_es(line.base_unit, 2)),
+                                                    ),
+                                            )
+                                            // Col 2: SKU
+                                            .child(
+                                                div()
+                                                    .w(px(116.0))
+                                                    .flex_shrink_0()
+                                                    .overflow_hidden()
+                                                    .child(match line.sku.as_deref() {
+                                                        Some(sku) => {
+                                                            render_tech_tag(p, sku.to_string())
+                                                                .into_any_element()
+                                                        }
+                                                        None => div()
+                                                            .font_family(FONT_UI)
                                                             .text_size(px(TYPE_CAPTION))
                                                             .line_height(px(20.0))
                                                             .text_color(p.text_muted)
-                                                            .child(format!(
-                                                                "SKU: {} · {}",
-                                                                line.sku
-                                                                    .as_deref()
-                                                                    .unwrap_or("—"),
-                                                                unit_label_es(line.base_unit, 1)
-                                                            )),
-                                                    ),
+                                                            .child("—")
+                                                            .into_any_element(),
+                                                    }),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .font_features(tabular_nums())
-                                                    .when(reveal_expected, |el| {
-                                                        el.child(
+                                            // Col 3: SOLICITADO (only when not blind)
+                                            .when(reveal_expected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .w(px(112.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .child(
                                                             div()
                                                                 .id(ElementId::Name(
                                                                     expected_sel.clone().into(),
@@ -564,14 +633,53 @@ impl Render for ReceivingView {
                                                                 .child(render_tech_tag(
                                                                     p,
                                                                     format!(
-                                                                        "Solicitado: {}",
-                                                                        line.requested_qty
+                                                                        "{} {}",
+                                                                        line.requested_qty,
+                                                                        unit_label_es(
+                                                                            line.base_unit,
+                                                                            line.requested_qty
+                                                                        )
                                                                     ),
                                                                 )),
-                                                        )
-                                                    })
-                                                    .when(reveal_expected, |el| {
-                                                        el.when_some(discrepancy, |el2, d| {
+                                                        ),
+                                                )
+                                            })
+                                            // Col 4: CONTEO FÍSICO
+                                            .child(
+                                                div()
+                                                    .w(px(136.0))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(render_numeric_input(
+                                                        p,
+                                                        ElementId::Name(
+                                                            format!("recv-counted-{idx}").into(),
+                                                        ),
+                                                        None,
+                                                        &line.counted_text,
+                                                        is_selected
+                                                            && self.focus_field
+                                                                == ReceivingFocusField::CountedQty,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.select_line(
+                                                                idx,
+                                                                ReceivingFocusField::CountedQty,
+                                                                cx,
+                                                            );
+                                                            this.focus_handle.focus(window, cx);
+                                                        }),
+                                                    )),
+                                            )
+                                            // Col 5: DIFERENCIA (only when not blind)
+                                            .when(reveal_expected, |row| {
+                                                row.child(
+                                                    div()
+                                                        .w(px(132.0))
+                                                        .flex_shrink_0()
+                                                        .flex()
+                                                        .justify_end()
+                                                        .when_some(discrepancy, |el2, d| {
                                                             let (tone, ic) = if d == 0 {
                                                                 (
                                                                     StatusTone::Ok,
@@ -589,192 +697,56 @@ impl Render for ReceivingView {
                                                                 ic,
                                                                 format!("Diferencia: {d:+}"),
                                                             ))
-                                                        })
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .id(ElementId::Name(
-                                                                format!("recv-counted-{idx}")
-                                                                    .into(),
-                                                            ))
-                                                            .min_w(px(76.0))
-                                                            .min_h(px(QUICK_ACTION_MIN_PX))
-                                                            .px_2p5()
-                                                            .rounded_sm()
-                                                            .border_1()
-                                                            .border_color(
-                                                                if is_selected
-                                                                    && self.focus_field
-                                                                        == ReceivingFocusField::CountedQty
-                                                                {
-                                                                    p.border_active
-                                                                } else {
-                                                                    p.border_subtle
-                                                                },
-                                                            )
-                                                            .bg(p.surface_bg)
-                                                            .hover(move |s| {
-                                                                if is_selected
-                                                                    && focus_field
-                                                                        == ReceivingFocusField::CountedQty
-                                                                {
-                                                                    s
-                                                                } else {
-                                                                    s.border_color(p.border_strong)
-                                                                }
-                                                            })
-                                                            .font_family(FONT_DISPLAY)
-                                                            .text_size(px(TYPE_SUBHEADING))
-                                                            .line_height(px(24.0))
-                                                            .font_weight(gpui::FontWeight::BOLD)
-                                                            .text_color(p.text_primary)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.select_line(
-                                                                        idx,
-                                                                        ReceivingFocusField::CountedQty,
-                                                                        cx,
-                                                                    );
-                                                                    this.focus_handle
-                                                                        .focus(window, cx);
-                                                                },
-                                                            ))
-                                                            .child(line.counted_text.clone()),
-                                                    ),
-                                            ),
+                                                        }),
+                                                )
+                                            }),
                                     )
                                     .when(is_expirable, |el| {
                                         el.child(
                                             div()
                                                 .flex()
                                                 .flex_wrap()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .id(ElementId::Name(
-                                                            batch_sel.clone().into(),
-                                                        ))
-                                                        .debug_selector(move || batch_sel.clone())
-                                                        .min_w(px(180.0))
-                                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                                        .px_2p5()
-                                                        .rounded_sm()
-                                                        .border_1()
-                                                        .border_color(
-                                                            if is_selected
-                                                                && self.focus_field
-                                                                    == ReceivingFocusField::BatchCode
-                                                            {
-                                                                p.border_active
-                                                            } else {
-                                                                p.border_subtle
-                                                            },
-                                                        )
-                                                        .bg(p.surface_bg)
-                                                        .hover(move |s| {
-                                                            if is_selected
-                                                                && focus_field
-                                                                    == ReceivingFocusField::BatchCode
-                                                            {
-                                                                s
-                                                            } else {
-                                                                s.border_color(p.border_strong)
-                                                            }
-                                                        })
-                                                        .font_family(FONT_UI)
-                                                        .font_features(tabular_nums())
-                                                        .text_size(px(TYPE_BODY))
-                                                        .line_height(px(24.0))
-                                                        .text_color(if line.batch_code.is_empty() {
-                                                            p.text_muted
-                                                        } else {
-                                                            p.text_primary
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.select_line(
-                                                                    idx,
-                                                                    ReceivingFocusField::BatchCode,
-                                                                    cx,
-                                                                );
-                                                                this.focus_handle
-                                                                    .focus(window, cx);
-                                                            },
-                                                        ))
-                                                        .child(if line.batch_code.is_empty() {
-                                                            "Lote obligatorio...".to_string()
-                                                        } else {
-                                                            format!("Lote: {}", line.batch_code)
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(ElementId::Name(
-                                                            expiry_sel.clone().into(),
-                                                        ))
-                                                        .debug_selector(move || expiry_sel.clone())
-                                                        .min_w(px(180.0))
-                                                        .min_h(px(QUICK_ACTION_MIN_PX))
-                                                        .px_2p5()
-                                                        .rounded_sm()
-                                                        .border_1()
-                                                        .border_color(
-                                                            if is_selected
-                                                                && self.focus_field
-                                                                    == ReceivingFocusField::ExpiresAt
-                                                            {
-                                                                p.border_active
-                                                            } else {
-                                                                p.border_subtle
-                                                            },
-                                                        )
-                                                        .bg(p.surface_bg)
-                                                        .hover(move |s| {
-                                                            if is_selected
-                                                                && focus_field
-                                                                    == ReceivingFocusField::ExpiresAt
-                                                            {
-                                                                s
-                                                            } else {
-                                                                s.border_color(p.border_strong)
-                                                            }
-                                                        })
-                                                        .font_family(FONT_UI)
-                                                        .font_features(tabular_nums())
-                                                        .text_size(px(TYPE_BODY))
-                                                        .line_height(px(24.0))
-                                                        .text_color(if line.expires_at.is_empty() {
-                                                            p.text_muted
-                                                        } else {
-                                                            p.text_primary
-                                                        })
-                                                        .flex()
-                                                        .items_center()
-                                                        .cursor_pointer()
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.select_line(
-                                                                    idx,
-                                                                    ReceivingFocusField::ExpiresAt,
-                                                                    cx,
-                                                                );
-                                                                this.focus_handle
-                                                                    .focus(window, cx);
-                                                            },
-                                                        ))
-                                                        .child(if line.expires_at.is_empty() {
-                                                            "Caducidad AAAA-MM-DD...".to_string()
-                                                        } else {
-                                                            format!("Vence: {}", line.expires_at)
-                                                        }),
-                                                ),
+                                                .gap_3()
+                                                .child(div().w(px(210.0)).child(render_text_field(
+                                                    p,
+                                                    ElementId::Name(batch_sel.clone().into()),
+                                                    Some(batch_sel),
+                                                    "Lote *",
+                                                    &line.batch_code,
+                                                    "Ej. LOT-2026-01",
+                                                    is_selected
+                                                        && self.focus_field
+                                                            == ReceivingFocusField::BatchCode,
+                                                    None,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.select_line(
+                                                            idx,
+                                                            ReceivingFocusField::BatchCode,
+                                                            cx,
+                                                        );
+                                                        this.focus_handle.focus(window, cx);
+                                                    }),
+                                                )))
+                                                .child(div().w(px(210.0)).child(render_text_field(
+                                                    p,
+                                                    ElementId::Name(expiry_sel.clone().into()),
+                                                    Some(expiry_sel),
+                                                    "Caducidad (AAAA-MM-DD) *",
+                                                    &line.expires_at,
+                                                    "2027-06-30",
+                                                    is_selected
+                                                        && self.focus_field
+                                                            == ReceivingFocusField::ExpiresAt,
+                                                    None,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.select_line(
+                                                            idx,
+                                                            ReceivingFocusField::ExpiresAt,
+                                                            cx,
+                                                        );
+                                                        this.focus_handle.focus(window, cx);
+                                                    }),
+                                                ))),
                                         )
                                     }),
                             ),
@@ -782,13 +754,18 @@ impl Render for ReceivingView {
                 }
             }
         } else {
-            table = table.child(render_empty_state(
+            table_rows = table_rows.child(render_empty_state(
                 p,
                 IconName::Truck,
                 "Sin órdenes de recepción activas",
                 Some("Genera o envía una orden desde Reposición para recibir mercancía.".into()),
             ));
         }
+        let table = render_table_shell(p, "recv-lines-table").child(render_table_scroll_wrap(
+            "recv-lines-scroll",
+            table_min_width_px(&header_cols, 3.0),
+            table_rows.into_any_element(),
+        ));
 
         let header_title = if current.as_ref().is_some_and(|o| o.blind_receiving) {
             "Recepción a ciegas"

@@ -166,6 +166,19 @@ async fn dashboard_filters_and_conditional_pending_review_render_cleanly(
     assert!(cx.debug_bounds("alert-expired").is_none());
     assert!(cx.debug_bounds("alert-out-of-stock").is_some());
 
+    // Collapsible filter drawer starts collapsed inside the unified search/filter component and expands on click.
+    view.read_with(&cx, |dash, _| assert!(!dash.filters_expanded()));
+    assert!(cx.debug_bounds("dashboard-search-filter-card").is_some());
+    assert!(cx.debug_bounds("dashboard-filters-drawer").is_none());
+    let filter_toggle = cx.debug_bounds("dashboard-filters-toggle").unwrap().center();
+    cx.simulate_click(filter_toggle, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, _| assert!(dash.filters_expanded()));
+    let drawer_bounds = cx.debug_bounds("dashboard-filters-drawer").unwrap();
+    let card_bounds = cx.debug_bounds("dashboard-search-filter-card").unwrap();
+    assert!(drawer_bounds.origin.y >= card_bounds.origin.y);
+    assert!(drawer_bounds.bottom() < card_bounds.bottom());
+
     // Filter by location + item_kind + search.
     view.update(&mut cx, |dash, cx| {
         assert_eq!(dash.filtered_rows().len(), 3);

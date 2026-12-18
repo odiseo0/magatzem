@@ -1,13 +1,14 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::{
-    AppContext, Focusable, KeyDownEvent, Keystroke, Modifiers, PlatformInput, VisualTestContext,
+    AppContext, ClipboardItem, Focusable, KeyDownEvent, Keystroke, Modifiers, PlatformInput,
+    VisualTestContext,
 };
 use magatzem_core::{
     AssetStatus, CountingUnit, ItemKind, PermissionGrant, WorkspacePermissions, WorkspaceRole,
 };
 use magatzem_ui::{
-    AppSection, CatalogData, CatalogFocusField, CatalogSaveItemRequest,
+    AppSection, CatalogData, CatalogFocusField, CatalogModal, CatalogSaveItemRequest,
     CatalogSaveLocationRequest, CatalogSaveSupplierRequest, CatalogTab, CatalogView,
     visible_sections,
 };
@@ -22,6 +23,18 @@ fn char_key(ch: &str) -> KeyDownEvent {
         },
         is_held: false,
         prefer_character_input: true,
+    }
+}
+
+fn special_key(key: &str, modifiers: Modifiers) -> KeyDownEvent {
+    KeyDownEvent {
+        keystroke: Keystroke {
+            modifiers,
+            key: key.to_string(),
+            key_char: None,
+        },
+        is_held: false,
+        prefer_character_input: false,
     }
 }
 
@@ -99,12 +112,22 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     cx.run_until_parked();
     let view = window.root(&mut cx).unwrap();
 
-    // Default Consumable hides both FEFO hint and ReusableAsset fields.
+    // Modals start closed; opening the item modal reveals adaptive fields inside it.
+    view.read_with(&cx, |cat, _| assert_eq!(cat.active_modal(), None));
+    assert!(cx.debug_bounds("catalog-item-modal").is_none());
+    assert!(cx.debug_bounds("fefo-expiry-hint").is_none());
+    assert!(cx.debug_bounds("reusable-asset-fields").is_none());
+
+    let new_item_btn = cx.debug_bounds("btn-new-item").unwrap().center();
+    cx.simulate_click(new_item_btn, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("catalog-item-modal").is_some());
     assert!(cx.debug_bounds("fefo-expiry-hint").is_none());
     assert!(cx.debug_bounds("reusable-asset-fields").is_none());
 
     // Switching to ExpirableConsumable discloses FEFO hint and hides ReusableAsset fields.
     view.update(&mut cx, |cat, cx| {
+        assert_eq!(cat.active_modal(), Some(CatalogModal::Item));
         cat.set_item_kind(ItemKind::ExpirableConsumable, cx);
     });
     cx.run_until_parked();
@@ -115,7 +138,6 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     let media_id = Uuid::now_v7();
     view.update(&mut cx, |cat, cx| {
         cat.set_item_kind(ItemKind::ReusableAsset, cx);
-        assert!(cat.focus_field() == CatalogFocusField::None);
         cat.set_focus_field(CatalogFocusField::ItemName, cx);
         assert!(cat.is_text_input_focused());
     });
@@ -153,12 +175,15 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     assert!(cx.debug_bounds("fefo-expiry-hint").is_none());
     assert!(cx.debug_bounds("reusable-asset-fields").is_some());
 
-    // Submit item, location, and supplier and verify callback payloads.
+    // Submit item, then open location and supplier modals (including email & notes) and verify payloads.
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_item(window, cx));
-        cat.set_active_tab(CatalogTab::Locations, cx);
-        cat.set_focus_field(CatalogFocusField::LocationName, cx);
+        assert_eq!(cat.active_modal(), None);
+        cat.open_new_location_modal(cx);
+        assert_eq!(cat.active_modal(), Some(CatalogModal::Location));
     });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("catalog-location-modal").is_some());
     for ch in ["A", "l", "a"] {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
@@ -176,10 +201,31 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     }
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_location(window, cx));
-        cat.set_active_tab(CatalogTab::Suppliers, cx);
-        cat.set_focus_field(CatalogFocusField::SupplierName, cx);
+        assert_eq!(cat.active_modal(), None);
+        cat.open_new_supplier_modal(cx);
+        assert_eq!(cat.active_modal(), Some(CatalogModal::Supplier));
     });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("catalog-supplier-modal").is_some());
     for ch in ["S", "u", "p"] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
+        })
+        .unwrap();
+    }
+    view.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::SupplierEmail, cx);
+    });
+    for ch in ["a", "@", "b", ".", "c"] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
+        })
+        .unwrap();
+    }
+    view.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::SupplierNotes, cx);
+    });
+    for ch in ["O", "K"] {
         cx.update_window(window.into(), |_, window, cx| {
             window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
         })
@@ -187,6 +233,7 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     }
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_supplier(window, cx));
+        assert_eq!(cat.active_modal(), None);
     });
     cx.run_until_parked();
 
@@ -200,5 +247,57 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     assert_eq!(items[0].uoms.len(), 1);
 
     assert_eq!(saved_locs.lock().unwrap().len(), 1);
-    assert_eq!(saved_sups.lock().unwrap().len(), 1);
+    let sups = saved_sups.lock().unwrap();
+    assert_eq!(sups.len(), 1);
+    assert_eq!(sups[0].email.as_deref(), Some("a@b.c"));
+    assert_eq!(sups[0].notes.as_deref(), Some("OK"));
+
+    // Verify search resets on tab switch, numeric filter rejects letters, Tab cycles fields,
+    // Ctrl+V pastes clipboard text, and restore_failed_submission preserves draft.
+    view.update(&mut cx, |cat, cx| {
+        cat.set_search_query("filtro", cx);
+        cat.set_active_tab(CatalogTab::Locations, cx);
+        assert_eq!(cat.search_query(), "");
+        cat.open_new_item_modal(cx);
+    });
+    cx.update(|_window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("Mascara".to_string()));
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(special_key("v", Modifiers::control())),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::KeyDown(special_key("tab", Modifiers::none())),
+            cx,
+        );
+    })
+    .unwrap();
+    view.read_with(&cx, |cat, _| {
+        assert_eq!(cat.draft_item_name(), "Mascara");
+        assert_eq!(cat.focus_field(), CatalogFocusField::ItemSku);
+    });
+
+    view.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::ItemMinStock, cx);
+    });
+    for ch in ["a", "b", "7"] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
+        })
+        .unwrap();
+    }
+    view.read_with(&cx, |cat, _| {
+        assert_eq!(cat.draft_item_min_stock(), "17");
+    });
+
+    view.update_in(&mut cx, |cat, window, cx| {
+        assert!(cat.submit_item(window, cx));
+        assert_eq!(cat.active_modal(), None);
+        cat.restore_failed_submission("SKU duplicado".into(), cx);
+        assert_eq!(cat.active_modal(), Some(CatalogModal::Item));
+        assert_eq!(cat.draft_item_name(), "Mascara");
+        assert_eq!(cat.feedback(), Some("SKU duplicado"));
+    });
 }
