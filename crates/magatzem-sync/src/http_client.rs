@@ -19,17 +19,21 @@ use serde::de::DeserializeOwned;
 use url::Url;
 use uuid::Uuid;
 
-use crate::auth::{AuthManager, TokenRefresher};
+use crate::auth::{AuthManager, TokenRefreshRequest, TokenRefresher};
 use crate::contracts::{
-    ApiErrorEnvelope, AuthTokensResponse, ConfirmMediaResponse, HEADER_AUTHORIZATION,
-    HEADER_DEVICE_ID, HEADER_IDEMPOTENCY_KEY, HEADER_WORKSPACE_ID, LoginRequest,
-    PresignDownloadResponse, PresignUploadRequest, PresignUploadResponse, RefreshRequest,
-    ResolveEscalatedConflictRequest, ResolveEscalatedConflictResponse, SyncChangesResponse,
-    SyncOperationEnvelope, SyncOperationsRequest, SyncOperationsResponse, SyncSnapshotResponse,
-    WorkspaceCurrentDto,
+    AbcClassificationDto, ApiErrorEnvelope, AuthPublicConfigDto, ConfirmMediaResponse,
+    CreateIntegrationTokenRequestDto, CreatedIntegrationTokenDto, HEADER_AUTHORIZATION,
+    HEADER_DEVICE_ID, HEADER_IDEMPOTENCY_KEY, HEADER_WORKSPACE_ID,
+    IntegrationTokenListResponseDto, MemberListResponseDto, OidcTokenResponse,
+    PresignDownloadResponse, PresignUploadRequest, PresignUploadResponse,
+    ReplenishmentRecommendationsDto, ResolveEscalatedConflictRequest,
+    ResolveEscalatedConflictResponse, RfidTagDto, SyncChangesResponse, SyncOperationEnvelope,
+    SyncOperationsRequest, SyncOperationsResponse, SyncSnapshotResponse,
+    UpdateMemberPermissionsRequestDto, UserProfileDto, WeeklyKpisDto, WorkspaceCurrentDto,
+    WorkspaceMemberDto,
 };
 use crate::error::{SyncError, SyncResult};
-use crate::session_store::StoredSession;
+use crate::oidc::refresh_oidc_token;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -198,27 +202,39 @@ impl ApiHttpClient {
         &self.auth
     }
 
-    /// Executes `POST /v1/auth/login` and stores the returned tokens in [`AuthManager`].
-    pub fn login(&self, email: &str, password: &str) -> SyncResult<StoredSession> {
-        let email = email.trim();
-        if email.is_empty() || password.is_empty() {
+    /// Fetches public Authentik OIDC bootstrap parameters (`GET /v1/auth/config`, public, no `X-Workspace-Id`).
+    pub fn fetch_auth_config(&self) -> SyncResult<AuthPublicConfigDto> {
+        let url = self.config.endpoint_url("/v1/auth/config")?;
+        let mut resp = self
+            .agent
+            .get(&url)
+            .header(HEADER_DEVICE_ID, &self.config.device_id.to_string())
+            .call()
+            .map_err(map_ureq_error)?;
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let err_text = read_error_body_string(&mut resp)?;
+            return Err(map_http_error(status, &err_text));
+        }
+        let text = read_response_body_string(&mut resp)?;
+        let cfg: AuthPublicConfigDto =
+            serde_json::from_str(&text).map_err(|err| SyncError::Serialization {
+                message: format!("failed to decode /v1/auth/config response: {err}"),
+            })?;
+        if cfg.provider != "authentik" {
             return Err(SyncError::InvalidInput {
-                message: "email and password must not be empty".to_string(),
+                message: format!(
+                    "unsupported auth provider '{}' from /v1/auth/config",
+                    cfg.provider
+                ),
             });
         }
-        let body = LoginRequest {
-            email: email.to_string(),
-            password: password.to_string(),
-        };
-        let (status, text) = post_public_json_raw(&self.agent, &self.config, "/v1/auth/login", &body)?;
-        if !(200..=299).contains(&status) {
-            return Err(map_http_error(status, &text));
-        }
-        let tokens: AuthTokensResponse =
-            serde_json::from_str(&text).map_err(|err| SyncError::Serialization {
-                message: format!("failed to decode login response: {err}"),
-            })?;
-        self.auth.store_login_session(tokens, Some(email.to_string()))
+        Ok(cfg)
+    }
+
+    /// Queries `GET /v1/auth/me` (authenticated user profile + active workspaces, never sends `X-Workspace-Id`).
+    pub fn fetch_auth_me(&self) -> SyncResult<UserProfileDto> {
+        self.execute_protected_json("GET", "/v1/auth/me", None, None, None::<&()>)
     }
 
     /// Clears the local stored session via [`AuthManager`].
@@ -226,9 +242,15 @@ impl ApiHttpClient {
         self.auth.clear_session()
     }
 
-    /// Queries `GET /v1/workspaces/current`, supporting initial bootstrap with `workspace_id = None`.
-    pub fn current_workspace(&self, workspace_id: Option<Uuid>) -> SyncResult<WorkspaceCurrentDto> {
-        self.execute_protected_json("GET", "/v1/workspaces/current", workspace_id, None, None::<&()>)
+    /// Queries `GET /v1/workspaces/current` (always sends `X-Workspace-Id`).
+    pub fn current_workspace(&self, workspace_id: Uuid) -> SyncResult<WorkspaceCurrentDto> {
+        self.execute_protected_json(
+            "GET",
+            "/v1/workspaces/current",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
     }
 
     /// Fetches an initial `REPEATABLE READ` workspace snapshot from `GET /v1/sync/snapshot`.
@@ -346,11 +368,157 @@ impl ApiHttpClient {
         )
     }
 
+    /// Online-only weekly executive KPIs (`GET /v1/analytics/weekly-kpis`).
+    pub fn fetch_weekly_kpis(&self, workspace_id: Uuid) -> SyncResult<WeeklyKpisDto> {
+        self.execute_protected_json(
+            "GET",
+            "/v1/analytics/weekly-kpis",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
+    }
+
+    /// Online-only Pareto 80/15/5 classification (`GET /v1/analytics/abc?windowDays={90|180}`).
+    pub fn fetch_abc_classification(
+        &self,
+        workspace_id: Uuid,
+        window_days: Option<u32>,
+    ) -> SyncResult<AbcClassificationDto> {
+        let path = match window_days {
+            None => "/v1/analytics/abc".to_string(),
+            Some(90 | 180) => format!("/v1/analytics/abc?windowDays={}", window_days.unwrap()),
+            Some(other) => {
+                return Err(SyncError::InvalidInput {
+                    message: format!("ABC windowDays must be 90 or 180, got {other}"),
+                });
+            }
+        };
+        self.execute_protected_json("GET", &path, Some(workspace_id), None, None::<&()>)
+    }
+
+    /// Online-only dynamic ROP & suggested order quantities (`GET /v1/analytics/replenishment-recommendations`).
+    pub fn fetch_replenishment_recommendations(
+        &self,
+        workspace_id: Uuid,
+    ) -> SyncResult<ReplenishmentRecommendationsDto> {
+        self.execute_protected_json(
+            "GET",
+            "/v1/analytics/replenishment-recommendations",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
+    }
+
+    /// Online-only workspace member RBAC directory (`GET /v1/workspace/members`).
+    pub fn fetch_workspace_members(&self, workspace_id: Uuid) -> SyncResult<MemberListResponseDto> {
+        self.execute_protected_json(
+            "GET",
+            "/v1/workspace/members",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
+    }
+
+    /// Online-only member permission update (`PUT /v1/workspace/members/{userId}/permissions`).
+    pub fn update_member_permissions(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        request: &UpdateMemberPermissionsRequestDto,
+    ) -> SyncResult<WorkspaceMemberDto> {
+        let path = format!("/v1/workspace/members/{user_id}/permissions");
+        self.execute_protected_json("PUT", &path, Some(workspace_id), None, Some(request))
+    }
+
+    /// Online-only integration token list without secrets (`GET /v1/integration-tokens`).
+    pub fn fetch_integration_tokens(
+        &self,
+        workspace_id: Uuid,
+    ) -> SyncResult<IntegrationTokenListResponseDto> {
+        self.execute_protected_json(
+            "GET",
+            "/v1/integration-tokens",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
+    }
+
+    /// Online-only integration token creation returning plaintext once (`POST /v1/integration-tokens`).
+    pub fn create_integration_token(
+        &self,
+        workspace_id: Uuid,
+        request: &CreateIntegrationTokenRequestDto,
+    ) -> SyncResult<CreatedIntegrationTokenDto> {
+        self.execute_protected_json(
+            "POST",
+            "/v1/integration-tokens",
+            Some(workspace_id),
+            None,
+            Some(request),
+        )
+    }
+
+    /// Online-only integration token revocation (`DELETE /v1/integration-tokens/{tokenId}`, `204 No Content`).
+    pub fn revoke_integration_token(&self, workspace_id: Uuid, token_id: Uuid) -> SyncResult<()> {
+        let path = format!("/v1/integration-tokens/{token_id}");
+        let url = self.config.endpoint_url(&path)?;
+        self.execute_protected_url_empty("DELETE", &url, Some(workspace_id), None)
+    }
+
+    /// Online-only RFID tag lookup by EPC (`GET /v1/rfid/tags/{epc}` with safe path-segment encoding).
+    pub fn lookup_rfid_tag_by_epc(&self, workspace_id: Uuid, epc: &str) -> SyncResult<RfidTagDto> {
+        let trimmed = epc.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::InvalidInput {
+                message: "RFID EPC must not be empty".to_string(),
+            });
+        }
+        let mut url = self.config.base_url().clone();
+        url.set_query(None);
+        url.set_fragment(None);
+        {
+            let mut segments = url.path_segments_mut().map_err(|_| SyncError::InvalidInput {
+                message: "API base URL cannot accept RFID EPC path segments".to_string(),
+            })?;
+            segments.pop_if_empty();
+            segments.extend(["v1", "rfid", "tags", trimmed]);
+        }
+        self.execute_protected_url_json(
+            "GET",
+            url.as_str(),
+            "/v1/rfid/tags/{epc}",
+            Some(workspace_id),
+            None,
+            None::<&()>,
+        )
+    }
+
     /// Shared protected JSON execution path with single-flight `401` refresh and one retry.
     pub(crate) fn execute_protected_json<B, T>(
         &self,
         method: &'static str,
         path: &str,
+        workspace_id: Option<Uuid>,
+        idempotency_key: Option<Uuid>,
+        body: Option<&B>,
+    ) -> SyncResult<T>
+    where
+        B: Serialize + ?Sized,
+        T: DeserializeOwned,
+    {
+        let url = self.config.endpoint_url(path)?;
+        self.execute_protected_url_json(method, &url, path, workspace_id, idempotency_key, body)
+    }
+
+    fn execute_protected_url_json<B, T>(
+        &self,
+        method: &'static str,
+        url: &str,
+        label: &str,
         workspace_id: Option<Uuid>,
         idempotency_key: Option<Uuid>,
         body: Option<&B>,
@@ -366,20 +534,49 @@ impl ApiHttpClient {
                 })
             })
             .transpose()?;
-        let url = self.config.endpoint_url(path)?;
+        let final_text = self.execute_protected_url_raw(
+            method,
+            url,
+            workspace_id,
+            idempotency_key,
+            payload.as_deref(),
+        )?;
+        serde_json::from_str(&final_text).map_err(|err| SyncError::Serialization {
+            message: format!("failed to decode API response for {label}: {err}"),
+        })
+    }
+
+    fn execute_protected_url_empty(
+        &self,
+        method: &'static str,
+        url: &str,
+        workspace_id: Option<Uuid>,
+        idempotency_key: Option<Uuid>,
+    ) -> SyncResult<()> {
+        let _ = self.execute_protected_url_raw(method, url, workspace_id, idempotency_key, None)?;
+        Ok(())
+    }
+
+    fn execute_protected_url_raw(
+        &self,
+        method: &'static str,
+        url: &str,
+        workspace_id: Option<Uuid>,
+        idempotency_key: Option<Uuid>,
+        payload: Option<&[u8]>,
+    ) -> SyncResult<String> {
         let refresher = HttpTokenRefresher {
-            agent: &self.agent,
             config: &self.config,
         };
 
         let first_session = self.auth.valid_access_token(&refresher)?;
         let (status, text) = self.send_once(
             method,
-            &url,
+            url,
             &first_session.access_token,
             workspace_id,
             idempotency_key,
-            payload.as_deref(),
+            payload,
         )?;
 
         let (final_status, final_text) = if status == 401 {
@@ -388,11 +585,11 @@ impl ApiHttpClient {
                 .refresh_after_unauthorized(&first_session.access_token, &refresher)?;
             let (retry_status, retry_text) = self.send_once(
                 method,
-                &url,
+                url,
                 &refreshed.access_token,
                 workspace_id,
                 idempotency_key,
-                payload.as_deref(),
+                payload,
             )?;
             if retry_status == 401 {
                 let _ = self
@@ -414,9 +611,7 @@ impl ApiHttpClient {
             return Err(map_http_error(final_status, &final_text));
         }
 
-        serde_json::from_str(&final_text).map_err(|err| SyncError::Serialization {
-            message: format!("failed to decode API response for {path}: {err}"),
-        })
+        Ok(final_text)
     }
 
     fn send_once(
@@ -440,9 +635,34 @@ impl ApiHttpClient {
             )
             .call()
             .map_err(map_ureq_error)?,
+            "DELETE" => apply_protected_headers(
+                self.agent.delete(url),
+                &auth_header,
+                &device_str,
+                workspace_id,
+                idempotency_key,
+            )
+            .call()
+            .map_err(map_ureq_error)?,
             "POST" => {
                 let req = apply_protected_headers(
                     self.agent.post(url),
+                    &auth_header,
+                    &device_str,
+                    workspace_id,
+                    idempotency_key,
+                );
+                if let Some(bytes) = payload {
+                    req.header("Content-Type", "application/json")
+                        .send(bytes)
+                        .map_err(map_ureq_error)?
+                } else {
+                    req.send_empty().map_err(map_ureq_error)?
+                }
+            }
+            "PUT" => {
+                let req = apply_protected_headers(
+                    self.agent.put(url),
                     &auth_header,
                     &device_str,
                     workspace_id,
@@ -517,64 +737,28 @@ fn apply_protected_headers<B>(
     req
 }
 
-fn post_public_json_raw<B: Serialize>(
-    agent: &ureq::Agent,
-    config: &ApiClientConfig,
-    path: &str,
-    body: &B,
-) -> SyncResult<(u16, String)> {
-    let url = config.endpoint_url(path)?;
-    let payload = serde_json::to_vec(body).map_err(|err| SyncError::Serialization {
-        message: format!("failed to serialize request for {path}: {err}"),
-    })?;
-    let mut resp = agent
-        .post(&url)
-        .header(HEADER_DEVICE_ID, &config.device_id.to_string())
-        .header("Content-Type", "application/json")
-        .send(payload.as_slice())
-        .map_err(map_ureq_error)?;
-    let status = resp.status().as_u16();
-    let text = if (200..=299).contains(&status) {
-        read_response_body_string(&mut resp)?
-    } else {
-        read_error_body_string(&mut resp)?
-    };
-    Ok((status, text))
-}
-
 impl TokenRefresher for ApiHttpClient {
-    fn refresh_tokens(&self, refresh_token: &str) -> SyncResult<AuthTokensResponse> {
+    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
         let refresher = HttpTokenRefresher {
-            agent: &self.agent,
             config: &self.config,
         };
-        refresher.refresh_tokens(refresh_token)
+        refresher.refresh_tokens(req)
     }
 }
 
 struct HttpTokenRefresher<'a> {
-    agent: &'a ureq::Agent,
     config: &'a ApiClientConfig,
 }
 
 impl TokenRefresher for HttpTokenRefresher<'_> {
-    fn refresh_tokens(&self, refresh_token: &str) -> SyncResult<AuthTokensResponse> {
-        let body = RefreshRequest {
-            refresh_token: refresh_token.to_string(),
-        };
-        let (status, text) =
-            post_public_json_raw(self.agent, self.config, "/v1/auth/refresh", &body)?;
-        if status == 401 {
-            return Err(SyncError::SessionExpired {
-                message: extract_error_message(&text, "refresh token rejected by server (401)"),
-            });
-        }
-        if !(200..=299).contains(&status) {
-            return Err(map_http_error(status, &text));
-        }
-        serde_json::from_str(&text).map_err(|err| SyncError::Serialization {
-            message: format!("failed to decode refresh response: {err}"),
-        })
+    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
+        refresh_oidc_token(
+            req.token_endpoint,
+            req.client_id,
+            req.refresh_token,
+            self.config.connect_timeout,
+            self.config.request_timeout,
+        )
     }
 }
 
@@ -764,6 +948,23 @@ mod tests {
                 code: Some(ApiErrorCode::InsufficientStock),
                 ..
             }
+        ));
+
+        let internal_json = r#"{
+            "error": {
+                "code": "INTERNAL_ERROR",
+                "message": "Fallo inesperado",
+                "requestId": "req_500"
+            }
+        }"#;
+        assert!(matches!(
+            map_http_error(500, internal_json),
+            SyncError::Api {
+                status: 500,
+                code: Some(ApiErrorCode::InternalError),
+                request_id: Some(ref rid),
+                ..
+            } if rid == "req_500"
         ));
 
         let cfg = ApiClientConfig::new("http://127.0.0.1:8080/api", Uuid::now_v7()).unwrap();

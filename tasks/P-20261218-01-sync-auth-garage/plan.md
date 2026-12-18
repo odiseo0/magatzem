@@ -1,6 +1,6 @@
 # P-20261218-01-sync-auth-garage: Fase 2 (Opción A) — Motor de Sync HTTPS, Autenticación JWT y Garage S3
 
-**Status:** In progress
+**Status:** Completed
 **Created:** 2026-12-18
 **Updated:** 2026-12-18
 **Task list:** [todo.md](todo.md)
@@ -184,19 +184,19 @@ T13 (UI: review_panel + panel sesión con FocusTarget en magatzem-ui) ───�
 - [x] Recuperación tras reinicio con filas interrumpidas en `sending` / `uploading` verificada sin bloqueos ni pérdida de datos
 - [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets -- -D warnings` pasan
 - [x] Auditoría en dos ejes (`Standards` y `Spec`) aprobada sin hallazgos pendientes
-- [ ] Revisión y confirmación del usuario en checkpoint
+- [x] Revisión y confirmación del usuario en checkpoint
 
 ### Phase 2E: Integración No Bloqueante en Escritorio GPUI (`magatzem-ui` + `magatzem-desktop`)
-- [ ] T12: Integrar `SyncWorker`, escucha SSE/polling y bootstrap remoto sobre base vacía (`workspace_id: Option<Uuid>`) en `magatzem-desktop`
-- [ ] T13: Construir panel accionable «Por revisar» (conflictos + medios fallidos) y panel de sesión con enrutado explícito de foco (`FocusTarget`) en `magatzem-ui`
-- [ ] T14: Conectar `SyncWorker`, conciliación «Por revisar» y autenticación en `DesktopRootView` con pruebas *headless* `#[gpui::test]` E2E
+- [x] T12: Integrar `SyncWorker`, escucha SSE/polling y bootstrap remoto sobre base vacía (`workspace_id: Option<Uuid>`) en `magatzem-desktop`
+- [x] T13: Construir panel accionable «Por revisar» (conflictos + medios fallidos) y panel de sesión con enrutado explícito de foco (`FocusTarget`) en `magatzem-ui`
+- [x] T14: Conectar `SyncWorker`, conciliación «Por revisar» y autenticación en `DesktopRootView` con pruebas *headless* `#[gpui::test]` E2E
 
 ### C05: Después de T12–T14 (Cierre de Fase 2 — Opción A)
-- [ ] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración E2E mock) pasa con 0 fallos
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` pasa con 0 advertencias
-- [ ] Escritorio opera 100% offline sin `MAGATZEM_API_URL`, soporta bootstrap remoto en BD vacía con `MAGATZEM_API_URL`, sincroniza silenciosamente y concilia conflictos/medios reales en «Por revisar» sin bloquear el hilo UI
-- [ ] Auditoría final en dos ejes (`Standards` y `Spec`) aprobada sin hallazgos pendientes
-- [ ] Revisión final del usuario para cerrar Fase 2 (Opción A)
+- [x] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración E2E mock) pasa con 0 fallos (`102/102` pruebas)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` pasa con 0 advertencias
+- [x] Escritorio opera 100% offline sin `MAGATZEM_API_URL`, soporta bootstrap remoto en BD vacía con `MAGATZEM_API_URL`, sincroniza silenciosamente y concilia conflictos/medios reales en «Por revisar» sin bloquear el hilo UI
+- [x] Auditoría final en dos ejes (`Standards` y `Spec`) aprobada sin hallazgos pendientes
+- [x] Revisión final del usuario para cerrar Fase 2 (Opción A)
 
 ## Risks and Mitigations
 

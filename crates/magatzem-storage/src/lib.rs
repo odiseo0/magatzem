@@ -4,6 +4,7 @@ pub mod db;
 pub mod error;
 pub mod media_queue;
 mod migrations;
+pub mod ops_outbox;
 pub mod outbox;
 pub mod projector;
 pub mod queries;
@@ -13,10 +14,28 @@ pub use db::{
 };
 pub use error::{StorageError, StorageResult};
 pub use media_queue::{MediaCacheRecord, MediaPurpose, MediaUploadStatus, OfflineMediaInput};
+pub use ops_outbox::{
+    ApplyStarterTemplatePayload, BatchStatusIntent, CreateIncidentPayload, CreateItemPayload,
+    CreateLocationPayload, CreateSupplierPayload, CycleCountLineDelta, CycleCountLineInputPayload,
+    EnqueueBatchTransitionInput, EnqueueCreateIncidentInput, EnqueueCreateItemInput,
+    EnqueueCreateLocationInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
+    EnqueueReceiveRestockLineInput, EnqueueReceiveRestockOrderInput, EnqueueRegisterRfidTagInput,
+    EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput, EnqueueSendRestockOrderInput,
+    EnqueueSubmitCycleCountInput, EnqueueUpdateItemInput, EnqueueUpdateLocationInput,
+    EnqueueUpdateRfidTagInput, EnqueueUpdateSupplierInput, EnqueueUpsertItemUomInput,
+    EnqueueUpsertRestockOrderInput, EnqueuedEntityOperation, EntityUpsertIntent, ItemIntentRecord,
+    ItemUomIntentRecord, ItemUomWritePayload, QuarantineBatchPayload,
+    ReceiveRestockLineInputPayload, ReceiveRestockOrderPayload, RegisterRfidTagPayload,
+    ReleaseBatchPayload, ResolveIncidentPayload, RestockOrderItemInputPayload,
+    SendRestockOrderPayload, StarterTemplateProfile, SubmitCycleCountPayload, UpdateItemPayload,
+    UpdateLocationPayload, UpdateRfidTagPayload, UpdateSupplierPayload, UpsertItemUomPayload,
+    UpsertRestockOrderPayload,
+};
 pub use outbox::{
-    ClaimedOutboxOperation, DiscardDependentsPolicy, DiscardedConflictReport, EnqueueMovementInput,
-    EnqueueOutboxInput, EnqueuedMovement, MAX_OUTBOX_DEPENDS_ON, NewLocalIntent, OutboxRecord,
-    RecordMovementPayload, RecoveredQueues, StockDeltaIntent,
+    ClaimedOutboxOperation, DiscardDependentsPolicy, DiscardedConflictReport,
+    EnqueueExtendedMovementInput, EnqueueMovementInput, EnqueueOutboxInput, EnqueuedMovement,
+    MAX_OUTBOX_DEPENDS_ON, NewLocalIntent, OutboxRecord, RecordMovementPayload, RecoveredQueues,
+    StockDeltaIntent,
 };
 pub use projector::{
     BatchProjection, CycleCountAbcScope, CycleCountProjection, CycleCountStatus, EntityStatus,
@@ -26,6 +45,8 @@ pub use projector::{
     SupplierProjection, SyncChangeEntity, SyncReceiptResolution, WorkspaceContextProjection,
 };
 pub use queries::{
-    AlertSummary, DashboardBundle, DashboardItemRow, DashboardQuery, DashboardSnapshot,
-    FoldedBalance, PendingReviewEntry, SyncCursorState,
+    AlertSummary, CycleCountItemRow, DashboardBundle, DashboardItemRow, DashboardQuery,
+    DashboardSnapshot, FoldedBalance, FoldedBatchSummary, FoldedMovementSummary,
+    FoldedRestockOrderView, ItemDetailView, ItemLocationBalance, PendingReviewEntry,
+    RestockSuggestionGroup, RestockSuggestionLine, SyncCursorState,
 };

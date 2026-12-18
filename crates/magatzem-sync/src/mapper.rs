@@ -59,12 +59,12 @@ pub fn map_workspace_context(
 /// tables, verifying every entity belongs to `resp.workspace.workspace_id`.
 pub fn map_snapshot(resp: SyncSnapshotResponse) -> SyncResult<SnapshotProjection> {
     let ws_id = resp.workspace.workspace_id;
-    let workspace = map_workspace_context(resp.workspace, &resp.snapshot_at)?;
+    let workspace = map_workspace_context(resp.workspace, &resp.generated_at)?;
 
     let mut locations = Vec::with_capacity(resp.locations.len());
     for dto in resp.locations {
         ensure_workspace(ws_id, dto.workspace_id, "location")?;
-        locations.push(map_location(dto));
+        locations.push(map_location(dto)?);
     }
 
     let mut suppliers = Vec::with_capacity(resp.suppliers.len());
@@ -136,7 +136,7 @@ pub fn map_snapshot(resp: SyncSnapshotResponse) -> SyncResult<SnapshotProjection
     Ok(SnapshotProjection {
         workspace,
         cursor: resp.cursor,
-        snapshot_at: resp.snapshot_at,
+        snapshot_at: resp.generated_at,
         locations,
         suppliers,
         items,
@@ -176,7 +176,7 @@ pub fn map_change_log(
         ("location" | "locations", SyncChangeKindDto::Upsert) => {
             let dto: LocationDto = decode_payload(payload, &entity)?;
             ensure_workspace(expected_workspace_id, dto.workspace_id, &entity)?;
-            Ok(Some(SyncChangeEntity::UpsertLocation(map_location(dto))))
+            Ok(Some(SyncChangeEntity::UpsertLocation(map_location(dto)?)))
         }
         ("location" | "locations", SyncChangeKindDto::Delete) => {
             Ok(Some(SyncChangeEntity::DeleteLocation { id: entity_id }))
@@ -328,8 +328,29 @@ fn decode_payload<T: DeserializeOwned>(payload: serde_json::Value, entity: &str)
     })
 }
 
-fn map_location(dto: LocationDto) -> LocationProjection {
-    LocationProjection {
+fn parse_decimal_coord(raw: Option<String>, field: &'static str) -> SyncResult<Option<f64>> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(SyncError::Serialization {
+            message: format!("{field} DecimalCoord must not be blank"),
+        });
+    }
+    let parsed: f64 = trimmed.parse().map_err(|err| SyncError::Serialization {
+        message: format!("invalid {field} DecimalCoord '{trimmed}': {err}"),
+    })?;
+    if !parsed.is_finite() {
+        return Err(SyncError::Serialization {
+            message: format!("{field} DecimalCoord must be finite, got '{trimmed}'"),
+        });
+    }
+    Ok(Some(parsed))
+}
+
+fn map_location(dto: LocationDto) -> SyncResult<LocationProjection> {
+    Ok(LocationProjection {
         id: dto.id,
         workspace_id: dto.workspace_id,
         parent_id: dto.parent_id,
@@ -339,12 +360,12 @@ fn map_location(dto: LocationDto) -> LocationProjection {
         location_role: dto.location_role,
         qr_token: dto.qr_token,
         rfid_epc: dto.rfid_epc,
-        map_x: dto.map_x,
-        map_y: dto.map_y,
+        map_x: parse_decimal_coord(dto.map_x, "location.mapX")?,
+        map_y: parse_decimal_coord(dto.map_y, "location.mapY")?,
         status: dto.status,
         version: dto.version,
         updated_at: dto.updated_at,
-    }
+    })
 }
 
 fn map_supplier(dto: SupplierDto) -> SupplierProjection {
@@ -597,6 +618,7 @@ mod tests {
             name: "Almacen Mapper".to_string(),
             time_zone: "UTC".to_string(),
             default_currency: "USD".to_string(),
+            status: Some("active".to_string()),
             role: WorkspaceRole::Owner,
             permissions: WorkspacePermissions {
                 inventory_read: PermissionGrant::Granted,
@@ -626,7 +648,7 @@ mod tests {
 
         let snap = SyncSnapshotResponse {
             cursor: 99,
-            snapshot_at: ts.clone(),
+            generated_at: ts.clone(),
             workspace: sample_workspace(ws_id, None),
             locations: vec![LocationDto {
                 id: loc_id,
@@ -638,8 +660,8 @@ mod tests {
                 location_role: LocationRole::PickFace,
                 qr_token: "qr-b1".to_string(),
                 rfid_epc: None,
-                map_x: Some(1.0),
-                map_y: Some(2.0),
+                map_x: Some("12.50".to_string()),
+                map_y: Some("-3.25".to_string()),
                 status: EntityStatus::Active,
                 version: 1,
                 updated_at: ts.clone(),
@@ -824,6 +846,8 @@ mod tests {
 
         let projected = map_snapshot(snap.clone()).unwrap();
         assert_eq!(projected.workspace.updated_at, ts);
+        assert_eq!(projected.locations[0].map_x, Some(12.5));
+        assert_eq!(projected.locations[0].map_y, Some(-3.25));
         assert_eq!(projected.locations.len(), 1);
         assert_eq!(projected.suppliers.len(), 1);
         assert_eq!(projected.items.len(), 1);
@@ -942,5 +966,23 @@ mod tests {
         assert_eq!(env.operation_id, claimed.record.operation_id);
         assert_eq!(env.action, "RecordMovement");
         assert_eq!(env.payload["qtyDelta"], -1);
+    }
+
+    #[test]
+    fn decimal_coord_rejects_blank_non_numeric_and_non_finite_values() {
+        assert_eq!(parse_decimal_coord(Some("0".to_string()), "x").unwrap(), Some(0.0));
+        assert_eq!(
+            parse_decimal_coord(Some("12.50".to_string()), "x").unwrap(),
+            Some(12.5)
+        );
+        for bad in ["", "   ", "abc", "NaN", "inf", "-inf", "Infinity"] {
+            assert!(
+                matches!(
+                    parse_decimal_coord(Some(bad.to_string()), "location.mapX"),
+                    Err(SyncError::Serialization { .. })
+                ),
+                "expected Serialization error for '{bad}'"
+            );
+        }
     }
 }

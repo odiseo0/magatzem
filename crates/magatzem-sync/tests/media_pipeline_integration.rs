@@ -230,10 +230,14 @@ fn seed_storage(ws_id: Uuid) -> Storage {
 fn build_worker(api_url: &str, cache_dir: &TempDir, ws_id: Uuid, dev_id: Uuid) -> MediaQueueWorker {
     let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
         access_token: "api-jwt-token".to_string(),
-        refresh_token: "api-rt".to_string(),
+        refresh_token: Some("api-rt".to_string()),
         expires_at: None,
         workspace_id: Some(ws_id),
         user_email: Some("op@magatzem.local".to_string()),
+        user_full_name: None,
+        issuer_url: None,
+        token_endpoint: None,
+        client_id: None,
     }));
     let auth = Arc::new(AuthManager::new(store));
     let http = ApiHttpClient::new(ApiClientConfig::new(api_url, dev_id).unwrap(), auth);
@@ -871,10 +875,14 @@ fn media_worker_handles_transport_stop_401_release_octet_stream_hint_and_safe_pu
     });
     let store_stop = Arc::new(InMemorySessionStore::with_session(StoredSession {
         access_token: "tok".to_string(),
-        refresh_token: "rt".to_string(),
+        refresh_token: Some("rt".to_string()),
         expires_at: None,
         workspace_id: Some(ws_id),
         user_email: None,
+        user_full_name: None,
+        issuer_url: None,
+        token_endpoint: None,
+        client_id: None,
     }));
     let http_stop = ApiHttpClient::new(
         ApiClientConfig::new(&api_503.base_url, dev_id).unwrap(),

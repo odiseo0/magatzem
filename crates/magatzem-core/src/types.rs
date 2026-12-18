@@ -20,6 +20,7 @@ pub enum ApiErrorCode {
     DuplicateEpc,
     UnknownRfidTag,
     MediaNotConfirmed,
+    InternalError,
 }
 
 impl ApiErrorCode {
@@ -39,6 +40,7 @@ impl ApiErrorCode {
             Self::DuplicateEpc => "DUPLICATE_EPC",
             Self::UnknownRfidTag => "UNKNOWN_RFID_TAG",
             Self::MediaNotConfirmed => "MEDIA_NOT_CONFIRMED",
+            Self::InternalError => "INTERNAL_ERROR",
         }
     }
 }
@@ -192,6 +194,7 @@ pub enum RfidTagStatus {
 pub enum WorkspaceRole {
     Owner,
     Member,
+    Integration,
 }
 
 /// Permission grant state matching `docs/database-schema.md` (`'none' | 'granted'`).
@@ -419,9 +422,21 @@ mod tests {
             ApiErrorCode::DuplicateEpc,
             ApiErrorCode::UnknownRfidTag,
             ApiErrorCode::MediaNotConfirmed,
+            ApiErrorCode::InternalError,
         ] {
             assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{}\"", code.as_str()));
+            let decoded: ApiErrorCode =
+                serde_json::from_str(&format!("\"{}\"", code.as_str())).unwrap();
+            assert_eq!(decoded, code);
         }
+        assert_eq!(
+            serde_json::to_string(&WorkspaceRole::Integration).unwrap(),
+            "\"integration\""
+        );
+        assert_eq!(
+            serde_json::from_str::<WorkspaceRole>("\"integration\"").unwrap(),
+            WorkspaceRole::Integration
+        );
         assert_eq!(
             serde_json::to_string(&OutboxStatus::Pending).unwrap(),
             "\"pending\""
@@ -458,6 +473,10 @@ mod tests {
         );
         assert_eq!(
             validate_owner_permissions(WorkspaceRole::Member, partial),
+            Ok(())
+        );
+        assert_eq!(
+            validate_owner_permissions(WorkspaceRole::Integration, partial),
             Ok(())
         );
 

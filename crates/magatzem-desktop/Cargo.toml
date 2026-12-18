@@ -9,10 +9,15 @@ publish.workspace = true
 chrono = { workspace = true, features = ["clock"] }
 gpui.workspace = true
 gpui_platform.workspace = true
+hex.workspace = true
 magatzem-core.workspace = true
 magatzem-storage.workspace = true
+magatzem-sync.workspace = true
 magatzem-ui.workspace = true
+sha2.workspace = true
+smol.workspace = true
 uuid = { workspace = true, features = ["v7", "std"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+serde_json.workspace = true

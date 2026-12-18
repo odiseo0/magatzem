@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::contracts::AuthTokensResponse;
+use crate::contracts::OidcTokenResponse;
 use crate::error::{SyncError, SyncResult};
 
 /// Default OS keyring service identifier for desktop sessions.
@@ -22,42 +22,74 @@ pub const DEFAULT_KEYRING_SERVICE: &str = "magatzem.desktop.session";
 /// Default OS keyring account identifier for desktop sessions.
 pub const DEFAULT_KEYRING_ACCOUNT: &str = "default";
 
-/// Authenticated JWT session held in memory and persisted exclusively via [`SessionStore`].
+/// Authenticated OIDC/JWT session held in memory and persisted exclusively via [`SessionStore`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSession {
     pub access_token: String,
-    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_full_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
 }
 
 impl fmt::Debug for StoredSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSession")
             .field("access_token", &"[REDACTED]")
-            .field("refresh_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("expires_at", &self.expires_at)
             .field("workspace_id", &self.workspace_id)
             .field("user_email", &self.user_email)
+            .field("user_full_name", &self.user_full_name)
+            .field("issuer_url", &self.issuer_url)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("client_id", &self.client_id)
             .finish()
     }
 }
 
 impl StoredSession {
-    /// Builds a [`StoredSession`] from a login or refresh token response.
+    /// Builds a [`StoredSession`] from an Authentik OIDC token response and discovery metadata.
     #[must_use]
-    pub fn from_tokens(tokens: AuthTokensResponse, user_email: Option<String>) -> Self {
+    pub fn from_oidc_token(
+        resp: OidcTokenResponse,
+        issuer_url: String,
+        token_endpoint: String,
+        client_id: String,
+        workspace_id: Option<Uuid>,
+        user_email: Option<String>,
+        user_full_name: Option<String>,
+    ) -> Self {
+        let expires_at = resp
+            .expires_in
+            .filter(|secs| *secs > 0)
+            .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
         Self {
-            access_token: tokens.access_token,
-            refresh_token: tokens.refresh_token,
-            expires_at: tokens.expires_at,
-            workspace_id: tokens.workspace_id,
+            access_token: resp.access_token,
+            refresh_token: resp.refresh_token.filter(|rt| !rt.trim().is_empty()),
+            expires_at,
+            workspace_id,
             user_email,
+            user_full_name,
+            issuer_url: Some(issuer_url),
+            token_endpoint: Some(token_endpoint),
+            client_id: Some(client_id),
         }
     }
 
@@ -256,10 +288,14 @@ mod tests {
         let ws_id = Uuid::now_v7();
         let session = StoredSession {
             access_token: "super_secret_jwt_access_123".to_string(),
-            refresh_token: "super_secret_refresh_456".to_string(),
+            refresh_token: Some("super_secret_refresh_456".to_string()),
             expires_at: Some("2026-12-18T03:00:00Z".to_string()),
             workspace_id: Some(ws_id),
             user_email: Some("operador@magatzem.local".to_string()),
+            user_full_name: Some("Operador Central".to_string()),
+            issuer_url: Some("https://auth.magatzem.local/application/o/magatzem/".to_string()),
+            token_endpoint: Some("https://auth.magatzem.local/application/o/token/".to_string()),
+            client_id: Some("magatzem-desktop".to_string()),
         };
 
         let dbg = format!("{session:?}");

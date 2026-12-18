@@ -1,11 +1,131 @@
 use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use magatzem_core::CaptureMethod;
+use magatzem_storage::MediaPurpose;
 use magatzem_ui::{
     HardwareBridge, HardwareCapabilities, HardwareError, PhotoCaptureRequest, PhotoCaptureResult,
     PrintLabelRequest, ScanEvent,
 };
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+/// Default maximum photo byte size accepted for local ingestion (10 MiB, Garage policy).
+pub const MAX_LOCAL_PHOTO_BYTES: usize = 10 * 1024 * 1024;
+
+/// Verified local photograph copied atomically into `media_cache/` off the UI thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedLocalPhoto {
+    pub media_id: Uuid,
+    pub purpose: MediaPurpose,
+    pub local_path: PathBuf,
+    pub mime_type: &'static str,
+    pub byte_size: i64,
+    pub sha256: String,
+}
+
+/// Validates a user-picked image strictly via magic bytes (`image/jpeg`, `image/png`, `image/webp`),
+/// checks byte bounds (`1..=max_bytes`), computes real SHA-256, and writes atomically into
+/// `<media_cache_dir>/<media_id>.<ext>`. Must run on a background worker thread, never UI render.
+pub fn ingest_local_photo(
+    source_path: &Path,
+    media_cache_dir: &Path,
+    purpose: MediaPurpose,
+    max_bytes: usize,
+) -> Result<IngestedLocalPhoto, HardwareError> {
+    let limit = max_bytes.max(1);
+    let meta = fs::metadata(source_path).map_err(|err| {
+        HardwareError::InvalidPayload(format!("No se pudo leer la fotografía seleccionada: {err}"))
+    })?;
+    if !meta.is_file() {
+        return Err(HardwareError::InvalidPayload(
+            "La ruta seleccionada no corresponde a un archivo.".to_string(),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err(HardwareError::InvalidPayload(
+            "El archivo de imagen está vacío.".to_string(),
+        ));
+    }
+    if meta.len() > limit as u64 {
+        return Err(HardwareError::InvalidPayload(format!(
+            "La imagen supera el límite máximo permitido ({limit} bytes)."
+        )));
+    }
+
+    let bytes = fs::read(source_path).map_err(|err| {
+        HardwareError::InvalidPayload(format!("Error leyendo la imagen local: {err}"))
+    })?;
+    if bytes.is_empty() || bytes.len() > limit {
+        return Err(HardwareError::InvalidPayload(
+            "Tamaño de imagen inválido.".to_string(),
+        ));
+    }
+
+    let (mime_type, ext) = detect_allowed_image_magic(&bytes).ok_or_else(|| {
+        HardwareError::InvalidPayload(
+            "Formato no permitido: solo se aceptan imágenes JPEG, PNG o WebP válidas."
+                .to_string(),
+        )
+    })?;
+
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let media_id = Uuid::now_v7();
+    fs::create_dir_all(media_cache_dir).map_err(|err| {
+        HardwareError::InvalidPayload(format!("No se pudo preparar media_cache/: {err}"))
+    })?;
+
+    let final_path = media_cache_dir.join(format!("{media_id}.{ext}"));
+    let temp_path = media_cache_dir.join(format!(".tmp-{media_id}.part"));
+    {
+        let mut out = File::create(&temp_path).map_err(|err| {
+            HardwareError::InvalidPayload(format!("No se pudo crear archivo temporal: {err}"))
+        })?;
+        out.write_all(&bytes).map_err(|err| {
+            let _ = fs::remove_file(&temp_path);
+            HardwareError::InvalidPayload(format!("Error escribiendo imagen en caché: {err}"))
+        })?;
+        out.sync_all().map_err(|err| {
+            let _ = fs::remove_file(&temp_path);
+            HardwareError::InvalidPayload(format!("Error sincronizando caché de imagen: {err}"))
+        })?;
+    }
+    if let Err(err) = fs::rename(&temp_path, &final_path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(HardwareError::InvalidPayload(format!(
+            "No se pudo guardar la imagen en media_cache/: {err}"
+        )));
+    }
+
+    let byte_size = i64::try_from(bytes.len()).map_err(|_| {
+        HardwareError::InvalidPayload("Tamaño de imagen fuera de rango int64.".to_string())
+    })?;
+
+    Ok(IngestedLocalPhoto {
+        media_id,
+        purpose,
+        local_path: final_path,
+        mime_type,
+        byte_size,
+        sha256,
+    })
+}
+
+fn detect_allowed_image_magic(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some(("image/jpeg", "jpg"));
+    }
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return Some(("image/png", "png"));
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some(("image/webp", "webp"));
+    }
+    None
+}
 
 /// Timing and length bounds distinguishing USB/Bluetooth HID barcode bursts from human typing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,7 +322,7 @@ impl HardwareBridge for DesktopHardwareBridge {
             camera_scanner: false,
             nfc: false,
             rfid_uhf: false,
-            photo_capture: false,
+            photo_capture: true,
             label_printer: false,
         }
     }
@@ -215,7 +335,9 @@ impl HardwareBridge for DesktopHardwareBridge {
         &self,
         _request: &PhotoCaptureRequest,
     ) -> Result<PhotoCaptureResult, HardwareError> {
-        Err(HardwareError::UnsupportedCapability("photo_capture"))
+        Err(HardwareError::InvalidPayload(
+            "usa el selector de archivo local con ingest_local_photo".to_string(),
+        ))
     }
 
     fn print_label(&self, request: &PrintLabelRequest) -> Result<(), HardwareError> {
@@ -242,7 +364,7 @@ mod tests {
                 camera_scanner: false,
                 nfc: false,
                 rfid_uhf: false,
-                photo_capture: false,
+                photo_capture: true,
                 label_printer: false,
             }
         );
@@ -360,16 +482,72 @@ mod tests {
             })
         );
 
-        // Unsupported capabilities return explicit HardwareError.
+        // Desktop stub capture_photo directs callers to async file picker + ingest_local_photo.
         let photo_err = bridge
             .capture_photo(&PhotoCaptureRequest {
                 purpose: "item_photo".to_string(),
                 max_dimension_px: Some(1280),
             })
             .unwrap_err();
-        assert_eq!(
-            photo_err,
-            HardwareError::UnsupportedCapability("photo_capture")
-        );
+        assert!(matches!(photo_err, HardwareError::InvalidPayload(_)));
+    }
+
+    #[test]
+    fn ingest_local_photo_validates_magic_bytes_size_and_computes_sha256() {
+        let base_dir = std::env::temp_dir().join(format!("magatzem-hw-photo-{}", Uuid::now_v7()));
+        let src_dir = base_dir.join("src");
+        let cache_dir = base_dir.join("media_cache");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // 1. Valid PNG header -> accepted, copied to media_cache/<uuid>.png, SHA-256 matches.
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRfake-png-body".to_vec();
+        let expected_sha = hex::encode(Sha256::digest(&png_bytes));
+        let png_path = src_dir.join("sample.png");
+        fs::write(&png_path, &png_bytes).unwrap();
+        let ingested = ingest_local_photo(
+            &png_path,
+            &cache_dir,
+            MediaPurpose::ItemPhoto,
+            MAX_LOCAL_PHOTO_BYTES,
+        )
+        .unwrap();
+        assert_eq!(ingested.mime_type, "image/png");
+        assert_eq!(ingested.sha256, expected_sha);
+        assert_eq!(ingested.byte_size, png_bytes.len() as i64);
+        assert!(ingested.local_path.is_file());
+        assert_eq!(ingested.local_path.extension().and_then(|e| e.to_str()), Some("png"));
+        assert_eq!(fs::read(&ingested.local_path).unwrap(), png_bytes);
+
+        // 2. Spoofed `.jpg` extension with non-image content -> rejected by magic bytes.
+        let fake_jpg = src_dir.join("spoofed.jpg");
+        fs::write(&fake_jpg, b"NOT-A-JPEG-EXE-PAYLOAD").unwrap();
+        let bad_magic =
+            ingest_local_photo(&fake_jpg, &cache_dir, MediaPurpose::IncidentPhoto, 4096)
+                .unwrap_err();
+        assert!(matches!(bad_magic, HardwareError::InvalidPayload(_)));
+
+        // 3. Valid JPEG and WebP magic bytes work; oversize & empty fail.
+        let jpeg_path = src_dir.join("photo.jpeg");
+        fs::write(&jpeg_path, b"\xFF\xD8\xFF\xE0jpegdata").unwrap();
+        let jpeg =
+            ingest_local_photo(&jpeg_path, &cache_dir, MediaPurpose::IncidentPhoto, 1024).unwrap();
+        assert_eq!(jpeg.mime_type, "image/jpeg");
+
+        let webp_path = src_dir.join("pic.webp");
+        fs::write(&webp_path, b"RIFF\x24\x00\x00\x00WEBPdata").unwrap();
+        let webp = ingest_local_photo(&webp_path, &cache_dir, MediaPurpose::ItemPhoto, 1024).unwrap();
+        assert_eq!(webp.mime_type, "image/webp");
+
+        let too_big =
+            ingest_local_photo(&webp_path, &cache_dir, MediaPurpose::ItemPhoto, 4).unwrap_err();
+        assert!(matches!(too_big, HardwareError::InvalidPayload(_)));
+
+        let empty_path = src_dir.join("empty.png");
+        fs::write(&empty_path, b"").unwrap();
+        let empty_err =
+            ingest_local_photo(&empty_path, &cache_dir, MediaPurpose::ItemPhoto, 1024).unwrap_err();
+        assert!(matches!(empty_err, HardwareError::InvalidPayload(_)));
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

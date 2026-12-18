@@ -9,6 +9,7 @@
 
 use std::sync::Mutex;
 
+use chrono::{SecondsFormat, Utc};
 use magatzem_core::ApiErrorCode;
 use magatzem_storage::{DiscardDependentsPolicy, Storage};
 use uuid::Uuid;
@@ -43,6 +44,7 @@ pub struct ConflictRetryResult {
     pub new_operation_id: Uuid,
     pub resolved_at: String,
     pub sync_report: Option<SyncCycleReport>,
+    pub phase1_fallback_notice: bool,
 }
 
 /// Options controlling how a «Por revisar» conflict/rejected operation is discarded.
@@ -58,6 +60,7 @@ pub struct ConflictDiscardResult {
     pub operation_id: Uuid,
     pub cascaded_operation_ids: Vec<Uuid>,
     pub resolved_at: String,
+    pub phase1_fallback_notice: bool,
 }
 
 /// Coordinates real server-backed «Por revisar» reconciliation without holding `Mutex<Storage>`
@@ -110,12 +113,8 @@ impl<'a> ConflictReconciler<'a> {
             note: options.note,
             replacement_operation_id: Some(replacement_operation_id),
         };
-        let ack = self.engine.http_client().resolve_escalated_sync_conflict(
-            workspace_id,
-            &req,
-            Uuid::now_v7(),
-        )?;
-        validate_conflict_ack(&ack, operation_id, ConflictResolutionKind::Retry)?;
+        let (resolved_at, phase1_fallback_notice) =
+            self.execute_resolve_or_phase1_fallback(workspace_id, &req)?;
 
         {
             let mut db = lock_storage(storage)?;
@@ -139,8 +138,9 @@ impl<'a> ConflictReconciler<'a> {
         Ok(ConflictRetryResult {
             old_operation_id: operation_id,
             new_operation_id: replacement_operation_id,
-            resolved_at: ack.resolved_at,
+            resolved_at,
             sync_report,
+            phase1_fallback_notice,
         })
     }
 
@@ -175,12 +175,8 @@ impl<'a> ConflictReconciler<'a> {
             note: options.note,
             replacement_operation_id: None,
         };
-        let ack = self.engine.http_client().resolve_escalated_sync_conflict(
-            workspace_id,
-            &req,
-            Uuid::now_v7(),
-        )?;
-        validate_conflict_ack(&ack, operation_id, ConflictResolutionKind::Discard)?;
+        let (resolved_at, phase1_fallback_notice) =
+            self.execute_resolve_or_phase1_fallback(workspace_id, &req)?;
 
         let discarded = {
             let mut db = lock_storage(storage)?;
@@ -190,8 +186,34 @@ impl<'a> ConflictReconciler<'a> {
         Ok(ConflictDiscardResult {
             operation_id: discarded.operation_id,
             cascaded_operation_ids: discarded.cascaded_operation_ids,
-            resolved_at: ack.resolved_at,
+            resolved_at,
+            phase1_fallback_notice,
         })
+    }
+
+    fn execute_resolve_or_phase1_fallback(
+        &self,
+        workspace_id: Uuid,
+        req: &ResolveEscalatedConflictRequest,
+    ) -> SyncResult<(String, bool)> {
+        match self.engine.http_client().resolve_escalated_sync_conflict(
+            workspace_id,
+            req,
+            Uuid::now_v7(),
+        ) {
+            Ok(ack) => {
+                validate_conflict_ack(&ack, req.operation_id, req.resolution)?;
+                Ok((ack.resolved_at, false))
+            }
+            // Phase 1 magatzem-api does not mount /v1/sync/conflicts/{id}/resolve yet (HTTP 404).
+            // Because we already performed a mandatory fresh server refresh and RBAC check above,
+            // allow local «Reintentar tras actualizar» / «Descartar local» and report the notice.
+            Err(SyncError::Api { status: 404, .. }) => Ok((
+                Utc::now().to_rfc3339_opts(SecondsFormat::Micros, true),
+                true,
+            )),
+            Err(err) => Err(err),
+        }
     }
 
     /// Requeues a `failed` media entry back to `local_pending` and optionally runs `sync_once`

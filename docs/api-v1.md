@@ -1,6 +1,6 @@
 # Contrato HTTP REST, Sync, Garage y RFID (`api-v1`)
 
-**Fecha:** 2026-12-17  
+**Fecha:** 2026-12-18  
 **Estado:** Especificación de contrato v1  
 **Servidor:** `magatzem-api` (Go 1.22+ `net/http` stdlib + PostgreSQL + Garage)  
 **Referencias:** [README.md](README.md), [investigacion-inicial.md](investigacion-inicial.md), [architecture.md](architecture.md), [database-schema.md](database-schema.md).
@@ -17,9 +17,10 @@
 * **Identificadores y dinero:**
   * IDs: `UUIDv7` en formato string canónico.
   * Importes monetarios (`unitCost`, `unitSalePrice`, `orderingCost`, `holdingCostAnnual`): string decimal exacto con 2 decimales (`"12.50"`) acompañado de `currency` ISO-4217 (`"USD"`, `"VES"`, etc.).
+  * Coordenadas de plano (`DecimalCoord` en `Location.mapX` / `Location.mapY`): string decimal exacto `NUMERIC(8,2)` (ej. `"12.50"`).
 * **Encabezados estándar:**
   * `Authorization: Bearer <jwt | integration_token>`
-  * `X-Workspace-Id: <uuidv7>` *(obligatorio en rutas con ámbito de workspace)*
+  * `X-Workspace-Id: <uuidv7>` *(obligatorio en rutas con ámbito de workspace, incluida `GET /v1/workspaces/current`; se omite en `GET /v1/auth/config` y `GET /v1/auth/me`)*
   * `X-Device-Id: <uuid>` *(recomendado en operaciones de sincronización)*
   * `Idempotency-Key: <uuidv7>` *(para mutaciones REST directas reintentables)*
 * **Paginación estándar en lecturas:** query `page` (base 1) y `limit` (defecto `50`, máx. `200`), devolviendo `{ "items": [...], "total": 120, "page": 1, "limit": 50 }`.
@@ -58,6 +59,7 @@ Todas las respuestas `4xx` / `5xx` devuelven:
 | `DUPLICATE_EPC` | `409` | El `epc` o `tid` ya está asignado a una etiqueta activa en el workspace. |
 | `UNKNOWN_RFID_TAG` | `422` | Etiqueta RFID no registrada (en `scan-sessions` se registra como incidencia sin abortar la sesión). |
 | `MEDIA_NOT_CONFIRMED` | `409` | El `mediaId` referenciado no existe o no fue confirmado en Garage (`status <> 'ready'`). |
+| `INTERNAL_ERROR` | `500` | Error interno inesperado del servidor (código *fallback* de `error-codes.json`). |
 
 ---
 
@@ -67,9 +69,9 @@ Todas las respuestas `4xx` / `5xx` devuelven:
 
 | Método y Ruta | Permiso / Scope | Propósito |
 | :--- | :--- | :--- |
-| `POST /v1/auth/login` | Público | Autentica usuario y devuelve `accessToken` + `refreshToken`. |
-| `POST /v1/auth/refresh` | Público | Rota `refreshToken` y emite nuevo `accessToken`. |
-| `GET /v1/workspaces/current` | Autenticado | Contexto del workspace activo (`timeZone`, `defaultCurrency`, rol y permisos). |
+| `GET /v1/auth/config` | Público | Parámetros públicos OIDC de goauthentik (`{ provider: "authentik", issuerUrl, audience, clientId }`) para el flujo OAuth 2.0 Authorization Code + PKCE (`S256`). |
+| `GET /v1/auth/me` | Autenticado *(sin `X-Workspace-Id`)* | Perfil del usuario autenticado (con aprovisionamiento JIT en `magatzem.users`) y listado de sus workspaces activos (`workspaces[]`). |
+| `GET /v1/workspaces/current` | Autenticado *(exige `X-Workspace-Id`)* | Contexto del workspace activo (`workspaceId`, `name`, `timeZone`, `defaultCurrency`, `status`, `role` en `owner \| member \| integration`, y `permissions`). |
 | `GET /v1/workspace/members` | `owner` | Lista miembros y permisos vigentes. |
 | `PUT /v1/workspace/members/{userId}/permissions` | `owner` *(online-only)* | Actualiza `inventoryRead`, `inventoryUse`, `inventoryManage`, `analyticsRead`. |
 | `GET /v1/integration-tokens` | `owner` *(online-only)* | Lista tokens de integración sin exponer el secreto. |
@@ -83,7 +85,7 @@ Todas las respuestas `4xx` / `5xx` devuelven:
 | Método y Ruta | Permiso | Propósito |
 | :--- | :--- | :--- |
 | `POST /v1/media/presign-upload` | `inventory_use` o `inventory_manage` | Registra `media_assets` en `pending_upload` y devuelve `uploadUrl` (PUT prefirmada a Garage) + `headers`. Acepta `mediaId` UUIDv7 opcional (para flujo offline). |
-| `POST /v1/media/{mediaId}/confirm` | Creador / `inventory_use` | Ejecuta `HeadObject` en Garage, verifica tamaño/MIME y marca el recurso como `ready`. |
+| `POST /v1/media/{mediaId}/confirm` | Creador / `inventory_use` | Ejecuta `HeadObject` en Garage, verifica tamaño/MIME, marca el recurso como `ready` y devuelve `MediaAsset` (`{ id, status, confirmedAt, ... }`). |
 | `GET /v1/media/{mediaId}/presign-download` | `inventory_read` | Emite URL GET prefirmada de corta duración para visualizar/cachear el archivo. |
 
 **Ejemplo de `POST /v1/media/presign-upload`:**
@@ -236,10 +238,13 @@ Respuesta `200 OK`:
 
 | Método y Ruta | Permiso | Propósito |
 | :--- | :--- | :--- |
-| `GET /v1/sync/snapshot` | `inventory_read` | Descarga consistencia inicial `REPEATABLE READ` + `cursor` inicial de `sync_change_log`. |
-| `GET /v1/sync/changes?cursor={seq}&limit=500` | `inventory_read` | Descarga deltas incrementales (`upsert` / `delete`) desde `seq`. |
-| `POST /v1/sync/operations` | según acción | Procesa lote ordenado de operaciones offline (`operationId`, `action`, `payload`) devolviendo recibo individual (`applied \| conflict \| rejected`). |
-| `GET /v1/sync/stream` | `inventory_read` | Canal SSE opcional que notifica disponibilidad de nuevos cambios sin enviar payloads sensibles por el stream. |
+| `GET /v1/sync/snapshot` | `inventory_read` | Descarga consistencia inicial `REPEATABLE READ` con `cursor`, `generatedAt` (RFC 3339 UTC), `workspace`, `locations`, `suppliers`, `items`, `itemUoms`, `stockBalances` y `batches`. |
+| `GET /v1/sync/changes?cursor={seq}&limit=500` | `inventory_read` | Descarga deltas incrementales (`{ cursor, nextCursor, hasMore, changes }`) desde `seq`; el cliente avanza `last_cursor` hasta `nextCursor`. |
+| `POST /v1/sync/operations` | según acción | Procesa lote ordenado de operaciones offline (`operationId`, `action`, `payload`) devolviendo recibo individual (`SyncOperationReceipt`: `operationId`, `status`, `cursor` en `applied`, y `errorCode` + `message` [+ `details` opcional] en `conflict \| rejected`). |
+| `GET /v1/sync/stream` | `inventory_read` | Canal SSE que notifica disponibilidad de nuevos cambios sin enviar payloads sensibles por el stream (degrada con seguridad ante `404`). |
+| `POST /v1/sync/conflicts/{operationId}/resolve` | `inventory_manage` *(solo humano)* | Registra resolución auditada (`ResolveSyncConflictRequest { resolution: "retry" | "discard", note?, replacementOperationId? }`) y devuelve `ResolveSyncConflictResult`. |
+
+> **Nota de contrato v1 (Fase 2 vendoreada):** `contracts/api-v1/` ya incluye la exportación completa Fase 1 + Fase 2 de `magatzem-api` (`/v1/media/*`, `/v1/alerts/summary`, `/v1/templates/*`, `/v1/cycle-counts*`, `/v1/incidents*`, `/v1/restock*`, `/v1/rfid*`, `/v1/analytics/*`, `/v1/sync/stream`, `/v1/sync/conflicts/{operationId}/resolve` y las `19` acciones offline batch-supported).
 
 **Ejemplo de `POST /v1/sync/operations`:**
 
@@ -282,17 +287,17 @@ Respuesta `200 OK`:
 
 | Acción / Capacidad | Modo soportado | Permiso requerido | Regla de conflicto / notas |
 | :--- | :--- | :--- | :--- |
-| `CreateLocation` / `UpdateLocation` | Offline + Online | `inventory_manage` | `expectedVersion` en actualización. |
-| `CreateSupplier` / `UpdateSupplier` | Offline + Online | `inventory_manage` | `expectedVersion` en actualización. |
-| `CreateItem` / `UpdateItem` / `UpsertItemUom` | Offline + Online | `inventory_manage` | Si incluye `photoMediaId`, depende en outbox de confirmar la subida en Garage. |
-| `ApplyStarterTemplate` | Offline + Online | `inventory_manage` | Idempotente vía `templateItemCode`. |
-| `RecordMovement` (`purchase_in`, `usage_out`, `sale_out`, `transfer`, mermas, cambio de estado de activo) | Offline + Online | `inventory_use` / `manage` | Basado en `qtyDelta` + `FOR UPDATE`; si provoca saldo `< 0` responde `conflict` (`INSUFFICIENT_STOCK`). |
-| `SubmitCycleCount` | Offline + Online | `inventory_use` | Bloquea sobrante sin lote en `expirable_consumable`. |
-| `QuarantineBatch` / `ReleaseBatch` | Offline + Online | `inventory_manage` | `expectedVersion` en lote. |
-| `CreateIncident` / `ResolveIncident` | Offline + Online | `inventory_use` / `manage` | Soporta `photoMediaId` pendiente de subida. |
-| `UpsertRestockOrder` / `SendRestockOrder` / `ReceiveRestockOrder` | Offline + Online | `inventory_manage` / `use` | Soporta recepción a ciegas offline con conciliación al sincronizar. |
-| `RegisterRfidTag` / `UpdateRfidTag` | Offline + Online | `inventory_manage` | Valida unicidad de `epc` / `tid` (`DUPLICATE_EPC`). |
-| `IngestRfidScanSession` | Online / Middleware (`POST /v1/rfid/scan-sessions`) | `inventory_use` o `rfid:ingest` | Deduplicación de ráfagas + incidencias `unknown_rfid_tag`. |
-| `SetMemberPermissions` | **Online-only** | `owner` | Invalida sesión/cursores si se reducen permisos. |
+| `CreateLocation` / `UpdateLocation` | Offline + Online *(batch Fase 1)* | `inventory_manage` | `expectedVersion` en actualización. |
+| `CreateSupplier` / `UpdateSupplier` | Offline + Online *(batch Fase 1)* | `inventory_manage` | `expectedVersion` en actualización. |
+| `CreateItem` / `UpdateItem` / `UpsertItemUom` | Offline + Online *(batch Fase 1)* | `inventory_manage` | Si incluye `photoMediaId`, depende en outbox de confirmar la subida en Garage. |
+| `ApplyStarterTemplate` | Offline + Online *(Fase 2)* | `inventory_manage` | Idempotente vía `templateItemCode`. |
+| `RecordMovement` (`purchase_in`, `usage_out`, `sale_out`, `transfer_out` + `targetLocationId`, mermas, cambio de estado de activo) | Offline + Online *(batch Fase 1)* | `inventory_use` / `manage` | Basado en `qtyDelta` + `FOR UPDATE`; si provoca saldo `< 0` responde `conflict` (`INSUFFICIENT_STOCK`). |
+| `SubmitCycleCount` | Offline + Online *(Fase 2)* | `inventory_use` | Bloquea sobrante sin lote en `expirable_consumable`. |
+| `QuarantineBatch` / `ReleaseBatch` | Offline + Online *(batch Fase 1)* | `inventory_manage` | `expectedVersion` en lote. |
+| `CreateIncident` / `ResolveIncident` | Offline + Online *(Fase 2)* | `inventory_use` / `manage` | Soporta `photoMediaId` pendiente de subida. |
+| `UpsertRestockOrder` / `SendRestockOrder` / `ReceiveRestockOrder` | Offline + Online *(Fase 2)* | `inventory_manage` / `use` | Soporta recepción a ciegas offline con conciliación al sincronizar. |
+| `RegisterRfidTag` / `UpdateRfidTag` | Offline + Online *(Fase 2)* | `inventory_manage` | Valida unicidad de `epc` / `tid` (`DUPLICATE_EPC`). |
+| `IngestRfidScanSession` | Online / Middleware (`POST /v1/rfid/scan-sessions`) *(Fase 2)* | `inventory_use` o `rfid:ingest` | Deduplicación de ráfagas + incidencias `unknown_rfid_tag`. |
+| `SetMemberPermissions` | **Online-only** | `owner` | Aplicación RBAC inmediata en servidor (`WorkspaceRBAC`) + evento `sync_change_log` (`members`). |
 | `CreateIntegrationToken` / `RevokeIntegrationToken` | **Online-only** | `owner` | Gestión de credenciales externas. |
-| `ResolveEscalatedSyncConflict` | **Online-only** | `inventory_manage` | Requiere lectura viva de servidor antes de reintentar o descartar. |
+| `ResolveEscalatedSyncConflict` | **Online-only** *(Fase 2)* | `inventory_manage` | Requiere lectura viva de servidor antes de reintentar o descartar. |

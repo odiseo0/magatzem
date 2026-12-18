@@ -5,6 +5,8 @@ use std::sync::{Mutex, MutexGuard};
 use magatzem_core::ApiErrorCode;
 use thiserror::Error;
 
+use crate::contracts::WorkspaceSummaryDto;
+
 /// Result alias for synchronization, authentication, and media operations.
 pub type SyncResult<T> = Result<T, SyncError>;
 
@@ -22,6 +24,17 @@ pub enum SyncError {
 
     #[error("session expired: {message}")]
     SessionExpired { message: String },
+
+    #[error("multiple active workspaces available; operator selection required")]
+    WorkspaceSelectionRequired {
+        workspaces: Vec<WorkspaceSummaryDto>,
+    },
+
+    #[error("user has no active workspaces in Magatzem")]
+    NoActiveWorkspaces,
+
+    #[error("authentication flow cancelled by user")]
+    AuthCancelled,
 
     #[error("forbidden permission ({code:?}): {message}")]
     ForbiddenPermission {

@@ -7,7 +7,7 @@ use gpui::{
     WindowOptions, px, size,
 };
 use gpui_platform::application;
-use magatzem_desktop::app_service::resolve_db_path;
+use magatzem_desktop::app_service::{DesktopSyncConfig, resolve_db_path};
 use magatzem_desktop::shell::DesktopRootView;
 
 fn default_window_size() -> Size<Pixels> {
@@ -20,12 +20,14 @@ fn minimum_window_size() -> Size<Pixels> {
 
 fn main() {
     let db_path = resolve_db_path();
+    let sync_config_res = DesktopSyncConfig::from_env();
 
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, default_window_size(), cx);
             let db_path = db_path.clone();
+            let sync_config_res = sync_config_res.clone();
             let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -37,7 +39,10 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, cx| {
-                    cx.new(|cx| DesktopRootView::from_desktop_db_path(db_path, window, cx))
+                    cx.new(|cx| match sync_config_res {
+                        Ok(cfg) => DesktopRootView::from_desktop_config(db_path, cfg, window, cx),
+                        Err(err_msg) => DesktopRootView::with_fatal_error(err_msg, window, cx),
+                    })
                 },
             );
             cx.spawn(async move |cx| {

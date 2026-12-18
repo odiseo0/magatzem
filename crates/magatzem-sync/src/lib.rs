@@ -7,11 +7,17 @@ pub mod http_client;
 pub mod mapper;
 pub mod media_client;
 pub mod media_worker;
+pub mod oidc;
 pub mod reconcile;
 pub mod session_store;
 pub mod sse;
 
-pub use auth::{AuthManager, TokenRefresher};
+pub use auth::{AuthManager, TokenRefreshRequest, TokenRefresher};
+pub use oidc::{
+    LoopbackCallbackListener, OidcFlowConfig, PkceChallenge, PreparedOidcLogin, build_authorize_url,
+    discover_oidc, exchange_authorization_code, pkce_s256_challenge, refresh_oidc_token,
+    validate_oidc_redirect_uri,
+};
 pub use engine::{ServerRefreshOutcome, SyncCycleReport, SyncEngine, SyncEngineConfig};
 pub use error::{SyncError, SyncResult};
 pub use http_client::{ApiClientConfig, ApiHttpClient, validate_api_base_url};
@@ -63,7 +69,9 @@ struct RawSyncOperationReceipt {
     status: SyncOperationStatus,
     cursor: Option<i64>,
     error_code: Option<ApiErrorCode>,
-    error_message: Option<String>,
+    message: Option<String>,
+    #[serde(default)]
+    details: Option<serde_json::Value>,
 }
 
 /// Validated per-operation receipt returned by `magatzem-api` sync endpoint.
@@ -77,7 +85,9 @@ pub struct SyncOperationReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     error_code: Option<ApiErrorCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    error_message: Option<String>,
+    message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    details: Option<serde_json::Value>,
 }
 
 impl TryFrom<RawSyncOperationReceipt> for SyncOperationReceipt {
@@ -89,25 +99,28 @@ impl TryFrom<RawSyncOperationReceipt> for SyncOperationReceipt {
             raw.status,
             raw.cursor,
             raw.error_code,
-            raw.error_message,
+            raw.message,
+            raw.details,
         )
     }
 }
 
 impl SyncOperationReceipt {
-    /// Constructs a validated sync receipt matching `docs/api-v1.md` §2.9.
+    /// Constructs a validated sync receipt matching `contracts/api-v1/schemas.json#/$defs/SyncOperationReceipt`.
     pub fn new(
         operation_id: Uuid,
         status: SyncOperationStatus,
         cursor: Option<i64>,
         error_code: Option<ApiErrorCode>,
-        error_message: Option<String>,
+        message: Option<String>,
+        details: Option<serde_json::Value>,
     ) -> Result<Self, SyncContractError> {
         match status {
             SyncOperationStatus::Applied => {
                 if !cursor.is_some_and(|c| c > 0)
                     || error_code.is_some()
-                    || error_message.is_some()
+                    || message.is_some()
+                    || details.is_some()
                 {
                     return Err(SyncContractError::AppliedReceiptInvalid);
                 }
@@ -124,7 +137,8 @@ impl SyncOperationReceipt {
             status,
             cursor,
             error_code,
-            error_message,
+            message,
+            details,
         })
     }
 
@@ -152,10 +166,16 @@ impl SyncOperationReceipt {
         self.error_code
     }
 
-    /// Returns the optional human-readable error message.
+    /// Returns the optional human-readable server message (`SyncOperationReceipt.message`).
     #[must_use]
-    pub fn error_message(&self) -> Option<&str> {
-        self.error_message.as_deref()
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    /// Returns optional structured details emitted with a conflict/rejected receipt.
+    #[must_use]
+    pub const fn details(&self) -> Option<&serde_json::Value> {
+        self.details.as_ref()
     }
 
     /// Returns `true` when the operation must move to «Por revisar» and stop optimistic folding.
@@ -182,6 +202,7 @@ mod tests {
                 "\"BATCH_REQUIRED_FOR_POSITIVE_ADJUSTMENT\"",
             ),
             (ApiErrorCode::MediaNotConfirmed, "\"MEDIA_NOT_CONFIRMED\""),
+            (ApiErrorCode::InternalError, "\"INTERNAL_ERROR\""),
         ];
 
         for (code, expected) in cases {
@@ -205,13 +226,15 @@ mod tests {
             "operationId": "019b2d00-0001-7000-8000-000000000002",
             "status": "conflict",
             "errorCode": "INSUFFICIENT_STOCK",
-            "errorMessage": "Saldo insuficiente en servidor"
+            "message": "Saldo insuficiente en servidor",
+            "details": { "availableQty": 0 }
         }"#;
         let conflict: SyncOperationReceipt = serde_json::from_str(conflict_json).unwrap();
         assert!(conflict.requires_review());
         assert_eq!(conflict.cursor(), None);
         assert_eq!(conflict.error_code(), Some(ApiErrorCode::InsufficientStock));
-        assert_eq!(conflict.error_message(), Some("Saldo insuficiente en servidor"));
+        assert_eq!(conflict.message(), Some("Saldo insuficiente en servidor"));
+        assert_eq!(conflict.details().and_then(|d| d.get("availableQty")).and_then(|v| v.as_i64()), Some(0));
 
         let rejected_json = r#"{
             "operationId": "019b2d00-0001-7000-8000-000000000003",

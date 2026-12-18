@@ -1,22 +1,31 @@
-//! JWT session manager with single-flight rotating refresh token serialization.
+//! OIDC/JWT session manager with single-flight refresh token serialization.
 
 use std::fmt;
 use std::sync::{Condvar, Mutex};
 
 use chrono::{Duration, Utc};
 use magatzem_core::ApiErrorCode;
+use uuid::Uuid;
 
-use crate::contracts::AuthTokensResponse;
+use crate::contracts::OidcTokenResponse;
 use crate::error::{SyncError, SyncResult};
 use crate::session_store::{SessionStore, StoredSession};
 
 const DEFAULT_REFRESH_LEEWAY_SECS: i64 = 30;
 
-/// Abstracts the `POST /v1/auth/refresh` transport call so [`AuthManager`] can be tested
+/// Parameters passed to [`TokenRefresher::refresh_tokens`] for Authentik OIDC token refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenRefreshRequest<'a> {
+    pub token_endpoint: &'a str,
+    pub client_id: &'a str,
+    pub refresh_token: &'a str,
+}
+
+/// Abstracts the OIDC `token_endpoint` refresh transport call so [`AuthManager`] can be tested
 /// deterministically without live sockets while preserving single-flight concurrency rules.
 pub trait TokenRefresher: Send + Sync {
-    /// Exchanges a rotating `refresh_token` for a fresh access/refresh token pair.
-    fn refresh_tokens(&self, refresh_token: &str) -> SyncResult<AuthTokensResponse>;
+    /// Exchanges a `refresh_token` at `token_endpoint` for a fresh OIDC token response.
+    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse>;
 }
 
 #[derive(Clone)]
@@ -196,7 +205,7 @@ impl Drop for RefreshFlightGuard<'_> {
     }
 }
 
-/// Thread-safe JWT session coordinator guaranteeing single-flight refresh rotation.
+/// Thread-safe OIDC/JWT session coordinator guaranteeing single-flight refresh rotation.
 pub struct AuthManager {
     store: std::sync::Arc<dyn SessionStore>,
     state: Mutex<AuthState>,
@@ -265,14 +274,13 @@ impl AuthManager {
         Ok(guard.cached.clone())
     }
 
-    /// Validates and persists a newly authenticated login session in [`SessionStore`].
-    pub fn store_login_session(
-        &self,
-        tokens: AuthTokensResponse,
-        user_email: Option<String>,
-    ) -> SyncResult<StoredSession> {
-        validate_tokens(&tokens)?;
-        let session = StoredSession::from_tokens(tokens, user_email);
+    /// Validates and persists a newly authenticated OIDC session in [`SessionStore`].
+    pub fn store_session(&self, session: StoredSession) -> SyncResult<StoredSession> {
+        if session.access_token.trim().is_empty() {
+            return Err(SyncError::InvalidInput {
+                message: "access_token must not be blank".to_string(),
+            });
+        }
 
         let _write_guard = self.lock_write()?;
         self.store.save(&session)?;
@@ -283,6 +291,54 @@ impl AuthManager {
         guard.session_epoch = guard.session_epoch.wrapping_add(1);
         self.condvar.notify_all();
         Ok(session)
+    }
+
+    /// Updates non-secret session metadata (`workspace_id`, `user_email`, `user_full_name`)
+    /// after `/v1/auth/me` or workspace selection without altering tokens.
+    pub fn update_session_metadata(
+        &self,
+        workspace_id: Option<Uuid>,
+        user_email: Option<String>,
+        user_full_name: Option<String>,
+    ) -> SyncResult<()> {
+        let _ = self.load_session()?;
+        let _write_guard = self.lock_write()?;
+        let current = {
+            let guard = self.lock_state()?;
+            guard.cached.clone()
+        };
+        let Some(mut updated) = current else {
+            return Ok(());
+        };
+        let mut changed = false;
+        if let Some(ws) = workspace_id
+            && updated.workspace_id != Some(ws)
+        {
+            updated.workspace_id = Some(ws);
+            changed = true;
+        }
+        if let Some(email) = user_email
+            && updated.user_email.as_deref() != Some(email.as_str())
+        {
+            updated.user_email = Some(email);
+            changed = true;
+        }
+        if let Some(full_name) = user_full_name
+            && updated.user_full_name.as_deref() != Some(full_name.as_str())
+        {
+            updated.user_full_name = Some(full_name);
+            changed = true;
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.store.save(&updated)?;
+        let mut guard = self.lock_state()?;
+        if guard.cached.is_some() {
+            guard.cached = Some(updated);
+            guard.loaded = true;
+        }
+        Ok(())
     }
 
     /// Clears the active session from memory and [`SessionStore`], invalidating any in-flight refresh.
@@ -348,7 +404,7 @@ impl AuthManager {
     /// Refreshes the session after a `401 Unauthorized` response on `rejected_access_token`.
     ///
     /// Concurrent callers sharing the same stale token wait on the single-flight leader instead
-    /// of firing duplicate `/v1/auth/refresh` requests that would revoke a rotating refresh token.
+    /// of firing duplicate refresh requests that would revoke a rotating refresh token.
     pub fn refresh_after_unauthorized(
         &self,
         rejected_access_token: &str,
@@ -411,13 +467,31 @@ impl AuthManager {
                 return Ok(current);
             }
 
-            if current.refresh_token.trim().is_empty() {
+            let refresh_token = current
+                .refresh_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let token_endpoint = current
+                .token_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let client_id = current
+                .client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let (Some(rt), Some(endpoint), Some(cid)) = (refresh_token, token_endpoint, client_id)
+            else {
                 drop(guard);
                 let _ = self.clear_session_if_access_token(&current.access_token);
                 return Err(SyncError::SessionExpired {
-                    message: "stored refresh token is blank".to_string(),
+                    message: "stored session cannot be refreshed without OIDC refresh token and metadata"
+                        .to_string(),
                 });
-            }
+            };
 
             guard.refresh_in_flight = true;
             guard.refresh_generation = guard.refresh_generation.wrapping_add(1);
@@ -426,22 +500,44 @@ impl AuthManager {
             drop(guard);
 
             let mut flight_guard = RefreshFlightGuard::new(self, my_gen);
-            let refresh_result = refresher.refresh_tokens(&current.refresh_token);
+            let refresh_result = refresher.refresh_tokens(TokenRefreshRequest {
+                token_endpoint: endpoint,
+                client_id: cid,
+                refresh_token: rt,
+            });
 
             let outcome = match refresh_result {
-                Ok(tokens) => match validate_tokens(&tokens) {
-                    Ok(()) => {
+                Ok(tokens) => {
+                    if tokens.access_token.trim().is_empty() {
+                        self.record_transient_failure(
+                            my_gen,
+                            SyncError::InvalidInput {
+                                message: "OIDC refresh returned an empty access_token".to_string(),
+                            },
+                        )
+                    } else {
+                        let next_rt = tokens
+                            .refresh_token
+                            .filter(|r| !r.trim().is_empty())
+                            .or_else(|| Some(rt.to_string()));
+                        let next_expires = tokens
+                            .expires_in
+                            .filter(|secs| *secs > 0)
+                            .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
                         let next = StoredSession {
                             access_token: tokens.access_token,
-                            refresh_token: tokens.refresh_token,
-                            expires_at: tokens.expires_at,
-                            workspace_id: tokens.workspace_id.or(current.workspace_id),
+                            refresh_token: next_rt,
+                            expires_at: next_expires,
+                            workspace_id: current.workspace_id,
                             user_email: current.user_email,
+                            user_full_name: current.user_full_name,
+                            issuer_url: current.issuer_url,
+                            token_endpoint: current.token_endpoint,
+                            client_id: current.client_id,
                         };
                         self.commit_refreshed_session(my_gen, my_epoch, next)
                     }
-                    Err(err) => self.record_transient_failure(my_gen, err),
-                },
+                }
                 Err(SyncError::SessionExpired { message }) => {
                     self.commit_expired_session(my_gen, my_epoch, message)
                 }
@@ -549,15 +645,6 @@ impl AuthManager {
     }
 }
 
-fn validate_tokens(tokens: &AuthTokensResponse) -> SyncResult<()> {
-    if tokens.access_token.trim().is_empty() || tokens.refresh_token.trim().is_empty() {
-        return Err(SyncError::InvalidInput {
-            message: "accessToken and refreshToken must not be blank".to_string(),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -575,7 +662,7 @@ mod tests {
 
     impl<F> StubRefresher<F>
     where
-        F: Fn(&str) -> SyncResult<AuthTokensResponse> + Send + Sync,
+        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> + Send + Sync,
     {
         fn new(handler: F) -> Self {
             Self {
@@ -587,21 +674,36 @@ mod tests {
 
     impl<F> TokenRefresher for StubRefresher<F>
     where
-        F: Fn(&str) -> SyncResult<AuthTokensResponse> + Send + Sync,
+        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> + Send + Sync,
     {
-        fn refresh_tokens(&self, refresh_token: &str) -> SyncResult<AuthTokensResponse> {
+        fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            (self.handler)(refresh_token)
+            (self.handler)(req)
         }
     }
 
-    fn sample_session(access: &str, refresh: &str, expires_at: Option<&str>) -> StoredSession {
+    fn sample_session(access: &str, refresh: Option<&str>, expires_at: Option<&str>) -> StoredSession {
         StoredSession {
             access_token: access.to_string(),
-            refresh_token: refresh.to_string(),
+            refresh_token: refresh.map(str::to_string),
             expires_at: expires_at.map(str::to_string),
             workspace_id: Some(Uuid::now_v7()),
             user_email: Some("admin@magatzem.local".to_string()),
+            user_full_name: Some("Admin".to_string()),
+            issuer_url: Some("https://auth.magatzem.local/application/o/magatzem/".to_string()),
+            token_endpoint: Some("https://auth.magatzem.local/application/o/token/".to_string()),
+            client_id: Some("magatzem-desktop".to_string()),
+        }
+    }
+
+    fn sample_token_resp(access: &str, refresh: Option<&str>, expires_in: Option<i64>) -> OidcTokenResponse {
+        OidcTokenResponse {
+            access_token: access.to_string(),
+            token_type: Some("Bearer".to_string()),
+            expires_in,
+            refresh_token: refresh.map(str::to_string),
+            id_token: None,
+            scope: None,
         }
     }
 
@@ -614,15 +716,7 @@ mod tests {
 
         let future = (Utc::now() + Duration::minutes(10)).to_rfc3339();
         manager
-            .store_login_session(
-                AuthTokensResponse {
-                    access_token: "fresh-access".to_string(),
-                    refresh_token: "fresh-refresh".to_string(),
-                    expires_at: Some(future),
-                    workspace_id: None,
-                },
-                Some("op@magatzem.local".to_string()),
-            )
+            .store_session(sample_session("fresh-access", Some("fresh-refresh"), Some(&future)))
             .unwrap();
 
         let no_call_refresher = StubRefresher::new(|_| unreachable!("should not refresh"));
@@ -630,26 +724,26 @@ mod tests {
         assert_eq!(active.access_token, "fresh-access");
         assert_eq!(no_call_refresher.calls.load(Ordering::SeqCst), 0);
 
-        // Store an expiring session (< 30s left) and verify proactive refresh runs once.
+        // Store an expiring session (< 30s left) and verify proactive refresh runs once and preserves prior refresh_token if omitted.
         let soon = (Utc::now() + Duration::seconds(10)).to_rfc3339();
-        let rotating_refresher = StubRefresher::new(|rt| {
-            assert_eq!(rt, "expiring-refresh");
-            Ok(AuthTokensResponse {
-                access_token: "rotated-access".to_string(),
-                refresh_token: "rotated-refresh".to_string(),
-                expires_at: Some((Utc::now() + Duration::minutes(15)).to_rfc3339()),
-                workspace_id: None,
-            })
+        let rotating_refresher = StubRefresher::new(|req| {
+            assert_eq!(req.refresh_token, "expiring-refresh");
+            assert_eq!(req.client_id, "magatzem-desktop");
+            assert_eq!(
+                req.token_endpoint,
+                "https://auth.magatzem.local/application/o/token/"
+            );
+            Ok(sample_token_resp("rotated-access", None, Some(900)))
         });
         let seeded_store = Arc::new(InMemorySessionStore::with_session(sample_session(
             "expiring-access",
-            "expiring-refresh",
+            Some("expiring-refresh"),
             Some(&soon),
         )));
         let mgr2 = AuthManager::with_leeway(seeded_store.clone(), Duration::seconds(30));
         let updated = mgr2.valid_access_token(&rotating_refresher).unwrap();
         assert_eq!(updated.access_token, "rotated-access");
-        assert_eq!(updated.refresh_token, "rotated-refresh");
+        assert_eq!(updated.refresh_token.as_deref(), Some("expiring-refresh"));
         assert_eq!(rotating_refresher.calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             seeded_store.load().unwrap().unwrap().access_token,
@@ -661,19 +755,14 @@ mod tests {
     fn concurrent_unauthorized_refresh_runs_single_flight_and_clears_on_401() {
         let store = Arc::new(InMemorySessionStore::with_session(sample_session(
             "old-access",
-            "rt-1",
+            Some("rt-1"),
             None,
         )));
         let manager = Arc::new(AuthManager::new(store.clone()));
-        let refresher = Arc::new(StubRefresher::new(|rt| {
-            assert_eq!(rt, "rt-1");
+        let refresher = Arc::new(StubRefresher::new(|req| {
+            assert_eq!(req.refresh_token, "rt-1");
             std::thread::sleep(std::time::Duration::from_millis(60));
-            Ok(AuthTokensResponse {
-                access_token: "new-access".to_string(),
-                refresh_token: "rt-2".to_string(),
-                expires_at: Some((Utc::now() + Duration::minutes(15)).to_rfc3339()),
-                workspace_id: None,
-            })
+            Ok(sample_token_resp("new-access", Some("rt-2"), Some(900)))
         }));
 
         let mut handles = Vec::new();
@@ -688,7 +777,7 @@ mod tests {
         for h in handles {
             let res = h.join().unwrap().unwrap();
             assert_eq!(res.access_token, "new-access");
-            assert_eq!(res.refresh_token, "rt-2");
+            assert_eq!(res.refresh_token.as_deref(), Some("rt-2"));
         }
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
 
@@ -717,7 +806,9 @@ mod tests {
     #[test]
     fn clear_session_during_in_flight_refresh_discards_stale_tokens() {
         let store = Arc::new(InMemorySessionStore::with_session(sample_session(
-            "tok-1", "rt-1", None,
+            "tok-1",
+            Some("rt-1"),
+            None,
         )));
         let manager = Arc::new(AuthManager::new(store.clone()));
         let started = Arc::new((Mutex::new(false), Condvar::new()));
@@ -739,12 +830,7 @@ mod tests {
                     g = cv.wait(g).unwrap();
                 }
             }
-            Ok(AuthTokensResponse {
-                access_token: "stale-new".to_string(),
-                refresh_token: "stale-rt".to_string(),
-                expires_at: None,
-                workspace_id: None,
-            })
+            Ok(sample_token_resp("stale-new", Some("stale-rt"), None))
         }));
 
         let mgr_bg = Arc::clone(&manager);
@@ -772,33 +858,33 @@ mod tests {
     }
 
     #[test]
-    fn blank_access_token_triggers_refresh_and_blank_refresh_clears_session() {
+    fn blank_access_token_or_missing_refresh_token_handles_session_expiration() {
         let store_blank_access = Arc::new(InMemorySessionStore::with_session(sample_session(
             "   ",
-            "rt-valid",
+            Some("rt-valid"),
             None,
         )));
-        let mgr = AuthManager::new(store_blank_access.clone());
-        let refresher = StubRefresher::new(|rt| {
-            assert_eq!(rt, "rt-valid");
-            Ok(AuthTokensResponse {
-                access_token: "repaired-access".to_string(),
-                refresh_token: "rt-next".to_string(),
-                expires_at: None,
-                workspace_id: None,
-            })
+        let mgr = AuthManager::new(store_blank_access);
+        let refresher = StubRefresher::new(|req| {
+            assert_eq!(req.refresh_token, "rt-valid");
+            Ok(sample_token_resp("repaired-access", Some("rt-next"), None))
         });
         let refreshed = mgr.valid_access_token(&refresher).unwrap();
         assert_eq!(refreshed.access_token, "repaired-access");
         assert_eq!(refresher.calls.load(Ordering::SeqCst), 1);
 
-        let store_both_blank = Arc::new(InMemorySessionStore::with_session(sample_session(
-            "   ", "   ", None,
+        // Integration/bearer tokens without refresh_token clear cleanly on expiration/401.
+        let store_no_rt = Arc::new(InMemorySessionStore::with_session(sample_session(
+            "mgz_it_abc",
+            None,
+            None,
         )));
-        let mgr_blank = AuthManager::new(store_both_blank.clone());
+        let mgr_no_rt = AuthManager::new(store_no_rt.clone());
         let no_call = StubRefresher::new(|_| unreachable!("should not call refresher"));
-        let err = mgr_blank.valid_access_token(&no_call).unwrap_err();
+        let err = mgr_no_rt
+            .refresh_after_unauthorized("mgz_it_abc", &no_call)
+            .unwrap_err();
         assert!(matches!(err, SyncError::SessionExpired { .. }));
-        assert!(store_both_blank.load().unwrap().is_none());
+        assert!(store_no_rt.load().unwrap().is_none());
     }
 }

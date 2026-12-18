@@ -1,10 +1,16 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext, VisualTestContext};
-use magatzem_core::{CountingUnit, ItemKind, StockStatus};
+use gpui::{AppContext, Focusable, KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+use magatzem_core::{
+    ApiErrorCode, CountingUnit, ItemKind, OutboxStatus, StockStatus, WorkspacePermissions,
+    WorkspaceRole,
+};
 use magatzem_ui::{
-    AlertFilter, DailyDashboardView, DashboardAlertCounts, DashboardData, DashboardLocationOption,
-    DashboardRowViewModel, QUICK_ACTION_MIN_PX, QuickAdjustRequest, status_badge, tabular_nums,
+    AlertFilter, ConflictDiscardRequest, DailyDashboardView, DashboardAlertCounts, DashboardData,
+    DashboardLocationOption, DashboardRowViewModel, FailedMediaViewModel, FocusTarget,
+    PendingReviewViewModel, QUICK_ACTION_MIN_PX, QuickAdjustRequest, WorkspaceOptionViewModel,
+    conflict_badge, failed_media_badge, status_badge, tabular_nums,
 };
 use uuid::Uuid;
 
@@ -21,6 +27,8 @@ fn sample_dashboard_data(pending_review: usize) -> (Uuid, Uuid, Uuid, Uuid, Dash
 
     let data = DashboardData {
         workspace_name: "Almacén Central".to_string(),
+        role: WorkspaceRole::Owner,
+        permissions: WorkspacePermissions::owner_all(),
         locations: vec![
             DashboardLocationOption {
                 id: loc_a,
@@ -47,6 +55,8 @@ fn sample_dashboard_data(pending_review: usize) -> (Uuid, Uuid, Uuid, Uuid, Dash
         pending_review_summary: (pending_review > 0).then(|| {
             format!("Por revisar ({pending_review}): INSUFFICIENT_STOCK en Guantes Nitrilo M")
         }),
+        pending_review: Vec::new(),
+        failed_media: Vec::new(),
         rows: vec![
             DashboardRowViewModel {
                 item_id: item_gloves,
@@ -321,4 +331,277 @@ async fn blocks_plus_one_on_expirable_and_handles_multiloc_above_max_base_qty(
     });
 
     assert_eq!(emitted.lock().unwrap().len(), 2);
+}
+
+#[gpui::test]
+async fn actionable_review_panel_renders_conflicts_and_failed_media_and_emits_callbacks(
+    cx: &mut gpui::TestAppContext,
+) {
+    assert_eq!(
+        conflict_badge(Some(ApiErrorCode::InsufficientStock), OutboxStatus::Conflict).label,
+        "Saldo insuficiente"
+    );
+    assert_eq!(failed_media_badge().label, "Error de subida");
+
+    let (_loc_a, _loc_b, item_gloves, _item_drill, mut data) = sample_dashboard_data(2);
+    let op_id = test_id(10);
+    let media_id = test_id(11);
+    data.pending_review_item_ids = vec![item_gloves];
+    data.pending_review = vec![PendingReviewViewModel {
+        operation_id: op_id,
+        action: "RecordMovement".to_string(),
+        entity_type: "stock_balance".to_string(),
+        entity_id: item_gloves.to_string(),
+        status: OutboxStatus::Conflict,
+        error_code: Some(ApiErrorCode::InsufficientStock),
+        error_message: Some("Saldo insuficiente en servidor".to_string()),
+        attempts: 1,
+        created_at: "2026-12-18T10:00:00Z".to_string(),
+        has_dependents: true,
+    }];
+    data.failed_media = vec![FailedMediaViewModel {
+        media_id,
+        purpose_label: "Foto de incidencia".to_string(),
+        local_path: "/tmp/foto-roto.jpg".to_string(),
+        byte_size: 2048,
+        last_error: Some("503 Garage temporal".to_string()),
+        updated_at: "2026-12-18T10:01:00Z".to_string(),
+    }];
+
+    let retried_ops: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+    let discarded_ops: Arc<Mutex<Vec<ConflictDiscardRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let retried_media: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let r_ops = retried_ops.clone();
+    let d_ops = discarded_ops.clone();
+    let r_med = retried_media.clone();
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    DailyDashboardView::new(data, cx)
+                        .with_on_retry_conflict(Arc::new(move |id, _, _| {
+                            r_ops.lock().unwrap().push(id);
+                        }))
+                        .with_on_discard_conflict(Arc::new(move |req, _, _| {
+                            d_ops.lock().unwrap().push(req);
+                        }))
+                        .with_on_retry_failed_media(Arc::new(move |id, _, _| {
+                            r_med.lock().unwrap().push(id);
+                        }))
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    // Panel stays hidden until the user opens the «Por revisar» alert card.
+    assert!(cx.debug_bounds("alert-pending-review").is_some());
+    assert!(cx.debug_bounds("review-panel").is_none());
+
+    let review_card = cx.debug_bounds("alert-pending-review").unwrap();
+    cx.simulate_click(review_card.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("review-panel").is_some());
+    let retry_sel: &'static str = Box::leak(format!("review-retry-{op_id}").into_boxed_str());
+    let discard_sel: &'static str = Box::leak(format!("review-discard-{op_id}").into_boxed_str());
+    let media_sel: &'static str =
+        Box::leak(format!("review-media-retry-{media_id}").into_boxed_str());
+
+    let retry_bounds = cx.debug_bounds(retry_sel).unwrap();
+    let discard_bounds = cx.debug_bounds(discard_sel).unwrap();
+    let media_bounds = cx.debug_bounds(media_sel).unwrap();
+    assert!(retry_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    assert!(discard_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    assert!(media_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+
+    cx.simulate_click(retry_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(*retried_ops.lock().unwrap(), vec![op_id]);
+
+    view.update(&mut cx, |dash, cx| dash.clear_reconciling(cx));
+    cx.run_until_parked();
+    cx.simulate_click(discard_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(
+        *discarded_ops.lock().unwrap(),
+        vec![ConflictDiscardRequest {
+            operation_id: op_id,
+            cascade_dependents: true,
+        }]
+    );
+
+    cx.simulate_click(media_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(*retried_media.lock().unwrap(), vec![media_id]);
+}
+
+#[test]
+fn review_conflict_badge_maps_internal_error_with_icon_and_text() {
+    let badge = conflict_badge(Some(ApiErrorCode::InternalError), OutboxStatus::Conflict);
+    assert!(!badge.icon.is_empty());
+    assert_eq!(badge.label, "Error del servidor");
+}
+
+#[gpui::test]
+async fn authentik_panel_start_cancel_workspace_selector_and_search_focus_isolation(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_loc_a, _loc_b, _item_gloves, _item_drill, data) = sample_dashboard_data(0);
+    let hid_calls = Arc::new(AtomicUsize::new(0));
+    let auth_starts = Arc::new(AtomicUsize::new(0));
+    let auth_cancels = Arc::new(AtomicUsize::new(0));
+    let selected_ws: Arc<Mutex<Vec<Uuid>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let hid_cb = hid_calls.clone();
+    let start_cb = auth_starts.clone();
+    let cancel_cb = auth_cancels.clone();
+    let ws_cb = selected_ws.clone();
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let view = cx.new(|cx| {
+                    DailyDashboardView::new(data, cx)
+                        .with_on_hid_key(Arc::new(move |_| {
+                            hid_cb.fetch_add(1, Ordering::SeqCst);
+                            None
+                        }))
+                        .with_on_auth_start(Arc::new(move |_, _| {
+                            start_cb.fetch_add(1, Ordering::SeqCst);
+                        }))
+                        .with_on_auth_cancel(Arc::new(move |_, _| {
+                            cancel_cb.fetch_add(1, Ordering::SeqCst);
+                        }))
+                        .with_on_workspace_select(Arc::new(move |ws_id, _, _| {
+                            ws_cb.lock().unwrap().push(ws_id);
+                        }))
+                });
+                let focus_handle = view.focus_handle(cx);
+                window.focus(&focus_handle, cx);
+                view
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    // 1. Offline/idle default: auth panel hidden and typing routes to Search/HID.
+    assert!(cx.debug_bounds("auth-panel").is_none());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "g".to_string(),
+                    key_char: Some("g".to_string()),
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.focus_target(), FocusTarget::Search);
+        assert_eq!(dash.filters().search_query, "g");
+    });
+    assert_eq!(hid_calls.load(Ordering::SeqCst), 1);
+
+    // 2. Show Authentik panel -> start button >= 36px -> click starts browser wait -> Cancel >= 36px.
+    view.update(&mut cx, |dash, cx| {
+        dash.show_auth_prompt(Some("Inicia sesión para continuar".into()), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("auth-panel").is_some());
+    assert!(cx.debug_bounds("login-email-input").is_none());
+    assert!(cx.debug_bounds("login-password-input").is_none());
+
+    let start_bounds = cx.debug_bounds("auth-start-btn").unwrap();
+    assert!(start_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    cx.simulate_click(start_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(auth_starts.load(Ordering::SeqCst), 1);
+
+    let cancel_bounds = cx.debug_bounds("auth-cancel-btn").unwrap();
+    assert!(cancel_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    cx.simulate_click(cancel_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(auth_cancels.load(Ordering::SeqCst), 1);
+
+    // 3. Multi-workspace selector renders >= 36px choice buttons and emits selected UUID.
+    let ws_1 = test_id(31);
+    let ws_2 = test_id(32);
+    view.update(&mut cx, |dash, cx| {
+        dash.show_workspace_selector(
+            vec![
+                WorkspaceOptionViewModel {
+                    workspace_id: ws_1,
+                    name: "Almacén Norte".to_string(),
+                    role_label: "Propietario".to_string(),
+                },
+                WorkspaceOptionViewModel {
+                    workspace_id: ws_2,
+                    name: "Almacén Sur".to_string(),
+                    role_label: "Miembro".to_string(),
+                },
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    let ws2_sel: &'static str = Box::leak(format!("ws-choice-{ws_2}").into_boxed_str());
+    let ws2_bounds = cx.debug_bounds(ws2_sel).unwrap();
+    assert!(ws2_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    cx.simulate_click(ws2_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(*selected_ws.lock().unwrap(), vec![ws_2]);
+
+    // 4. Hiding auth panel restores Search focus cleanly.
+    view.update(&mut cx, |dash, cx| dash.hide_auth_prompt(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("auth-panel").is_none());
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.focus_target(), FocusTarget::Search);
+    });
+}
+
+#[gpui::test]
+async fn failed_media_surfaces_pending_review_even_when_alert_count_is_zero(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_loc_a, _loc_b, _item_gloves, _item_drill, mut data) = sample_dashboard_data(0);
+    data.alerts.pending_review = 0;
+    data.failed_media.push(FailedMediaViewModel {
+        media_id: test_id(21),
+        purpose_label: "Foto de artículo".to_string(),
+        local_path: "/tmp/item.jpg".to_string(),
+        byte_size: 512,
+        last_error: Some("503 temporal".to_string()),
+        updated_at: "2026-12-18T11:00:00Z".to_string(),
+    });
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| DailyDashboardView::new(data, cx))
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("alert-pending-review").is_some());
 }

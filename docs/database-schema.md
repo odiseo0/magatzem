@@ -1,6 +1,6 @@
 # Esquema Físico de Base de Datos (PostgreSQL + SQLite)
 
-**Fecha:** 2026-12-17  
+**Fecha:** 2026-12-18  
 **Estado:** Diseño físico v1  
 **Referencias:** [README.md](README.md), [investigacion-inicial.md](investigacion-inicial.md), [architecture.md](architecture.md), [api-v1.md](api-v1.md).
 
@@ -30,8 +30,11 @@ El servidor (`magatzem-api`) utiliza **PostgreSQL 16+** bajo el esquema dedicado
 ### 2.1 Identidad, Workspaces e Integraciones
 
 1. **`users`**
-   * Columnas: `id` (`uuid` PK UUIDv7), `email` (`text` NOT NULL, `CHECK (btrim(email) <> '')`), `password_hash` (`text` NOT NULL), `full_name` (`text` NOT NULL, `CHECK (btrim(full_name) <> '')`), `status` (`text` NOT NULL DEFAULT `'active'`, `CHECK (status IN ('active', 'disabled'))`), `created_at` (`timestamptz` NOT NULL), `updated_at` (`timestamptz` NOT NULL), `version` (`integer` NOT NULL DEFAULT `1`).
-   * Índices: `uq_mag_users_email` sobre `(lower(btrim(email)))`.
+   * Propósito: identidad local aprovisionada Just-In-Time (JIT) desde **Authentik (OIDC)** sin almacenar contraseñas locales requeridas.
+   * Columnas: `id` (`uuid` PK UUIDv7), `auth_issuer` (`text` opcional), `external_subject` (`text` opcional), `email` (`text` NOT NULL, `CHECK (btrim(email) <> '')`), `password_hash` (`text` opcional, `CHECK (password_hash IS NULL OR btrim(password_hash) <> '')`), `full_name` (`text` NOT NULL, `CHECK (btrim(full_name) <> '')`), `status` (`text` NOT NULL DEFAULT `'active'`, `CHECK (status IN ('active', 'disabled'))`), `created_at` (`timestamptz` NOT NULL), `updated_at` (`timestamptz` NOT NULL), `version` (`integer` NOT NULL DEFAULT `1`).
+   * Regla `ck_mag_users_oidc_pair`: `(auth_issuer IS NULL AND external_subject IS NULL)` o ambos informados (`IS NOT NULL` y sin espacios vacíos, reforzado en `0006_users_oidc_pair_strict.sql`).
+   * Índices: `uq_mag_users_email` sobre `(lower(btrim(email)))`, `uq_mag_users_oidc_sub` único parcial sobre `(auth_issuer, external_subject) WHERE auth_issuer IS NOT NULL AND external_subject IS NOT NULL`.
+   * *(Nota: la tabla `refresh_tokens` creada inicialmente en `0001` se elimina en la migración aditiva `0005_authentik_oidc_identity.sql`, delegando la gestión de sesiones y refresh tokens a Authentik).*
 
 2. **`workspaces`**
    * Columnas: `id` (`uuid` PK UUIDv7), `name` (`text` NOT NULL, `CHECK (btrim(name) <> '')`), `time_zone` (`text` NOT NULL DEFAULT `'UTC'`), `default_currency` (`text` NOT NULL DEFAULT `'USD'`, `CHECK (btrim(default_currency) ~ '^[A-Z]{3}$')`), `status` (`text` NOT NULL DEFAULT `'active'`, `CHECK (status IN ('active', 'archived'))`), `created_at`, `updated_at`, `version`.
@@ -187,7 +190,7 @@ Todas las mutaciones locales ejecutan `BEGIN IMMEDIATE ... COMMIT` garantizando 
 
 ### 4.1 Tablas Proyectadas Aceptadas (`*_view`)
 Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al aplicar snapshot y deltas:
-* `workspace_context_view` (`workspace_id`, `name`, `time_zone`, `default_currency`, `role`, `permissions_json`)
+* `workspace_context_view` (`workspace_id`, `name`, `time_zone`, `default_currency`, `role` con `CHECK (role IN ('owner', 'member', 'integration'))` tras migración `0003_workspace_role_integration.sql`, `permissions_json`)
 * `locations_view`
 * `suppliers_view`
 * `items_view`
@@ -195,7 +198,7 @@ Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al
 * `stock_balances_view`
 * `batches_view`
 * `rfid_tags_view`
-* `movements_view` *(ventana reciente + caché paginada)*
+* `movements_view` *(ventana reciente + caché paginada; índice único `uq_mov_ws_op_sub` ampliado con `COALESCE(batch_id, '')` y `COALESCE(rfid_tag_id, '')` tras migración `0004_movements_view_op_index.sql`)*
 * `restock_orders_view` y `restock_order_items_view`
 * `cycle_counts_view`
 * `incidents_view`
@@ -219,4 +222,4 @@ Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al
 5. **`local_meta`** *(migración `0002_local_meta.sql`)*
    * Propósito: metadatos técnicos locales estrictamente **no secretos** (`device_id`, `last_sse_event_id`, `bound_workspace_id`).
    * Columnas: `key TEXT PRIMARY KEY CHECK (key IN ('device_id', 'last_sse_event_id', 'bound_workspace_id'))`, `value TEXT NOT NULL`.
-   * Invariante de seguridad: los tokens JWT (`accessToken`, `refreshToken`) y contraseñas **jamás** se almacenan en SQLite; residen únicamente en el llavero nativo del sistema operativo (`SessionStore`).
+   * Invariante de seguridad: los tokens OIDC/JWT (`accessToken`, `refreshToken`) y metadatos de sesión (`token_endpoint`, `client_id`, `issuer_url`) **jamás** se almacenan en SQLite; residen únicamente en el llavero nativo del sistema operativo (`SessionStore`), y el cliente tampoco almacena contraseñas.

@@ -9,8 +9,12 @@ use magatzem_core::{
 };
 use magatzem_storage::{
     BatchProjection, CycleCountAbcScope, CycleCountProjection, CycleCountStatus, DashboardQuery,
-    EnqueueMovementInput, EnqueueOutboxInput, EntityStatus, IncidentProjection, IncidentStatus,
-    IncidentType, ItemProjection, ItemUomProjection, LocationProjection, META_BOUND_WORKSPACE_ID,
+    EnqueueCreateIncidentInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
+    EnqueueMovementInput, EnqueueOutboxInput, EnqueueReceiveRestockLineInput,
+    EnqueueReceiveRestockOrderInput, EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput,
+    EnqueueSendRestockOrderInput, EnqueueSubmitCycleCountInput, EnqueueUpdateItemInput,
+    EnqueueUpsertRestockOrderInput, EntityStatus, IncidentProjection, IncidentStatus, IncidentType,
+    ItemProjection, ItemUomProjection, LocationProjection, META_BOUND_WORKSPACE_ID,
     META_DEVICE_ID, META_LAST_SSE_EVENT_ID, MediaPurpose, MediaUploadStatus, MovementProjection,
     OfflineMediaInput, RestockOrderItemProjection, RestockOrderProjection, RestockOrderStatus,
     RfidTagProjection, SnapshotProjection, StockBalanceProjection, Storage, StorageError,
@@ -409,7 +413,7 @@ fn disk_wal_and_offline_minus_plus_one_survive_close_and_reopen() {
             .unwrap_err();
         assert!(matches!(quarantined_err, StorageError::InvalidInput { .. }));
 
-        // -1 on gloves (4 -> 3) and +2 on alcohol (8 -> 10)
+        // -1 on gloves (4 -> 3) and +2 with batch/expiry on alcohol (8 -> 10)
         storage
             .enqueue_stock_movement(EnqueueMovementInput {
                 workspace_id: ids.ws_a,
@@ -424,16 +428,26 @@ fn disk_wal_and_offline_minus_plus_one_survive_close_and_reopen() {
             })
             .unwrap();
         storage
-            .enqueue_stock_movement(EnqueueMovementInput {
-                workspace_id: ids.ws_a,
-                item_id: ids.item_alcohol,
-                location_id: ids.loc_a2,
-                movement_kind: MovementKind::PurchaseIn,
-                capture_method: CaptureMethod::Qr,
-                qty_delta: 2,
-                batch_id: None,
-                reason: None,
-                depends_on: Vec::new(),
+            .enqueue_extended_movement(magatzem_storage::EnqueueExtendedMovementInput {
+                base: EnqueueMovementInput {
+                    workspace_id: ids.ws_a,
+                    item_id: ids.item_alcohol,
+                    location_id: ids.loc_a2,
+                    movement_kind: MovementKind::PurchaseIn,
+                    capture_method: CaptureMethod::Qr,
+                    qty_delta: 2,
+                    batch_id: None,
+                    reason: None,
+                    depends_on: Vec::new(),
+                },
+                target_location_id: None,
+                batch_code: Some("LOT-ALC-NEW".to_string()),
+                expires_at: NaiveDate::from_ymd_opt(2027, 6, 1),
+                rfid_tag_id: None,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                new_asset_status: None,
             })
             .unwrap();
     }
@@ -1038,7 +1052,7 @@ fn multi_location_unlocated_zero_stock_and_inactive_batches_remain_consistent() 
 #[test]
 fn schema_version_receipt_workspace_guard_and_duplicate_location_name_tie_breaker() {
     let mut storage = Storage::open_in_memory().unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 2);
+    assert_eq!(storage.schema_version().unwrap(), 4);
 
     let ids = build_fixture_ids();
     seed_workspace_a(&mut storage, &ids);
@@ -2104,10 +2118,14 @@ fn projector_blocks_cross_workspace_id_hijack_preserves_conflicts_and_checks_res
                     workspace_id: ids.ws_a,
                     item_id: ids.item_gloves,
                     location_id: ids.loc_a1,
+                    target_location_id: None,
                     movement_kind: MovementKind::UsageOut,
                     capture_method: CaptureMethod::Manual,
                     qty_delta: -1,
                     batch_id: None,
+                    batch_code: None,
+                    expires_at: None,
+                    new_asset_status: None,
                 })
                 .unwrap(),
                 ts
@@ -2158,4 +2176,1154 @@ fn projector_blocks_cross_workspace_id_hijack_preserves_conflicts_and_checks_res
         .unwrap();
     assert_eq!(owner_ws, ids.ws_a.to_string());
     assert_eq!(loc_name, "Ubicacion A");
+}
+
+#[test]
+fn workspace_role_integration_projects_and_reloads_with_non_owner_permissions() {
+    let temp = TempDb::new("role-integration");
+    let ws_id = Uuid::now_v7();
+    let ts = "2026-12-18T05:00:00Z".to_string();
+    let perms = WorkspacePermissions {
+        inventory_read: PermissionGrant::Granted,
+        inventory_use: PermissionGrant::Granted,
+        inventory_manage: PermissionGrant::None,
+        analytics_read: PermissionGrant::None,
+    };
+    assert_eq!(
+        magatzem_core::validate_owner_permissions(WorkspaceRole::Integration, perms),
+        Ok(())
+    );
+
+    {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        storage
+            .apply_workspace_context(&WorkspaceContextProjection {
+                workspace_id: ws_id,
+                name: "Almacen Integracion".to_string(),
+                time_zone: "UTC".to_string(),
+                default_currency: "USD".to_string(),
+                role: WorkspaceRole::Integration,
+                permissions: perms,
+                updated_at: ts,
+            })
+            .unwrap();
+
+        assert_eq!(
+            storage.workspace_name(ws_id).unwrap().as_deref(),
+            Some("Almacen Integracion")
+        );
+        let dash = storage
+            .query_dashboard(&DashboardQuery {
+                workspace_id: ws_id,
+                local_civil_date: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+                location_id: None,
+                item_kind: None,
+                search: None,
+            })
+            .unwrap();
+        assert!(dash.items.is_empty());
+    }
+
+    let raw = rusqlite::Connection::open(&temp.path).unwrap();
+    let (role_raw, perms_raw): (String, String) = raw
+        .query_row(
+            "SELECT role, permissions_json FROM workspace_context_view WHERE workspace_id = ?1",
+            rusqlite::params![ws_id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(role_raw, "integration");
+    let decoded_perms: WorkspacePermissions = serde_json::from_str(&perms_raw).unwrap();
+    assert_eq!(decoded_perms, perms);
+    assert!(!decoded_perms.can_manage());
+}
+
+#[test]
+fn migration_0004_allows_multi_batch_fefo_splits_and_rfid_bursts_per_operation() {
+    let temp = TempDb::new("mov-op-index-splits");
+    let ids = build_fixture_ids();
+    let actor_user = Uuid::now_v7();
+    let shared_op_fefo = Uuid::now_v7();
+    let shared_op_rfid = Uuid::now_v7();
+    let batch_1 = Uuid::now_v7();
+    let batch_2 = Uuid::now_v7();
+    let tag_1 = Uuid::now_v7();
+    let tag_2 = Uuid::now_v7();
+    let ts = "2026-12-18T06:00:00Z".to_string();
+
+    {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        seed_workspace_a(&mut storage, &ids);
+
+        let changes = vec![
+            // Multi-batch FEFO split sharing one operation_id, item_id, location_id, movement_kind
+            SyncChangeEntity::UpsertMovement(MovementProjection {
+                id: Uuid::now_v7(),
+                workspace_id: ids.ws_a,
+                item_id: ids.item_alcohol,
+                location_id: ids.loc_a1,
+                target_location_id: None,
+                batch_id: Some(batch_1),
+                rfid_tag_id: None,
+                restock_order_id: None,
+                cycle_count_id: None,
+                scan_session_id: None,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -2,
+                qty_before: 10,
+                qty_after: 8,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                reason: Some("FEFO split lote 1".to_string()),
+                actor_user_id: Some(actor_user),
+                integration_token_id: None,
+                operation_id: Some(shared_op_fefo),
+                occurred_at: ts.clone(),
+                created_at: ts.clone(),
+            }),
+            SyncChangeEntity::UpsertMovement(MovementProjection {
+                id: Uuid::now_v7(),
+                workspace_id: ids.ws_a,
+                item_id: ids.item_alcohol,
+                location_id: ids.loc_a1,
+                target_location_id: None,
+                batch_id: Some(batch_2),
+                rfid_tag_id: None,
+                restock_order_id: None,
+                cycle_count_id: None,
+                scan_session_id: None,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -3,
+                qty_before: 8,
+                qty_after: 5,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                reason: Some("FEFO split lote 2".to_string()),
+                actor_user_id: Some(actor_user),
+                integration_token_id: None,
+                operation_id: Some(shared_op_fefo),
+                occurred_at: ts.clone(),
+                created_at: ts.clone(),
+            }),
+            // Multi-tag RFID burst sharing one operation_id, item_id, location_id, movement_kind
+            SyncChangeEntity::UpsertMovement(MovementProjection {
+                id: Uuid::now_v7(),
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                location_id: ids.loc_a1,
+                target_location_id: None,
+                batch_id: None,
+                rfid_tag_id: Some(tag_1),
+                restock_order_id: None,
+                cycle_count_id: None,
+                scan_session_id: Some(shared_op_rfid),
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::RfidUhf,
+                qty_delta: -1,
+                qty_before: 10,
+                qty_after: 9,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                reason: None,
+                actor_user_id: None,
+                integration_token_id: Some(Uuid::now_v7()),
+                operation_id: Some(shared_op_rfid),
+                occurred_at: ts.clone(),
+                created_at: ts.clone(),
+            }),
+            SyncChangeEntity::UpsertMovement(MovementProjection {
+                id: Uuid::now_v7(),
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                location_id: ids.loc_a1,
+                target_location_id: None,
+                batch_id: None,
+                rfid_tag_id: Some(tag_2),
+                restock_order_id: None,
+                cycle_count_id: None,
+                scan_session_id: Some(shared_op_rfid),
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::RfidUhf,
+                qty_delta: -1,
+                qty_before: 9,
+                qty_after: 8,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                reason: None,
+                actor_user_id: None,
+                integration_token_id: Some(Uuid::now_v7()),
+                operation_id: Some(shared_op_rfid),
+                occurred_at: ts.clone(),
+                created_at: ts.clone(),
+            }),
+        ];
+
+        storage
+            .apply_sync_changes(ids.ws_a, &changes, 20, &ts)
+            .unwrap();
+
+        // Exact duplicate composite key (including batch_id and rfid_tag_id) with a new id still fails UNIQUE.
+        let dup_err = storage
+            .apply_sync_changes(
+                ids.ws_a,
+                &[SyncChangeEntity::UpsertMovement(MovementProjection {
+                    id: Uuid::now_v7(),
+                    workspace_id: ids.ws_a,
+                    item_id: ids.item_alcohol,
+                    location_id: ids.loc_a1,
+                    target_location_id: None,
+                    batch_id: Some(batch_1),
+                    rfid_tag_id: None,
+                    restock_order_id: None,
+                    cycle_count_id: None,
+                    scan_session_id: None,
+                    movement_kind: MovementKind::UsageOut,
+                    capture_method: CaptureMethod::Manual,
+                    qty_delta: -2,
+                    qty_before: 10,
+                    qty_after: 8,
+                    unit_cost: None,
+                    unit_sale_price: None,
+                    currency: None,
+                    reason: Some("Duplicado exacto".to_string()),
+                    actor_user_id: Some(actor_user),
+                    integration_token_id: None,
+                    operation_id: Some(shared_op_fefo),
+                    occurred_at: ts.clone(),
+                    created_at: ts.clone(),
+                })],
+                21,
+                &ts,
+            )
+            .unwrap_err();
+        assert!(matches!(dup_err, StorageError::Sqlite(_)));
+    }
+
+    // Reopen from disk to ensure rows and v4 index survive restart.
+    let reopened = Storage::open(&temp.path).unwrap();
+    assert_eq!(reopened.schema_version().unwrap(), 4);
+    drop(reopened);
+
+    let raw = rusqlite::Connection::open(&temp.path).unwrap();
+    let fefo_rows: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM movements_view WHERE workspace_id = ?1 AND operation_id = ?2",
+            rusqlite::params![ids.ws_a.to_string(), shared_op_fefo.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(fefo_rows, 2);
+
+    let rfid_rows: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM movements_view WHERE workspace_id = ?1 AND operation_id = ?2",
+            rusqlite::params![ids.ws_a.to_string(), shared_op_rfid.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rfid_rows, 2);
+}
+
+#[test]
+fn t02_transfers_offline_entity_chaining_batches_templates_and_rfid_fold_across_reopen() {
+    use magatzem_core::{AssetStatus, UomUsageRole};
+    use magatzem_storage::{
+        EnqueueBatchTransitionInput, EnqueueCreateItemInput, EnqueueCreateLocationInput,
+        EnqueueCreateSupplierInput, EnqueueExtendedMovementInput, EnqueueRegisterRfidTagInput,
+        EnqueueUpdateRfidTagInput, ItemUomWritePayload, StarterTemplateProfile,
+    };
+
+    let temp = TempDb::new("t02-ops-fold");
+    let ids = build_fixture_ids();
+    let offline_loc_src = Uuid::now_v7();
+    let offline_loc_dst = Uuid::now_v7();
+    let offline_sup = Uuid::now_v7();
+    let offline_item = Uuid::now_v7();
+    let asset_item = Uuid::now_v7();
+    let media_id = Uuid::now_v7();
+
+    let (op_loc_src, op_loc_dst, op_sup, op_item, op_intake, op_transfer, op_quarantine, op_rfid) = {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        seed_workspace_a(&mut storage, &ids);
+
+        // 1. DashboardBundle exposes synced role and permissions.
+        let bundle = storage
+            .query_dashboard_bundle(&DashboardQuery {
+                workspace_id: ids.ws_a,
+                local_civil_date: NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+                location_id: None,
+                item_kind: None,
+                search: None,
+            })
+            .unwrap();
+        assert_eq!(bundle.role, WorkspaceRole::Owner);
+        assert_eq!(bundle.permissions, WorkspacePermissions::owner_all());
+
+        // 2. Offline photo + Location + Supplier -> CreateItem (auto depends_on all three).
+        storage
+            .enqueue_offline_media(OfflineMediaInput {
+                media_id: Some(media_id),
+                purpose: MediaPurpose::ItemPhoto,
+                local_path: "media_cache/item-pic.png".to_string(),
+                mime_type: "image/png".to_string(),
+                byte_size: 2048,
+                sha256: "a".repeat(64),
+            })
+            .unwrap();
+
+        let loc_src = storage
+            .enqueue_create_location(EnqueueCreateLocationInput {
+                workspace_id: ids.ws_a,
+                id: Some(offline_loc_src),
+                parent_id: None,
+                name: "Bodega Norte".to_string(),
+                code: "BOD-N".to_string(),
+                location_type: LocationType::Zone,
+                location_role: Some(LocationRole::PickFace),
+                qr_token: None,
+                rfid_epc: None,
+                map_x: Some("12.5".to_string()),
+                map_y: Some("-4.25".to_string()),
+            })
+            .unwrap();
+        let loc_dst = storage
+            .enqueue_create_location(EnqueueCreateLocationInput {
+                workspace_id: ids.ws_a,
+                id: Some(offline_loc_dst),
+                parent_id: None,
+                name: "Sala Limpia".to_string(),
+                code: "SAL-L".to_string(),
+                location_type: LocationType::Bin,
+                location_role: Some(LocationRole::Reserve),
+                qr_token: None,
+                rfid_epc: None,
+                map_x: None,
+                map_y: None,
+            })
+            .unwrap();
+        let sup = storage
+            .enqueue_create_supplier(EnqueueCreateSupplierInput {
+                workspace_id: ids.ws_a,
+                id: Some(offline_sup),
+                name: "Proveeduría Médica S.A.".to_string(),
+                phone_code: Some("+34".to_string()),
+                phone: Some("600112233".to_string()),
+                email: Some("pedidos@medica.test".to_string()),
+                avg_lead_time_days: Some(3),
+                notes: None,
+            })
+            .unwrap();
+
+        let item = storage
+            .enqueue_create_item(EnqueueCreateItemInput {
+                workspace_id: ids.ws_a,
+                id: Some(offline_item),
+                sku: Some("VAC-5ML".to_string()),
+                barcode: Some("8411112223334".to_string()),
+                qr_token: None,
+                name: "Viales estériles 5ml".to_string(),
+                photo_media_id: Some(media_id),
+                item_kind: ItemKind::ExpirableConsumable,
+                category: "Farmacia".to_string(),
+                base_unit: CountingUnit::Bottle,
+                pack_size_note: Some("Caja x 10".to_string()),
+                min_stock: 2,
+                par_level: 10,
+                safety_stock_days: 5,
+                preferred_supplier_id: Some(offline_sup),
+                default_location_id: Some(offline_loc_src),
+                asset_status: None,
+                maintenance_notes: None,
+                next_maintenance_date: None,
+                last_unit_cost: Some("1.50".to_string()),
+                last_sale_price: Some("2.40".to_string()),
+                currency: Some("EUR".to_string()),
+                notes: None,
+                uoms: vec![ItemUomWritePayload {
+                    id: None,
+                    uom_code: "CAJA10".to_string(),
+                    uom_label: "Caja x10".to_string(),
+                    factor_to_base: 10,
+                    barcode: Some("8411112223399".to_string()),
+                    usage_role: UomUsageRole::Purchase,
+                }],
+            })
+            .unwrap();
+
+        let item_outbox = storage.get_outbox_entry(item.operation_id).unwrap().unwrap();
+        assert!(item_outbox.depends_on.contains(&sup.operation_id));
+        assert!(item_outbox.depends_on.contains(&loc_src.operation_id));
+        assert!(item_outbox.depends_on.contains(&media_id));
+
+        // 3. Expirable PurchaseIn without batch_code/expires_at -> BatchRequiredForPositiveAdjustment.
+        let missing_batch = storage
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ids.ws_a,
+                item_id: offline_item,
+                location_id: offline_loc_src,
+                movement_kind: MovementKind::PurchaseIn,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: 4,
+                batch_id: None,
+                reason: None,
+                depends_on: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            missing_batch,
+            StorageError::BatchRequiredForPositiveAdjustment { .. }
+        ));
+
+        // 4. PurchaseIn with batch_code + expires_at succeeds and auto-depends on item + location.
+        let intake = storage
+            .enqueue_extended_movement(EnqueueExtendedMovementInput {
+                base: EnqueueMovementInput {
+                    workspace_id: ids.ws_a,
+                    item_id: offline_item,
+                    location_id: offline_loc_src,
+                    movement_kind: MovementKind::PurchaseIn,
+                    capture_method: CaptureMethod::Manual,
+                    qty_delta: 6,
+                    batch_id: None,
+                    reason: Some("Ingreso inicial offline".to_string()),
+                    depends_on: Vec::new(),
+                },
+                target_location_id: None,
+                batch_code: Some("LOT-OFF-01".to_string()),
+                expires_at: NaiveDate::from_ymd_opt(2026, 12, 30),
+                rfid_tag_id: None,
+                unit_cost: Some("1.50".to_string()),
+                unit_sale_price: None,
+                currency: Some("EUR".to_string()),
+                new_asset_status: None,
+            })
+            .unwrap();
+        assert_eq!(intake.folded_qty_after, 6);
+
+        // 5. TransferOut uses wire movementKind = "transfer_out" + targetLocationId, never "transfer".
+        let transfer = storage
+            .enqueue_extended_movement(EnqueueExtendedMovementInput {
+                base: EnqueueMovementInput {
+                    workspace_id: ids.ws_a,
+                    item_id: offline_item,
+                    location_id: offline_loc_src,
+                    movement_kind: MovementKind::TransferOut,
+                    capture_method: CaptureMethod::Manual,
+                    qty_delta: -2,
+                    batch_id: None,
+                    reason: Some("Mover a sala limpia".to_string()),
+                    depends_on: Vec::new(),
+                },
+                target_location_id: Some(offline_loc_dst),
+                batch_code: None,
+                expires_at: None,
+                rfid_tag_id: None,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                new_asset_status: None,
+            })
+            .unwrap();
+        assert_eq!(transfer.folded_qty_after, 4);
+        let transfer_outbox = storage.get_outbox_entry(transfer.operation_id).unwrap().unwrap();
+        let transfer_json: serde_json::Value =
+            serde_json::from_str(&transfer_outbox.payload_json).unwrap();
+        assert_eq!(transfer_json["movementKind"], "transfer_out");
+        assert_eq!(
+            transfer_json["targetLocationId"],
+            serde_json::json!(offline_loc_dst)
+        );
+        assert!(transfer_outbox.depends_on.contains(&loc_dst.operation_id));
+
+        // 6. Quarantine batch requires non-blank reason, removes expiry alert, and Release restores it.
+        let blank_q = storage
+            .enqueue_quarantine_batch(EnqueueBatchTransitionInput {
+                workspace_id: ids.ws_a,
+                batch_id: ids.quarantined_batch,
+                expected_version: 1,
+                reason: Some("   ".to_string()),
+            })
+            .unwrap_err();
+        assert!(matches!(blank_q, StorageError::InvalidInput { .. }));
+
+        // Release pre-seeded quarantined batch, then quarantine again using an active batch id.
+        let _rel = storage
+            .enqueue_release_batch(EnqueueBatchTransitionInput {
+                workspace_id: ids.ws_a,
+                batch_id: ids.quarantined_batch,
+                expected_version: 1,
+                reason: None,
+            })
+            .unwrap();
+        let active_batch_id: Uuid = storage
+            .query_item_detail(
+                ids.ws_a,
+                ids.item_alcohol,
+                NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+            )
+            .unwrap()
+            .batches
+            .into_iter()
+            .find(|b| b.status == BatchStatus::Active)
+            .unwrap()
+            .id
+            .unwrap();
+        let quarantine = storage
+            .enqueue_quarantine_batch(EnqueueBatchTransitionInput {
+                workspace_id: ids.ws_a,
+                batch_id: active_batch_id,
+                expected_version: 1,
+                reason: Some("Envase abollado en inspección".to_string()),
+            })
+            .unwrap();
+
+        // 7. Starter template & RFID registration/update + Duplicate EPC check.
+        storage
+            .enqueue_apply_starter_template(ids.ws_a, StarterTemplateProfile::Pharmacy)
+            .unwrap();
+        let rfid = storage
+            .enqueue_register_rfid_tag(EnqueueRegisterRfidTagInput {
+                workspace_id: ids.ws_a,
+                id: None,
+                epc: "E280-OFFLINE-001".to_string(),
+                tid: Some("TID-01".to_string()),
+                tag_type: RfidTagType::Uhf,
+                target_type: RfidTargetType::ItemUnit,
+                item_id: Some(offline_item),
+                item_uom_id: None,
+                batch_id: None,
+                location_id: None,
+            })
+            .unwrap();
+        let dup_epc = storage
+            .enqueue_register_rfid_tag(EnqueueRegisterRfidTagInput {
+                workspace_id: ids.ws_a,
+                id: None,
+                epc: "e280-offline-001".to_string(),
+                tid: None,
+                tag_type: RfidTagType::Uhf,
+                target_type: RfidTargetType::ItemUnit,
+                item_id: Some(offline_item),
+                item_uom_id: None,
+                batch_id: None,
+                location_id: None,
+            })
+            .unwrap_err();
+        assert!(matches!(dup_epc, StorageError::InvalidInput { .. }));
+
+        storage
+            .enqueue_update_rfid_tag(EnqueueUpdateRfidTagInput {
+                workspace_id: ids.ws_a,
+                tag_id: rfid.entity_id,
+                expected_version: 1,
+                epc: None,
+                tid: None,
+                tag_type: None,
+                target_type: None,
+                item_id: None,
+                item_uom_id: None,
+                batch_id: None,
+                location_id: None,
+                status: Some(RfidTagStatus::Damaged),
+            })
+            .unwrap();
+
+        // 8. ReusableAsset status change folds into catalog item.
+        storage
+            .enqueue_create_item(EnqueueCreateItemInput {
+                workspace_id: ids.ws_a,
+                id: Some(asset_item),
+                sku: Some("AST-99".to_string()),
+                barcode: None,
+                qr_token: None,
+                name: "Bomba infusión".to_string(),
+                photo_media_id: None,
+                item_kind: ItemKind::ReusableAsset,
+                category: "Equipos".to_string(),
+                base_unit: CountingUnit::Unit,
+                pack_size_note: None,
+                min_stock: 1,
+                par_level: 1,
+                safety_stock_days: 0,
+                preferred_supplier_id: None,
+                default_location_id: Some(ids.loc_a1),
+                asset_status: Some(AssetStatus::Operational),
+                maintenance_notes: Some("Calibración anual".to_string()),
+                next_maintenance_date: NaiveDate::from_ymd_opt(2027, 6, 1),
+                last_unit_cost: None,
+                last_sale_price: None,
+                currency: None,
+                notes: None,
+                uoms: Vec::new(),
+            })
+            .unwrap();
+        storage
+            .enqueue_extended_movement(EnqueueExtendedMovementInput {
+                base: EnqueueMovementInput {
+                    workspace_id: ids.ws_a,
+                    item_id: asset_item,
+                    location_id: ids.loc_a1,
+                    movement_kind: MovementKind::AssetStatusChange,
+                    capture_method: CaptureMethod::Manual,
+                    qty_delta: 0,
+                    batch_id: None,
+                    reason: Some("Mantenimiento preventivo".to_string()),
+                    depends_on: Vec::new(),
+                },
+                target_location_id: None,
+                batch_code: None,
+                expires_at: None,
+                rfid_tag_id: None,
+                unit_cost: None,
+                unit_sale_price: None,
+                currency: None,
+                new_asset_status: Some(AssetStatus::Maintenance),
+            })
+            .unwrap();
+
+        (
+            loc_src.operation_id,
+            loc_dst.operation_id,
+            sup.operation_id,
+            item.operation_id,
+            intake.operation_id,
+            transfer.operation_id,
+            quarantine.operation_id,
+            rfid.operation_id,
+        )
+    };
+
+    // Reopen from disk and assert every folded view matches without touching `*_view` tables.
+    let reopened = Storage::open(&temp.path).unwrap();
+    let _ = (op_loc_src, op_loc_dst, op_sup, op_item, op_intake, op_transfer, op_quarantine, op_rfid);
+
+    assert_eq!(
+        reopened.folded_balance_at(ids.ws_a, offline_item, offline_loc_src).unwrap().folded_qty,
+        4
+    );
+    assert_eq!(
+        reopened.folded_balance_at(ids.ws_a, offline_item, offline_loc_dst).unwrap().folded_qty,
+        2
+    );
+
+    let detail = reopened
+        .query_item_detail(
+            ids.ws_a,
+            offline_item,
+            NaiveDate::from_ymd_opt(2026, 12, 18).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(detail.total_folded_qty, 6);
+    assert_eq!(detail.uoms.len(), 1);
+    assert_eq!(detail.uoms[0].uom_code, "CAJA10");
+    assert_eq!(detail.batches.len(), 1);
+    assert_eq!(detail.batches[0].batch_code, "LOT-OFF-01");
+    assert!(detail.batches[0].is_pending_sync);
+    assert_eq!(detail.movements.len(), 2);
+    assert_eq!(detail.rfid_tags.len(), 1);
+    assert_eq!(detail.rfid_tags[0].status, RfidTagStatus::Damaged);
+
+    let cat_items = reopened.query_catalog_items(ids.ws_a).unwrap();
+    let folded_asset = cat_items.iter().find(|it| it.id == asset_item).unwrap();
+    assert_eq!(folded_asset.asset_status, Some(AssetStatus::Maintenance));
+    assert_eq!(reopened.query_catalog_suppliers(ids.ws_a).unwrap().len(), 1);
+}
+
+#[test]
+fn t06_cycle_count_folding_expirable_guard_and_incidents_with_photo() {
+    let temp = TempDb::new("t06-cycle-count-incidents");
+    let ids = build_fixture_ids();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+    let (gloves_start, alcohol_start, incident_id, media_id) = {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        seed_workspace_a(&mut storage, &ids);
+
+        let cc_items = storage.query_cycle_count_items(ids.ws_a, ids.loc_a1).unwrap();
+        assert!(!cc_items.is_empty());
+
+        let initial_open_incidents = storage
+            .query_incidents(ids.ws_a)
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.status == IncidentStatus::Open)
+            .count();
+
+        let gloves_start = storage
+            .folded_balance_at(ids.ws_a, ids.item_gloves, ids.loc_a1)
+            .unwrap()
+            .folded_qty;
+        let alcohol_start = storage
+            .folded_balance_at(ids.ws_a, ids.item_alcohol, ids.loc_a2)
+            .unwrap()
+            .folded_qty;
+        assert!(alcohol_start >= 1, "seeded expirable item must have >= 1 to test negative count");
+
+        // 1. Blind positive count on ExpirableConsumable must abort cleanly with zero partial writes.
+        let outbox_before = storage.list_outbox_pending().unwrap().len();
+        let err = storage
+            .enqueue_submit_cycle_count(EnqueueSubmitCycleCountInput {
+                workspace_id: ids.ws_a,
+                cycle_count_id: None,
+                location_id: Some(ids.loc_a1),
+                abc_scope: Some(CycleCountAbcScope::All),
+                reason: Some("Surplus expirable".to_string()),
+                lines: vec![
+                    EnqueueCycleCountLineInput {
+                        id: None,
+                        item_id: ids.item_gloves,
+                        location_id: None,
+                        counted_qty: gloves_start + 3,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                    EnqueueCycleCountLineInput {
+                        id: None,
+                        item_id: ids.item_alcohol,
+                        location_id: Some(ids.loc_a2),
+                        counted_qty: alcohol_start + 1,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                ],
+            })
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            StorageError::BatchRequiredForPositiveAdjustment {
+                item_id,
+                location_id,
+            } if item_id == ids.item_alcohol && location_id == ids.loc_a2
+        ));
+        assert_eq!(storage.list_outbox_pending().unwrap().len(), outbox_before);
+
+        // 2. Valid multi-item count (+3 on Consumable, reduce Expirable to 0) folds immediately.
+        let cc_op = storage
+            .enqueue_submit_cycle_count(EnqueueSubmitCycleCountInput {
+                workspace_id: ids.ws_a,
+                cycle_count_id: None,
+                location_id: Some(ids.loc_a1),
+                abc_scope: Some(CycleCountAbcScope::All),
+                reason: Some("Conteo matinal".to_string()),
+                lines: vec![
+                    EnqueueCycleCountLineInput {
+                        id: None,
+                        item_id: ids.item_gloves,
+                        location_id: None,
+                        counted_qty: gloves_start + 3,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                    EnqueueCycleCountLineInput {
+                        id: None,
+                        item_id: ids.item_alcohol,
+                        location_id: Some(ids.loc_a2),
+                        counted_qty: 0,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                ],
+            })
+            .unwrap();
+        assert!(cc_op.operation_id.get_version_num() == 7);
+
+        // Both folded_balance_at AND Dashboard snapshot reflect new quantities without mutating *_view.
+        assert_eq!(
+            storage
+                .folded_balance_at(ids.ws_a, ids.item_gloves, ids.loc_a1)
+                .unwrap()
+                .folded_qty,
+            gloves_start + 3
+        );
+        assert_eq!(
+            storage
+                .folded_balance_at(ids.ws_a, ids.item_alcohol, ids.loc_a2)
+                .unwrap()
+                .folded_qty,
+            0
+        );
+
+        // Manual check invariant: -1 on Dashboard after negative cycle count (to 0) hits InsufficientStock!
+        let neg_after_cc = storage
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ids.ws_a,
+                item_id: ids.item_alcohol,
+                location_id: ids.loc_a2,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -1,
+                batch_id: None,
+                reason: Some("Debe fallar contra saldo plegado a 0".to_string()),
+                depends_on: Vec::new(),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            neg_after_cc,
+            StorageError::InsufficientStock {
+                available_qty: 0,
+                requested_delta: -1,
+                ..
+            }
+        ));
+
+        // Subsequent -1 on Consumable subtracts from (gloves_start + 3).
+        let after_minus = storage
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                location_id: ids.loc_a1,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -1,
+                batch_id: None,
+                reason: Some("Salida tras conteo".to_string()),
+                depends_on: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(after_minus.folded_qty_after, gloves_start + 2);
+
+        // 3. CreateIncident with local photo chains depends_on_json -> media_id & updates open_incidents.
+        let media = storage
+            .enqueue_offline_media(OfflineMediaInput {
+                media_id: None,
+                purpose: MediaPurpose::IncidentPhoto,
+                local_path: "/tmp/incidencia.jpg".to_string(),
+                mime_type: "image/jpeg".to_string(),
+                byte_size: 2048,
+                sha256: "a".repeat(64),
+            })
+            .unwrap();
+        let inc_op = storage
+            .enqueue_create_incident(EnqueueCreateIncidentInput {
+                workspace_id: ids.ws_a,
+                id: None,
+                incident_type: IncidentType::Damaged,
+                item_id: Some(ids.item_gloves),
+                batch_id: None,
+                location_id: Some(ids.loc_a1),
+                restock_order_id: None,
+                scan_session_id: None,
+                unknown_epc: None,
+                photo_media_id: Some(media.media_id),
+                notes: Some("Caja húmeda en pasillo A".to_string()),
+            })
+            .unwrap();
+
+        let pending_ops = storage.list_outbox_pending().unwrap();
+        let inc_outbox = pending_ops
+            .iter()
+            .find(|o| o.operation_id == inc_op.operation_id)
+            .unwrap();
+        assert!(inc_outbox.depends_on.contains(&media.media_id));
+
+        let dash = storage
+            .query_dashboard_bundle(&DashboardQuery {
+                workspace_id: ids.ws_a,
+                local_civil_date: today,
+                location_id: None,
+                item_kind: None,
+                search: None,
+            })
+            .unwrap();
+        assert_eq!(dash.snapshot.alerts.open_incidents_count, initial_open_incidents + 1);
+
+        (gloves_start, initial_open_incidents, inc_op.entity_id, media.media_id)
+    };
+
+    // 4. Reopen from disk, verify persistence, resolve incident, and confirm open_incidents returns to baseline.
+    let mut reopened = Storage::open(&temp.path).unwrap();
+    assert_eq!(
+        reopened
+            .folded_balance_at(ids.ws_a, ids.item_gloves, ids.loc_a1)
+            .unwrap()
+            .folded_qty,
+        gloves_start + 2
+    );
+    let list = reopened.query_incidents(ids.ws_a).unwrap();
+    let created = list.iter().find(|i| i.id == incident_id).unwrap();
+    assert_eq!(created.photo_media_id, Some(media_id));
+    assert_eq!(created.status, IncidentStatus::Open);
+
+    reopened
+        .enqueue_resolve_incident(EnqueueResolveIncidentInput {
+            workspace_id: ids.ws_a,
+            incident_id,
+            status: IncidentStatus::Resolved,
+            notes: Some("Merma separada".to_string()),
+        })
+        .unwrap();
+
+    let dash_after = reopened
+        .query_dashboard_bundle(&DashboardQuery {
+            workspace_id: ids.ws_a,
+            local_civil_date: today,
+            location_id: None,
+            item_kind: None,
+            search: None,
+        })
+        .unwrap();
+    assert_eq!(dash_after.snapshot.alerts.open_incidents_count, alcohol_start);
+}
+
+#[test]
+fn t09_restock_suggestions_draft_sent_blind_receiving_and_reopen_persistence() {
+    let temp = TempDb::new("t09-restock-blind-receiving");
+    let ids = build_fixture_ids();
+    let today = NaiveDate::from_ymd_opt(2026, 12, 18).unwrap();
+
+    let (order_id, gloves_before, alcohol_before) = {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        seed_workspace_a(&mut storage, &ids);
+
+        let sup_op = storage
+            .enqueue_create_supplier(EnqueueCreateSupplierInput {
+                workspace_id: ids.ws_a,
+                id: None,
+                name: "Distribuidora Norte".to_string(),
+                phone_code: Some("+34".to_string()),
+                phone: Some("600111222".to_string()),
+                email: None,
+                avg_lead_time_days: Some(2),
+                notes: None,
+            })
+            .unwrap();
+
+        // Assign preferred supplier to item_gloves (current=4 <= min_stock, check below).
+        let gloves_meta = storage
+            .query_catalog_items(ids.ws_a)
+            .unwrap()
+            .into_iter()
+            .find(|it| it.id == ids.item_gloves)
+            .unwrap();
+        storage
+            .enqueue_update_item(EnqueueUpdateItemInput {
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                expected_version: gloves_meta.version,
+                sku: None,
+                barcode: None,
+                name: None,
+                photo_media_id: None,
+                category: None,
+                base_unit: None,
+                pack_size_note: None,
+                min_stock: Some(10),
+                par_level: Some(20),
+                safety_stock_days: None,
+                preferred_supplier_id: Some(sup_op.entity_id),
+                default_location_id: None,
+                asset_status: None,
+                maintenance_notes: None,
+                next_maintenance_date: None,
+                notes: None,
+                status: None,
+                uoms: None,
+            })
+            .unwrap();
+
+        let suggestions = storage.query_restock_suggestions(ids.ws_a).unwrap();
+        let sup_group = suggestions
+            .iter()
+            .find(|g| g.whatsapp_group.supplier_id == Some(sup_op.entity_id))
+            .expect("gloves grouped under offline supplier");
+        assert_eq!(sup_group.items[0].item_id, ids.item_gloves);
+        assert!(sup_group.items[0].suggested_qty > 0);
+
+        let gloves_before = storage
+            .folded_balance_at(ids.ws_a, ids.item_gloves, ids.loc_a1)
+            .unwrap()
+            .folded_qty;
+        let alcohol_before = storage
+            .folded_balance_at(ids.ws_a, ids.item_alcohol, ids.loc_a2)
+            .unwrap()
+            .folded_qty;
+
+        // 1. Draft order (Requested 10 gloves, 5 alcohol) with blind_receiving = true.
+        let draft_op = storage
+            .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id: None,
+                supplier_id: Some(sup_op.entity_id),
+                blind_receiving: Some(true),
+                notes: Some("Pedido urgente".to_string()),
+                status: Some(RestockOrderStatus::Draft),
+                expected_version: None,
+                items: Some(vec![
+                    EnqueueRestockOrderItemInput {
+                        id: None,
+                        item_id: ids.item_gloves,
+                        requested_qty: 10,
+                        destination_location_id: Some(ids.loc_a1),
+                        unit_cost: Some("4.50".to_string()),
+                        currency: Some("EUR".to_string()),
+                        batch_code: None,
+                        expires_at: None,
+                    },
+                    EnqueueRestockOrderItemInput {
+                        id: None,
+                        item_id: ids.item_alcohol,
+                        requested_qty: 5,
+                        destination_location_id: Some(ids.loc_a2),
+                        unit_cost: None,
+                        currency: None,
+                        batch_code: None,
+                        expires_at: None,
+                    },
+                ]),
+            })
+            .unwrap();
+        let order_id = draft_op.entity_id;
+
+        // Cannot receive before Sent!
+        let early_err = storage
+            .enqueue_receive_restock_order(EnqueueReceiveRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+                lines: vec![EnqueueReceiveRestockLineInput {
+                    order_item_id: None,
+                    item_id: Some(ids.item_gloves),
+                    destination_location_id: Some(ids.loc_a1),
+                    counted_qty: 10,
+                    batch_code: None,
+                    expires_at: None,
+                    unit_cost: None,
+                    currency: None,
+                    capture_method: Some(CaptureMethod::Manual),
+                }],
+            })
+            .unwrap_err();
+        assert!(matches!(early_err, StorageError::InvalidInput { .. }));
+
+        // 2. Send order (`draft -> sent`).
+        let send_op = storage
+            .enqueue_send_restock_order(EnqueueSendRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+            })
+            .unwrap();
+        let send_outbox = storage
+            .list_outbox_pending()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.operation_id == send_op.operation_id)
+            .unwrap();
+        assert!(send_outbox.depends_on.contains(&draft_op.operation_id));
+
+        // 3. Blind receive requires batch_code + expires_at for expirable_consumable.
+        let batch_err = storage
+            .enqueue_receive_restock_order(EnqueueReceiveRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+                lines: vec![
+                    EnqueueReceiveRestockLineInput {
+                        order_item_id: None,
+                        item_id: Some(ids.item_gloves),
+                        destination_location_id: Some(ids.loc_a1),
+                        counted_qty: 8, // discrepancy -2 -> optimistic incident only!
+                        batch_code: None,
+                        expires_at: None,
+                        unit_cost: None,
+                        currency: None,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                    EnqueueReceiveRestockLineInput {
+                        order_item_id: None,
+                        item_id: Some(ids.item_alcohol),
+                        destination_location_id: Some(ids.loc_a2),
+                        counted_qty: 5,
+                        batch_code: None,
+                        expires_at: None,
+                        unit_cost: None,
+                        currency: None,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                ],
+            })
+            .unwrap_err();
+        assert!(matches!(
+            batch_err,
+            StorageError::BatchRequiredForPositiveAdjustment { .. }
+        ));
+
+        // 4. Receive cleanly with batch + expiry on alcohol and discrepancy (8 vs 10) on gloves.
+        storage
+            .enqueue_receive_restock_order(EnqueueReceiveRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+                lines: vec![
+                    EnqueueReceiveRestockLineInput {
+                        order_item_id: None,
+                        item_id: Some(ids.item_gloves),
+                        destination_location_id: Some(ids.loc_a1),
+                        counted_qty: 8,
+                        batch_code: None,
+                        expires_at: None,
+                        unit_cost: Some("4.50".to_string()),
+                        currency: Some("EUR".to_string()),
+                        capture_method: Some(CaptureMethod::Barcode),
+                    },
+                    EnqueueReceiveRestockLineInput {
+                        order_item_id: None,
+                        item_id: Some(ids.item_alcohol),
+                        destination_location_id: Some(ids.loc_a2),
+                        counted_qty: 5,
+                        batch_code: Some("LOT-REC-9".to_string()),
+                        expires_at: Some(NaiveDate::from_ymd_opt(2027, 9, 1).unwrap()),
+                        unit_cost: None,
+                        currency: None,
+                        capture_method: Some(CaptureMethod::Manual),
+                    },
+                ],
+            })
+            .unwrap();
+
+        // No duplicate CreateIncident outbox row emitted!
+        let create_incident_count = storage
+            .list_outbox_pending()
+            .unwrap()
+            .into_iter()
+            .filter(|o| o.action == "CreateIncident")
+            .count();
+        assert_eq!(create_incident_count, 0);
+
+        (order_id, gloves_before, alcohol_before)
+    };
+
+    // 5. Reopen SQLite and verify folded balances, order status, new batch, discrepancy incident, and untouched *_view.
+    let reopened = Storage::open(&temp.path).unwrap();
+    assert_eq!(
+        reopened
+            .folded_balance_at(ids.ws_a, ids.item_gloves, ids.loc_a1)
+            .unwrap()
+            .folded_qty,
+        gloves_before + 8
+    );
+    assert_eq!(
+        reopened
+            .folded_balance_at(ids.ws_a, ids.item_alcohol, ids.loc_a2)
+            .unwrap()
+            .folded_qty,
+        alcohol_before + 5
+    );
+
+    let orders = reopened.query_restock_orders(ids.ws_a).unwrap();
+    let rec_order = orders.iter().find(|o| o.order.id == order_id).unwrap();
+    assert_eq!(rec_order.order.status, RestockOrderStatus::Received);
+    assert_eq!(rec_order.items[0].discrepancy_qty, Some(-2));
+
+    let detail = reopened
+        .query_item_detail(ids.ws_a, ids.item_alcohol, today)
+        .unwrap();
+    assert!(detail.batches.iter().any(|b| b.batch_code == "LOT-REC-9" && b.is_pending_sync));
+
+    let incidents = reopened.query_incidents(ids.ws_a).unwrap();
+    assert!(incidents.iter().any(|i| {
+        i.incident_type == IncidentType::QuantityMismatch && i.restock_order_id == Some(order_id)
+    }));
 }

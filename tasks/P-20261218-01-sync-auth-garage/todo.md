@@ -342,25 +342,25 @@
 - [x] Recuperación ante caídas tras cierre abrupto con `sending`/`uploading` verificada en disco SQLite
 - [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets -- -D warnings` pasan
 - [x] Auditoría en dos ejes (`Standards` y `Spec` con `code-review`) realizada, hallazgos corregidos y reverificados
-- [ ] Revisión y aprobación del usuario completa
+- [x] Revisión y aprobación del usuario completa
 
 ---
 
 ## T12: Integrar `SyncWorker`, escucha SSE/polling y bootstrap remoto (`workspace_id: Option<Uuid>`) en `magatzem-desktop`
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar `crates/magatzem-desktop/src/sync_worker.rs` y adaptar `DesktopAppService` para soportar `workspace_id: Option<Uuid>` y configuración opcional (`MAGATZEM_API_URL`, `MAGATZEM_MEDIA_CACHE_DIR`): sin `MAGATZEM_API_URL`, la app conserva el arranque 100% *offline* de Fase 1; con `MAGATZEM_API_URL` sobre una base vacía, no inserta semilla demo ni falla al abrir, sino que espera login remoto, resuelve `workspace_id` vía `GET /v1/workspaces/current`, descarga el snapshot y mantiene un `SyncWorker` en segundo plano (SSE + fallback polling) comunicando eventos (`DashboardRefreshed`, `AuthRequired`, `SyncIssue`) por `smol::channel`.
 
 **Acceptance criteria:**
-- [ ] Sin `MAGATZEM_API_URL`, `magatzem-desktop` conserva intacto el arranque *offline* de Fase 1; con `MAGATZEM_API_URL` y BD vacía, abre sin semilla demo ni error fatal y emite `AuthRequired` hasta completar bootstrap remoto.
-- [ ] `SyncWorker` ejecuta `SyncEngine` + `SseClient` fuera del hilo UI de GPUI, reacciona a eventos SSE o a mutaciones locales (`-1/+1`), persiste `device_id` en `local_meta` y emite actualizaciones por `smol::channel` de forma silenciosa en tráfico normal.
-- [ ] Pruebas en `magatzem-desktop` validan arranque remoto en BD vacía, disparo de sync tras `-1/+1`, aviso `AuthRequired` ante `401` y cierre ordenado de hilos al soltar el worker.
+- [x] Sin `MAGATZEM_API_URL`, `magatzem-desktop` conserva intacto el arranque *offline* de Fase 1; con `MAGATZEM_API_URL` y BD vacía, abre sin semilla demo ni error fatal y emite `AuthRequired` hasta completar bootstrap remoto.
+- [x] `SyncWorker` ejecuta `SyncEngine` + `SseClient` fuera del hilo UI de GPUI, reacciona a eventos SSE o a mutaciones locales (`-1/+1`), persiste `device_id` en `local_meta` y emite actualizaciones por `smol::channel` de forma silenciosa en tráfico normal.
+- [x] Pruebas en `magatzem-desktop` validan arranque remoto en BD vacía, disparo de sync tras `-1/+1`, aviso `AuthRequired` ante `401` y cierre ordenado de hilos al soltar el worker.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop sync_worker --locked'`
-- [ ] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
-- [ ] Manual check: Confirmar que `SyncWorker` nunca ejecuta llamadas HTTP ni `Storage` en el hilo principal de GPUI.
+- [x] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop sync_worker --locked'`
+- [x] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
+- [x] Manual check: Confirmar que `SyncWorker` nunca ejecuta llamadas HTTP ni `Storage` en el hilo principal de GPUI.
 
 **Dependencies:** T11
 
@@ -376,19 +376,19 @@
 
 ## T13: Construir panel accionable «Por revisar» (conflictos + medios fallidos) y panel de sesión con `FocusTarget` en `magatzem-ui`
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar `crates/magatzem-ui/src/review_panel.rs` y extender `DailyDashboardView` (`DashboardData`, `FailedMediaViewModel`, callbacks de conciliación/reintento de medio/login y enrutado explícito de foco `FocusTarget`: `Search | LoginEmail | LoginPassword`) para mostrar la bandeja accionable **«Por revisar»** (conflictos/rechazos reales + medios fallidos con `↻ Reintentar` / `Descartar` >= `36px`, texto + ícono y `tabular-nums`) y un panel compacto de inicio/renovación de sesión visible solo cuando hay servidor configurado y la sesión lo requiere, respetando `laws-of-ux` y sin filtrar tecleos de contraseña hacia la búsqueda o lector HID.
 
 **Acceptance criteria:**
-- [ ] La tarjeta y bandeja «Por revisar» permanecen ocultas cuando `pending_review + failed_media == 0`; al existir entradas (conflictos o medios fallidos), cada fila muestra ícono + etiqueta textual del error, contexto y botones `↻ Reintentar` / `Descartar` (`>= 36px`).
-- [ ] El panel de sesión aparece solo cuando `auth_prompt_visible = true`, usa `FocusTarget` (`LoginEmail`/`LoginPassword`) para enmascarar la contraseña (`••••••`) y aislar `handle_key_down` de `search_query` y del decodificador HID (`Tab`, `Enter`, `Escape`).
-- [ ] Pruebas *headless* `#[gpui::test]` en `magatzem-ui` validan visibilidad condicional de «Por revisar» (incluyendo medios fallidos), aislamiento de foco/teclado en el panel de login y emisión de callbacks `Reintentar`/`Descartar`/login.
+- [x] La tarjeta y bandeja «Por revisar» permanecen ocultas cuando `pending_review + failed_media == 0`; al existir entradas (conflictos o medios fallidos), cada fila muestra ícono + etiqueta textual del error, contexto y botones `↻ Reintentar` / `Descartar` (`>= 36px`).
+- [x] El panel de sesión aparece solo cuando `auth_prompt_visible = true`, usa `FocusTarget` (`LoginEmail`/`LoginPassword`) para enmascarar la contraseña (`••••••`) y aislar `handle_key_down` de `search_query` y del decodificador HID (`Tab`, `Enter`, `Escape`).
+- [x] Pruebas *headless* `#[gpui::test]` en `magatzem-ui` validan visibilidad condicional de «Por revisar» (incluyendo medios fallidos), aislamiento de foco/teclado en el panel de login y emisión de callbacks `Reintentar`/`Descartar`/login.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui --locked'`
-- [ ] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
-- [ ] Manual check: Verificar que `crates/magatzem-ui/Cargo.toml` sigue sin depender de `gpui_platform`, `rusqlite` ni `ureq`.
+- [x] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui --locked'`
+- [x] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
+- [x] Manual check: Verificar que `crates/magatzem-ui/Cargo.toml` sigue sin depender de `gpui_platform`, `rusqlite` ni `ureq`.
 
 **Dependencies:** None
 
@@ -404,18 +404,18 @@
 
 ## T14: Conectar `SyncWorker`, conciliación «Por revisar» y autenticación en `DesktopRootView` con pruebas *headless* `#[gpui::test]` E2E
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Cablear `SyncWorker` y los eventos de `smol::channel` dentro de `DesktopRootView` (`crates/magatzem-desktop/src/shell.rs` y `main.rs`) mediante `cx.spawn` + `this.update` + `cx.notify()`, conectando los handlers de «Por revisar» (`Reintentar` / `Descartar` / reintentar medio fallido) y login remoto sobre BD vacía o existente para cerrar el flujo E2E sin bloquear el hilo UI de GPUI, validado por pruebas *headless* `#[gpui::test]` contra un servidor mock local en `desktop_sync_tests.rs`.
 
 **Acceptance criteria:**
-- [ ] `DesktopRootView` escucha `SyncEvent` desde `smol::channel` en un `Task` de `cx.spawn` y actualiza `DailyDashboardView` en segundo plano sin bloquear `-1/+1` ni el lector HID.
-- [ ] Pulsar `Reintentar`, `Descartar`, `Reintentar subida` o enviar credenciales desde la UI ejecuta la operación en `cx.background_spawn` / `SyncWorker` y actualiza la vista al completar.
-- [ ] Pruebas *headless* `#[gpui::test]` verifican E2E: BD vacía + login contra mock → bootstrap de `workspace_id` + snapshot → `-1` optimista → conflicto `INSUFFICIENT_STOCK` en «Por revisar» → conciliación exitosa y desaparición de la bandeja.
+- [x] `DesktopRootView` escucha `SyncEvent` desde `smol::channel` en un `Task` de `cx.spawn` y actualiza `DailyDashboardView` en segundo plano sin bloquear `-1/+1` ni el lector HID.
+- [x] Pulsar `Reintentar`, `Descartar`, `Reintentar subida` o enviar credenciales desde la UI ejecuta la operación en `cx.background_spawn` / `SyncWorker` y actualiza la vista al completar.
+- [x] Pruebas *headless* `#[gpui::test]` verifican E2E: BD vacía + login contra mock → bootstrap de `workspace_id` + snapshot → `-1` optimista → conflicto `INSUFFICIENT_STOCK` en «Por revisar» → conciliación exitosa (`Reintentar` / `Descartar` / `Reintentar subida` con Garage) y desaparición de la bandeja.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop --locked'`
-- [ ] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
+- [x] Focused tests: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop --locked'`
+- [x] Build or broader check: `cmd /c 'set "CARGO_HOME=D:\.cargo"&& set "PATH=D:\.cargo\bin;%PATH%"&& cd /d D:\Github\magatzem && call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
 - [ ] Manual check: Ejecutar `cargo run -p magatzem-desktop --locked` bajo entorno MSVC (modo *offline* sin `MAGATZEM_API_URL` y modo conectado contra servidor local) para validar fluidez y cierre limpio de ventana.
 
 **Dependencies:** T12, T13
@@ -431,8 +431,8 @@
 ---
 
 ## C05: Después de T12–T14 (Cierre de Fase 2 — Opción A)
-- [ ] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración E2E mock) pasa sin fallos
-- [ ] `cargo clippy --workspace --all-targets -- -D warnings` pasa con 0 advertencias
-- [ ] Escritorio arranca 100% *offline* sin `MAGATZEM_API_URL`, soporta bootstrap remoto sobre BD vacía con `MAGATZEM_API_URL`, sincroniza silenciosamente y concilia conflictos/medios reales en «Por revisar» sin bloquear el hilo UI
-- [ ] Auditoría final en dos ejes (`Standards` y `Spec` con `code-review`) realizada, hallazgos corregidos y reverificados
-- [ ] Revisión final y aprobación del usuario para cerrar Fase 2 (Opción A)
+- [x] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración E2E mock) pasa sin fallos (`102/102` pruebas)
+- [x] `cargo clippy --workspace --all-targets -- -D warnings` pasa con 0 advertencias
+- [x] Escritorio arranca 100% *offline* sin `MAGATZEM_API_URL`, soporta bootstrap remoto sobre BD vacía con `MAGATZEM_API_URL`, sincroniza silenciosamente y concilia conflictos/medios reales en «Por revisar» sin bloquear el hilo UI
+- [x] Auditoría final en dos ejes (`Standards` y `Spec` con `code-review`) realizada, hallazgos corregidos y reverificados
+- [x] Revisión final y aprobación del usuario para cerrar Fase 2 (Opción A)

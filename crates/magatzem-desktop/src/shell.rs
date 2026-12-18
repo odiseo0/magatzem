@@ -5,27 +5,108 @@ use std::time::Instant;
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ParentElement, Render, Styled, Task, Window, div,
+    ParentElement, Render, SharedString, Styled, Task, Window, div,
 };
-use magatzem_storage::StorageResult;
-use magatzem_ui::{DailyDashboardView, DashboardData, HardwareBridge, QuickAdjustRequest};
+use magatzem_core::WorkspaceRole;
+use magatzem_storage::{MediaPurpose, StorageResult};
+use magatzem_sync::{KeyringSessionStore, SessionStore};
+use magatzem_ui::{
+    AbcClassificationVm, AbcSkuRowVm, AnalyticsData, AnalyticsView, AppSection, BatchIntakeRequest,
+    CatalogData, CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest,
+    CatalogView, ConflictDiscardRequest, CreateIncidentRequest, CreateTokenRequest,
+    CreatedIntegrationTokenVm, CycleCountBatchIntakeTarget, CycleCountData, CycleCountView,
+    DailyDashboardView, DashboardData, HardwareBridge, IncidentsData, IncidentsView,
+    IntegrationTokenVm, ItemDetailData, ItemDetailView, QuarantineBatchRequest, QuickAdjustRequest,
+    ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
+    ReplenishmentRecommendationVm, ResolveIncidentRequest, RestockData, RestockView,
+    RfidTagVm, SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest,
+    StarterTemplateProfileVm, SubmitCycleCountRequest, TransferOutRequest,
+    UpdateMemberPermsRequest, WarehousePalette, WeeklyKpisVm, WorkspaceAdminData,
+    WorkspaceAdminView, WorkspaceMemberVm, render_navigation_bar,
+};
 
-use crate::app_service::{DesktopAppService, format_storage_error, local_civil_date};
+/// File picker callback invoked when attaching a local photo (defaults to `gpui::App::prompt_for_paths`).
+pub type PhotoPickerHandler =
+    Arc<dyn Fn(&mut App) -> Task<Result<Option<PathBuf>, String>> + Send + Sync>;
+
+fn default_photo_picker() -> PhotoPickerHandler {
+    Arc::new(|cx| {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Seleccionar fotografía".into()),
+        });
+        cx.spawn(async move |_cx| match rx.await {
+            Ok(Ok(Some(mut paths))) => Ok(paths.drain(..).next()),
+            Ok(Ok(None)) => Ok(None),
+            Ok(Err(err)) => Err(format!("No se pudo abrir el selector de archivos: {err}")),
+            Err(_) => Ok(None),
+        })
+    })
+}
+
+/// Browser opener callback invoked when launching goauthentik OIDC PKCE authorization.
+///
+/// Defaults to [`gpui::App::open_url`](https://docs.rs/gpui/0.3.0/gpui/struct.App.html#method.open_url)
+/// and is injectable in headless `#[gpui::test]` runs.
+pub type UrlOpenHandler = Arc<dyn Fn(&str, &mut App) + Send + Sync>;
+
+fn default_url_opener() -> UrlOpenHandler {
+    Arc::new(|url, cx| cx.open_url(url))
+}
+use uuid::Uuid;
+
+use crate::app_service::{
+    DesktopAppService, DesktopSyncConfig, format_storage_error, local_civil_date,
+};
 use crate::hardware::DesktopHardwareBridge;
+use crate::sync_worker::{SyncUiEvent, SyncWorkerHandle, format_sync_error_es};
 
-/// Root desktop view coordinating `DailyDashboardView` with off-UI-thread SQLite tasks.
+/// Root desktop view coordinating `DailyDashboardView` with off-UI-thread SQLite and HTTPS sync tasks.
 ///
 /// Sources:
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.Context.html#method.spawn
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.AsyncApp.html#method.background_spawn
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.WeakEntity.html#method.update
 /// - https://docs.rs/gpui/0.3.0/gpui/trait.Focusable.html
+/// - https://docs.rs/gpui/0.3.0/gpui/struct.App.html#method.open_url
 pub struct DesktopRootView {
+    active_section: AppSection,
+    active_item_id: Option<Uuid>,
     dashboard: Entity<DailyDashboardView>,
+    catalog: Entity<CatalogView>,
+    item_detail: Entity<ItemDetailView>,
+    cycle_count: Entity<CycleCountView>,
+    incidents: Entity<IncidentsView>,
+    restock: Entity<RestockView>,
+    receiving: Entity<ReceivingView>,
+    analytics: Entity<AnalyticsView>,
+    workspace_admin: Entity<WorkspaceAdminView>,
     service: Option<DesktopAppService>,
     pending_adjustments: VecDeque<QuickAdjustRequest>,
     init_task: Option<Task<()>>,
     worker_task: Option<Task<()>>,
+    catalog_task: Option<Task<()>>,
+    detail_task: Option<Task<()>>,
+    cycle_count_task: Option<Task<()>>,
+    incidents_task: Option<Task<()>>,
+    restock_task: Option<Task<()>>,
+    receiving_task: Option<Task<()>>,
+    analytics_task: Option<Task<()>>,
+    admin_task: Option<Task<()>>,
+    photo_task: Option<Task<()>>,
+    sync_worker: Option<SyncWorkerHandle>,
+    sync_events_task: Option<Task<()>>,
+    url_opener: UrlOpenHandler,
+    photo_picker: PhotoPickerHandler,
+}
+
+struct RemoteBootstrapState {
+    service: DesktopAppService,
+    data: DashboardData,
+    worker: SyncWorkerHandle,
+    event_rx: smol::channel::Receiver<SyncUiEvent>,
 }
 
 impl DesktopRootView {
@@ -57,6 +138,97 @@ impl DesktopRootView {
         })
     }
 
+    /// Starts desktop either 100% offline (`sync_config = None`) or connected to `magatzem-api`
+    /// (`sync_config = Some(...)`) using OS keyring credentials without blocking the GPUI UI thread.
+    pub fn from_desktop_config(
+        db_path: PathBuf,
+        sync_config: Option<DesktopSyncConfig>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        match sync_config {
+            None => Self::from_desktop_db_path(db_path, window, cx),
+            Some(cfg) => Self::from_remote_config(
+                db_path,
+                cfg,
+                Arc::new(KeyringSessionStore::default_desktop()),
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// Starts desktop in remote server-backed mode (`workspace_id: Option<Uuid>`, no demo seed)
+    /// spawning [`SyncWorkerHandle`] and subscribing to its `smol::channel` on GPUI's executor.
+    pub fn from_remote_config(
+        db_path: PathBuf,
+        sync_config: DesktopSyncConfig,
+        session_store: Arc<dyn SessionStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::from_remote_config_with_url_opener(
+            db_path,
+            sync_config,
+            session_store,
+            default_url_opener(),
+            window,
+            cx,
+        )
+    }
+
+    /// Variant of [`Self::from_remote_config`] accepting a custom [`UrlOpenHandler`] (for tests).
+    pub fn from_remote_config_with_url_opener(
+        db_path: PathBuf,
+        sync_config: DesktopSyncConfig,
+        session_store: Arc<dyn SessionStore>,
+        url_opener: UrlOpenHandler,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut root = Self::new_unloaded_with_url_opener(url_opener, window, cx);
+        let date = local_civil_date();
+        root.init_task = Some(cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    let service = DesktopAppService::open_for_remote(&db_path)
+                        .map_err(|err| format_storage_error(&err))?;
+                    let data = service
+                        .load_dashboard_or_empty(date)
+                        .map_err(|err| format_storage_error(&err))?;
+                    let (worker, event_rx) = SyncWorkerHandle::spawn(
+                        service.storage_handle(),
+                        sync_config,
+                        session_store,
+                    )
+                    .map_err(|err| format_sync_error_es(&err))?;
+                    Ok::<RemoteBootstrapState, String>(RemoteBootstrapState {
+                        service,
+                        data,
+                        worker,
+                        event_rx,
+                    })
+                })
+                .await;
+            let _ = this.update(cx, |root, cx| root.finish_remote_load(result, cx));
+        }));
+        root
+    }
+
+    /// Renders an immediate fatal configuration error banner without accessing disk or network.
+    pub fn with_fatal_error(
+        message: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = Self::new_unloaded(window, cx);
+        let msg: SharedString = message.into();
+        root.dashboard.update(cx, |view, cx| {
+            view.set_fatal_error(Some(msg), cx);
+        });
+        root
+    }
+
     /// Mounts the dashboard backed by an already opened `DesktopAppService`, loading data off the UI thread.
     pub fn with_service(
         service: DesktopAppService,
@@ -76,6 +248,211 @@ impl DesktopRootView {
         &self.dashboard
     }
 
+    /// Returns a handle to the mounted `CatalogView`.
+    #[must_use]
+    pub fn catalog(&self) -> &Entity<CatalogView> {
+        &self.catalog
+    }
+
+    /// Returns a handle to the mounted `ItemDetailView`.
+    #[must_use]
+    pub fn item_detail(&self) -> &Entity<ItemDetailView> {
+        &self.item_detail
+    }
+
+    /// Returns a handle to the mounted `CycleCountView`.
+    #[must_use]
+    pub fn cycle_count(&self) -> &Entity<CycleCountView> {
+        &self.cycle_count
+    }
+
+    /// Returns a handle to the mounted `IncidentsView`.
+    #[must_use]
+    pub fn incidents(&self) -> &Entity<IncidentsView> {
+        &self.incidents
+    }
+
+    /// Returns a handle to the mounted `RestockView`.
+    #[must_use]
+    pub fn restock(&self) -> &Entity<RestockView> {
+        &self.restock
+    }
+
+    /// Returns a handle to the mounted `ReceivingView`.
+    #[must_use]
+    pub fn receiving(&self) -> &Entity<ReceivingView> {
+        &self.receiving
+    }
+
+    /// Returns a handle to the mounted `AnalyticsView`.
+    #[must_use]
+    pub fn analytics(&self) -> &Entity<AnalyticsView> {
+        &self.analytics
+    }
+
+    /// Returns a handle to the mounted `WorkspaceAdminView`.
+    #[must_use]
+    pub fn workspace_admin(&self) -> &Entity<WorkspaceAdminView> {
+        &self.workspace_admin
+    }
+
+    /// Returns the currently active workspace navigation section.
+    #[must_use]
+    pub const fn active_section(&self) -> AppSection {
+        self.active_section
+    }
+
+    /// Replaces the platform photo picker (used by headless `#[gpui::test]` suites).
+    pub fn set_photo_picker(&mut self, picker: PhotoPickerHandler) {
+        self.photo_picker = picker;
+    }
+
+    /// Switches the active section and focuses + refreshes the target view off the UI thread.
+    pub fn open_section(
+        &mut self,
+        section: AppSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = match section {
+            AppSection::Review => AppSection::Dashboard,
+            other => other,
+        };
+        if normalized != AppSection::Dashboard {
+            let dash = self.dashboard.read(cx).data();
+            if !normalized.is_accessible(dash.role, dash.permissions, dash.pending_review.len()) {
+                return;
+            }
+        }
+        self.active_section = normalized;
+        match normalized {
+            AppSection::Catalog => {
+                let fh = self.catalog.focus_handle(cx);
+                window.focus(&fh, cx);
+                self.reload_catalog(cx);
+            }
+            AppSection::ItemDetail => {
+                let fh = self.item_detail.focus_handle(cx);
+                window.focus(&fh, cx);
+                if let Some(item_id) = self.active_item_id {
+                    self.reload_item_detail(item_id, None, cx);
+                }
+            }
+            AppSection::CycleCount => {
+                let fh = self.cycle_count.focus_handle(cx);
+                window.focus(&fh, cx);
+                let loc = self.cycle_count.read(cx).data().selected_location_id;
+                self.reload_cycle_count(loc, cx);
+            }
+            AppSection::Incidents => {
+                let fh = self.incidents.focus_handle(cx);
+                window.focus(&fh, cx);
+                self.reload_incidents(cx);
+            }
+            AppSection::Restock => {
+                let fh = self.restock.focus_handle(cx);
+                window.focus(&fh, cx);
+                self.reload_restock(cx);
+            }
+            AppSection::Receiving => {
+                let fh = self.receiving.focus_handle(cx);
+                window.focus(&fh, cx);
+                let sel = self.receiving.read(cx).data().selected_order_id;
+                self.reload_receiving(sel, cx);
+            }
+            AppSection::Analytics => {
+                let fh = self.analytics.focus_handle(cx);
+                window.focus(&fh, cx);
+                let dash = self.dashboard.read(cx).data();
+                let perms = dash.permissions;
+                let online = self.sync_worker.is_some();
+                let window_days = self.analytics.read(cx).data().window_days;
+                self.analytics.update(cx, |view, cx| {
+                    view.set_shell_context(perms, online, cx);
+                    if online && perms.can_read_analytics() {
+                        view.set_loading(true, cx);
+                    }
+                });
+                if online && perms.can_read_analytics()
+                    && let Some(worker) = &self.sync_worker
+                {
+                    worker.load_analytics(Some(window_days));
+                }
+            }
+            AppSection::Admin => {
+                let fh = self.workspace_admin.focus_handle(cx);
+                window.focus(&fh, cx);
+                let dash = self.dashboard.read(cx).data();
+                let role = dash.role;
+                let perms = dash.permissions;
+                let online = self.sync_worker.is_some();
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_shell_context(role, perms, online, cx);
+                });
+                self.reload_workspace_admin(cx);
+                if online && role == WorkspaceRole::Owner
+                    && let Some(worker) = &self.sync_worker
+                {
+                    worker.load_workspace_members();
+                    worker.load_integration_tokens();
+                }
+            }
+            _ => {
+                let fh = self.dashboard.focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switches to `ReceivingView` focused on `order_id`.
+    pub fn open_receiving_order(
+        &mut self,
+        order_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.dashboard.read(cx).data().permissions.can_use() {
+            return;
+        }
+        self.active_section = AppSection::Receiving;
+        let fh = self.receiving.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.reload_receiving(Some(order_id), cx);
+        cx.notify();
+    }
+
+    /// Opens the Item Detail view (`Ficha`) for `item_id`, loading folded data off the UI thread
+    /// and requesting cached Garage media download when an uncached `photo_media_id` exists.
+    pub fn open_item_detail(
+        &mut self,
+        item_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_item_id = Some(item_id);
+        self.active_section = AppSection::ItemDetail;
+        let fh = self.item_detail.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.reload_item_detail(item_id, None, cx);
+        cx.notify();
+    }
+
+    /// Opens `ItemDetailView` pre-populated with «Ingresar lote con vencimiento» from Cycle Count.
+    pub fn open_batch_intake_from_cycle_count(
+        &mut self,
+        target: CycleCountBatchIntakeTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_item_id = Some(target.item_id);
+        self.active_section = AppSection::ItemDetail;
+        let fh = self.item_detail.focus_handle(cx);
+        window.focus(&fh, cx);
+        self.reload_item_detail(target.item_id, Some(target), cx);
+        cx.notify();
+    }
+
     fn init_with_loader(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -90,32 +467,371 @@ impl DesktopRootView {
     }
 
     fn new_unloaded(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_unloaded_with_url_opener(default_url_opener(), window, cx)
+    }
+
+    fn new_unloaded_with_url_opener(
+        url_opener: UrlOpenHandler,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
-        let root_weak = cx.weak_entity();
+        let root_adjust = cx.weak_entity();
+        let root_retry_op = cx.weak_entity();
+        let root_discard_op = cx.weak_entity();
+        let root_retry_media = cx.weak_entity();
+        let root_auth_start = cx.weak_entity();
+        let root_auth_cancel = cx.weak_entity();
+        let root_ws_select = cx.weak_entity();
+        let root_dash_open = cx.weak_entity();
 
         let dashboard = cx.new(|cx| {
             let mut view = DailyDashboardView::new(DashboardData::default(), cx)
                 .with_on_adjust(Arc::new(move |req, _window, cx| {
-                    let _ = root_weak.update(cx, |root, cx| {
+                    let _ = root_adjust.update(cx, |root, cx| {
                         root.enqueue_adjust(req, cx);
                     });
                 }))
                 .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
                     handle_hid_key_event(&hid_bridge, event)
+                }))
+                .with_on_retry_conflict(Arc::new(move |op_id: Uuid, _window, cx| {
+                    let _ = root_retry_op.update(cx, |root, cx| {
+                        root.dispatch_retry_conflict(op_id, cx);
+                    });
+                }))
+                .with_on_discard_conflict(Arc::new(
+                    move |req: ConflictDiscardRequest, _window, cx| {
+                        let _ = root_discard_op.update(cx, |root, cx| {
+                            root.dispatch_discard_conflict(req, cx);
+                        });
+                    },
+                ))
+                .with_on_retry_failed_media(Arc::new(move |media_id: Uuid, _window, cx| {
+                    let _ = root_retry_media.update(cx, |root, cx| {
+                        root.dispatch_retry_failed_media(media_id, cx);
+                    });
+                }))
+                .with_on_auth_start(Arc::new(move |_window, cx| {
+                    let _ = root_auth_start.update(cx, |root, cx| {
+                        root.dispatch_start_auth(cx);
+                    });
+                }))
+                .with_on_auth_cancel(Arc::new(move |_window, cx| {
+                    let _ = root_auth_cancel.update(cx, |root, cx| {
+                        root.dispatch_cancel_auth(cx);
+                    });
+                }))
+                .with_on_workspace_select(Arc::new(move |ws_id: Uuid, _window, cx| {
+                    let _ = root_ws_select.update(cx, |root, cx| {
+                        root.dispatch_select_workspace(ws_id, cx);
+                    });
+                }))
+                .with_on_open_item(Arc::new(move |item_id: Uuid, window, cx| {
+                    let _ = root_dash_open.update(cx, |root, cx| {
+                        root.open_item_detail(item_id, window, cx);
+                    });
                 }));
             view.set_loading(true, cx);
             view
+        });
+
+        let root_cat_item = cx.weak_entity();
+        let root_cat_loc = cx.weak_entity();
+        let root_cat_sup = cx.weak_entity();
+        let root_cat_photo = cx.weak_entity();
+        let root_cat_open = cx.weak_entity();
+        let catalog = cx.new(|cx| {
+            CatalogView::new(CatalogData::default(), cx)
+                .with_on_save_item(Arc::new(move |req, _window, cx| {
+                    let _ = root_cat_item.update(cx, |root, cx| {
+                        root.save_catalog_item(req, cx);
+                    });
+                }))
+                .with_on_save_location(Arc::new(move |req, _window, cx| {
+                    let _ = root_cat_loc.update(cx, |root, cx| {
+                        root.save_catalog_location(req, cx);
+                    });
+                }))
+                .with_on_save_supplier(Arc::new(move |req, _window, cx| {
+                    let _ = root_cat_sup.update(cx, |root, cx| {
+                        root.save_catalog_supplier(req, cx);
+                    });
+                }))
+                .with_on_pick_photo(Arc::new(move |_window, cx| {
+                    let _ = root_cat_photo.update(cx, |root, cx| {
+                        root.pick_local_photo_for(MediaPurpose::ItemPhoto, cx);
+                    });
+                }))
+                .with_on_open_item(Arc::new(move |item_id, window, cx| {
+                    let _ = root_cat_open.update(cx, |root, cx| {
+                        root.open_item_detail(item_id, window, cx);
+                    });
+                }))
+        });
+
+        let root_det_transfer = cx.weak_entity();
+        let root_det_intake = cx.weak_entity();
+        let root_det_quarantine = cx.weak_entity();
+        let root_det_release = cx.weak_entity();
+        let root_det_back = cx.weak_entity();
+        let root_det_fetch = cx.weak_entity();
+        let item_detail = cx.new(|cx| {
+            ItemDetailView::new(None, cx)
+                .with_on_transfer(Arc::new(move |req, _window, cx| {
+                    let _ = root_det_transfer.update(cx, |root, cx| {
+                        root.apply_transfer_out(req, cx);
+                    });
+                }))
+                .with_on_batch_intake(Arc::new(move |req, _window, cx| {
+                    let _ = root_det_intake.update(cx, |root, cx| {
+                        root.apply_batch_intake(req, cx);
+                    });
+                }))
+                .with_on_quarantine_batch(Arc::new(move |req, _window, cx| {
+                    let _ = root_det_quarantine.update(cx, |root, cx| {
+                        root.quarantine_batch(req, cx);
+                    });
+                }))
+                .with_on_release_batch(Arc::new(move |req, _window, cx| {
+                    let _ = root_det_release.update(cx, |root, cx| {
+                        root.release_batch(req, cx);
+                    });
+                }))
+                .with_on_back(Arc::new(move |window, cx| {
+                    let _ = root_det_back.update(cx, |root, cx| {
+                        root.open_section(AppSection::Dashboard, window, cx);
+                    });
+                }))
+                .with_on_fetch_photo(Arc::new(move |media_id, _window, cx| {
+                    let _ = root_det_fetch.update(cx, |root, _cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.ensure_cached_media(media_id, MediaPurpose::ItemPhoto, None);
+                        }
+                    });
+                }))
+        });
+
+        let root_cc_loc = cx.weak_entity();
+        let root_cc_submit = cx.weak_entity();
+        let root_cc_intake = cx.weak_entity();
+        let cc_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
+        let cycle_count = cx.new(|cx| {
+            CycleCountView::new(CycleCountData::default(), cx)
+                .with_on_select_location(Arc::new(move |loc_id, _window, cx| {
+                    let _ = root_cc_loc.update(cx, |root, cx| {
+                        root.reload_cycle_count(Some(loc_id), cx);
+                    });
+                }))
+                .with_on_submit(Arc::new(move |req, _window, cx| {
+                    let _ = root_cc_submit.update(cx, |root, cx| {
+                        root.submit_cycle_count(req, cx);
+                    });
+                }))
+                .with_on_open_batch_intake(Arc::new(move |target, window, cx| {
+                    let _ = root_cc_intake.update(cx, |root, cx| {
+                        root.open_batch_intake_from_cycle_count(target, window, cx);
+                    });
+                }))
+                .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
+                    handle_hid_key_event(&cc_hid_bridge, event)
+                }))
+        });
+
+        let root_inc_create = cx.weak_entity();
+        let root_inc_resolve = cx.weak_entity();
+        let root_inc_photo = cx.weak_entity();
+        let incidents = cx.new(|cx| {
+            IncidentsView::new(IncidentsData::default(), cx)
+                .with_on_create(Arc::new(move |req, _window, cx| {
+                    let _ = root_inc_create.update(cx, |root, cx| {
+                        root.create_incident(req, cx);
+                    });
+                }))
+                .with_on_resolve(Arc::new(move |req, _window, cx| {
+                    let _ = root_inc_resolve.update(cx, |root, cx| {
+                        root.resolve_incident(req, cx);
+                    });
+                }))
+                .with_on_pick_photo(Arc::new(move |_window, cx| {
+                    let _ = root_inc_photo.update(cx, |root, cx| {
+                        root.pick_local_photo_for(MediaPurpose::IncidentPhoto, cx);
+                    });
+                }))
+        });
+
+        let root_rst_save = cx.weak_entity();
+        let root_rst_send = cx.weak_entity();
+        let root_rst_recv = cx.weak_entity();
+        let restock = cx.new(|cx| {
+            RestockView::new(RestockData::default(), cx)
+                .with_on_save_order(Arc::new(move |req, _window, cx| {
+                    let _ = root_rst_save.update(cx, |root, cx| {
+                        root.save_restock_order(req, cx);
+                    });
+                }))
+                .with_on_send_order(Arc::new(move |req, _window, cx| {
+                    let _ = root_rst_send.update(cx, |root, cx| {
+                        root.send_restock_order(req, cx);
+                    });
+                }))
+                .with_on_open_receiving(Arc::new(move |order_id, window, cx| {
+                    let _ = root_rst_recv.update(cx, |root, cx| {
+                        root.open_receiving_order(order_id, window, cx);
+                    });
+                }))
+        });
+
+        let root_rcv_submit = cx.weak_entity();
+        let rcv_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
+        let receiving = cx.new(|cx| {
+            ReceivingView::new(ReceivingData::default(), cx)
+                .with_on_submit_receive(Arc::new(move |req, _window, cx| {
+                    let _ = root_rcv_submit.update(cx, |root, cx| {
+                        root.receive_restock_order(req, cx);
+                    });
+                }))
+                .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
+                    handle_hid_key_event(&rcv_hid_bridge, event)
+                }))
+        });
+
+        let root_ana_refresh = cx.weak_entity();
+        let root_ana_tpl = cx.weak_entity();
+        let analytics = cx.new(|cx| {
+            AnalyticsView::new(AnalyticsData::default(), cx)
+                .with_on_refresh(Arc::new(move |window_days, _window, cx| {
+                    let _ = root_ana_refresh.update(cx, |root, cx| {
+                        root.request_online_analytics(window_days, cx);
+                    });
+                }))
+                .with_on_apply_template(Arc::new(move |profile, _window, cx| {
+                    let _ = root_ana_tpl.update(cx, |root, cx| {
+                        root.apply_starter_template(profile, cx);
+                    });
+                }))
+        });
+
+        let root_adm_members = cx.weak_entity();
+        let root_adm_perms = cx.weak_entity();
+        let root_adm_tokens = cx.weak_entity();
+        let root_adm_create_tok = cx.weak_entity();
+        let root_adm_revoke_tok = cx.weak_entity();
+        let root_adm_save_rfid = cx.weak_entity();
+        let root_adm_lookup_epc = cx.weak_entity();
+        let workspace_admin = cx.new(|cx| {
+            WorkspaceAdminView::new(WorkspaceAdminData::default(), cx)
+                .with_on_load_members(Arc::new(move |_window, cx| {
+                    let _ = root_adm_members.update(cx, |root, cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.load_workspace_members();
+                        } else {
+                            root.workspace_admin.update(cx, |v, cx| {
+                                v.set_online_error(
+                                    Some("Sin conexión con el servidor.".to_string()),
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                }))
+                .with_on_update_member_perms(Arc::new(
+                    move |req: UpdateMemberPermsRequest, _window, cx| {
+                        let _ = root_adm_perms.update(cx, |root, _cx| {
+                            if let Some(worker) = &root.sync_worker {
+                                worker.update_member_permissions(
+                                    req.user_id,
+                                    req.permissions.inventory_read,
+                                    req.permissions.inventory_use,
+                                    req.permissions.inventory_manage,
+                                    req.permissions.analytics_read,
+                                    Some(req.expected_version),
+                                );
+                            }
+                        });
+                    },
+                ))
+                .with_on_load_tokens(Arc::new(move |_window, cx| {
+                    let _ = root_adm_tokens.update(cx, |root, cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.load_integration_tokens();
+                        } else {
+                            root.workspace_admin.update(cx, |v, cx| {
+                                v.set_online_error(
+                                    Some("Sin conexión con el servidor.".to_string()),
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                }))
+                .with_on_create_token(Arc::new(move |req: CreateTokenRequest, _window, cx| {
+                    let _ = root_adm_create_tok.update(cx, |root, _cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.create_integration_token(req.name, req.scopes, None);
+                        }
+                    });
+                }))
+                .with_on_revoke_token(Arc::new(move |token_id, _window, cx| {
+                    let _ = root_adm_revoke_tok.update(cx, |root, _cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.revoke_integration_token(token_id);
+                        }
+                    });
+                }))
+                .with_on_save_rfid_tag(Arc::new(move |req: SaveRfidTagRequest, _window, cx| {
+                    let _ = root_adm_save_rfid.update(cx, |root, cx| {
+                        root.save_rfid_tag(req, cx);
+                    });
+                }))
+                .with_on_lookup_epc(Arc::new(move |epc: String, _window, cx| {
+                    let _ = root_adm_lookup_epc.update(cx, |root, cx| {
+                        if let Some(worker) = &root.sync_worker {
+                            worker.lookup_rfid_by_epc(epc);
+                        } else {
+                            root.workspace_admin.update(cx, |v, cx| {
+                                v.set_epc_lookup_result(
+                                    Err("Sin conexión con el servidor.".to_string()),
+                                    cx,
+                                );
+                            });
+                        }
+                    });
+                }))
         });
 
         let focus_handle = dashboard.focus_handle(cx);
         window.focus(&focus_handle, cx);
 
         Self {
+            active_section: AppSection::Dashboard,
+            active_item_id: None,
             dashboard,
+            catalog,
+            item_detail,
+            cycle_count,
+            incidents,
+            restock,
+            receiving,
+            analytics,
+            workspace_admin,
             service: None,
             pending_adjustments: VecDeque::new(),
             init_task: None,
             worker_task: None,
+            catalog_task: None,
+            detail_task: None,
+            cycle_count_task: None,
+            incidents_task: None,
+            restock_task: None,
+            receiving_task: None,
+            analytics_task: None,
+            admin_task: None,
+            photo_task: None,
+            sync_worker: None,
+            sync_events_task: None,
+            url_opener,
+            photo_picker: default_photo_picker(),
         }
     }
 
@@ -127,10 +843,18 @@ impl DesktopRootView {
         self.init_task = None;
         match result {
             Ok((service, data)) => {
+                let role = data.role;
+                let perms = data.permissions;
                 self.service = Some(service);
                 self.dashboard.update(cx, |view, cx| {
                     view.replace_data(data, cx);
                     view.set_feedback(None, cx);
+                });
+                self.analytics.update(cx, |view, cx| {
+                    view.set_shell_context(perms, false, cx);
+                });
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_shell_context(role, perms, false, cx);
                 });
                 if !self.pending_adjustments.is_empty() && self.worker_task.is_none() {
                     self.start_adjust_worker(cx);
@@ -144,6 +868,1051 @@ impl DesktopRootView {
             }
         }
         cx.notify();
+    }
+
+    fn finish_remote_load(
+        &mut self,
+        result: Result<RemoteBootstrapState, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.init_task = None;
+        match result {
+            Ok(state) => {
+                let role = state.data.role;
+                let perms = state.data.permissions;
+                self.service = Some(state.service);
+                self.sync_worker = Some(state.worker);
+                self.dashboard.update(cx, |view, cx| {
+                    view.replace_data(state.data, cx);
+                    view.set_feedback(None, cx);
+                });
+                self.analytics.update(cx, |view, cx| {
+                    view.set_shell_context(perms, true, cx);
+                });
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_shell_context(role, perms, true, cx);
+                });
+                let event_rx = state.event_rx;
+                self.sync_events_task = Some(cx.spawn(async move |this, cx| {
+                    while let Ok(event) = event_rx.recv().await {
+                        let updated = this.update(cx, |root, cx| {
+                            root.handle_sync_event(event, cx);
+                        });
+                        if updated.is_err() {
+                            break;
+                        }
+                    }
+                }));
+                if !self.pending_adjustments.is_empty() && self.worker_task.is_none() {
+                    self.start_adjust_worker(cx);
+                }
+            }
+            Err(msg) => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_fatal_error(Some(msg.into()), cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_sync_event(&mut self, event: SyncUiEvent, cx: &mut Context<Self>) {
+        match event {
+            SyncUiEvent::DashboardRefreshed(data) => {
+                if self.pending_adjustments.is_empty() && self.worker_task.is_none() {
+                    self.dashboard.update(cx, |view, cx| {
+                        view.replace_data(*data, cx);
+                    });
+                    if self.active_section == AppSection::Catalog {
+                        self.reload_catalog(cx);
+                    } else if self.active_section == AppSection::ItemDetail
+                        && let Some(item_id) = self.active_item_id
+                    {
+                        self.reload_item_detail(item_id, None, cx);
+                    } else if self.active_section == AppSection::CycleCount {
+                        let loc = self.cycle_count.read(cx).data().selected_location_id;
+                        self.reload_cycle_count(loc, cx);
+                    } else if self.active_section == AppSection::Incidents {
+                        self.reload_incidents(cx);
+                    } else if self.active_section == AppSection::Restock {
+                        self.reload_restock(cx);
+                    } else if self.active_section == AppSection::Receiving {
+                        let sel = self.receiving.read(cx).data().selected_order_id;
+                        self.reload_receiving(sel, cx);
+                    } else if self.active_section == AppSection::Analytics {
+                        let perms = self.dashboard.read(cx).data().permissions;
+                        let online = self.sync_worker.is_some();
+                        self.analytics.update(cx, |v, cx| {
+                            v.set_shell_context(perms, online, cx);
+                        });
+                    } else if self.active_section == AppSection::Admin {
+                        self.reload_workspace_admin(cx);
+                    }
+                }
+            }
+            SyncUiEvent::AuthRequired { message } => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.show_auth_prompt(message.map(Into::into), cx);
+                });
+            }
+            SyncUiEvent::OpenAuthUrl { authorize_url } => {
+                (self.url_opener)(&authorize_url, cx);
+            }
+            SyncUiEvent::AuthWaitingBrowser => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_auth_waiting_browser(true, cx);
+                });
+            }
+            SyncUiEvent::WorkspaceSelectionRequired { workspaces } => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.show_workspace_selector(workspaces, cx);
+                });
+            }
+            SyncUiEvent::AuthCleared => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.hide_auth_prompt(cx);
+                });
+            }
+            SyncUiEvent::AuthError(msg) => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_auth_error(Some(msg.into()), cx);
+                });
+            }
+            SyncUiEvent::SyncIssue(msg) => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_feedback(Some(msg.into()), cx);
+                });
+            }
+            SyncUiEvent::ActionFeedback(maybe_msg) => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.clear_reconciling(cx);
+                    view.set_feedback(maybe_msg.map(Into::into), cx);
+                });
+            }
+            SyncUiEvent::MediaCached {
+                media_id,
+                local_path,
+            } => {
+                let path_str = local_path.to_string_lossy().into_owned();
+                self.item_detail.update(cx, |view, cx| {
+                    view.set_cached_photo_path(media_id, path_str, cx);
+                });
+            }
+            SyncUiEvent::MediaCacheError { message, .. } => {
+                self.dashboard.update(cx, |view, cx| {
+                    view.set_feedback(Some(message.clone().into()), cx);
+                });
+                self.item_detail.update(cx, |view, cx| {
+                    view.set_feedback(Some(message.into()), cx);
+                });
+            }
+            SyncUiEvent::AnalyticsLoaded(payload) => {
+                let kpis = WeeklyKpisVm {
+                    currency: payload.kpis.currency,
+                    days_of_inventory_on_hand: payload.kpis.days_of_inventory_on_hand,
+                    category_a_stockout_pct: payload.kpis.category_a_stockout_pct,
+                    dead_stock_count: payload.kpis.dead_stock_count,
+                    dead_stock_value: payload.kpis.dead_stock_value,
+                    gmroi: payload.kpis.gmroi,
+                    cost_coverage_pct: payload.kpis.cost_coverage_pct,
+                };
+                let abc = AbcClassificationVm {
+                    window_days: payload.abc.window_days,
+                    currency: payload.abc.currency,
+                    total_consumption_value: payload.abc.total_consumption_value,
+                    total_skus: payload.abc.total_skus,
+                    class_a_count: payload.abc.class_a_count,
+                    class_b_count: payload.abc.class_b_count,
+                    class_c_count: payload.abc.class_c_count,
+                    items: payload
+                        .abc
+                        .items
+                        .into_iter()
+                        .map(|i| AbcSkuRowVm {
+                            item_id: i.item_id,
+                            name: i.name,
+                            sku: i.sku,
+                            category: i.category,
+                            class: i.class,
+                            total_outflow_qty: i.total_outflow_qty,
+                            consumption_value: i.consumption_value,
+                            value_share_pct: i.value_share_pct,
+                            cumulative_share_pct: i.cumulative_share_pct,
+                            current_qty: i.current_qty,
+                            min_stock: i.min_stock,
+                            is_stockout_or_low_stock: i.is_stockout_or_low_stock,
+                        })
+                        .collect(),
+                };
+                let recs = payload
+                    .recommendations
+                    .items
+                    .into_iter()
+                    .map(|r| ReplenishmentRecommendationVm {
+                        item_id: r.item_id,
+                        name: r.name,
+                        sku: r.sku,
+                        category: r.category,
+                        daily_consumption: r.daily_consumption,
+                        lead_time_days: r.lead_time_days,
+                        safety_stock_days: r.safety_stock_days,
+                        current_min_stock: r.current_min_stock,
+                        recommended_min_stock: r.recommended_min_stock,
+                        current_par_level: r.current_par_level,
+                        current_qty: r.current_qty,
+                        recommended_order_qty: r.recommended_order_qty,
+                    })
+                    .collect();
+                self.analytics.update(cx, |view, cx| {
+                    view.set_online_analytics(kpis, abc, recs, cx);
+                });
+            }
+            SyncUiEvent::AnalyticsError(msg) => {
+                self.analytics.update(cx, |view, cx| {
+                    view.set_analytics_error(Some(msg), cx);
+                });
+            }
+            SyncUiEvent::WorkspaceMembersLoaded(members) => {
+                let vms = members
+                    .into_iter()
+                    .map(|m| WorkspaceMemberVm {
+                        id: m.id,
+                        user_id: m.user_id,
+                        email: m.email,
+                        full_name: m.full_name,
+                        role: m.role,
+                        permissions: m.permissions,
+                        status: m.status,
+                        version: m.version,
+                    })
+                    .collect();
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_members(vms, cx);
+                });
+            }
+            SyncUiEvent::IntegrationTokensLoaded(tokens) => {
+                let vms = tokens
+                    .into_iter()
+                    .map(|t| IntegrationTokenVm {
+                        id: t.id,
+                        name: t.name,
+                        token_prefix: t.token_prefix,
+                        scopes: t.scopes,
+                        status: t.status,
+                        expires_at: t.expires_at,
+                        last_used_at: t.last_used_at,
+                    })
+                    .collect();
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_tokens(vms, cx);
+                });
+            }
+            SyncUiEvent::IntegrationTokenCreated(tok) => {
+                let vm = CreatedIntegrationTokenVm {
+                    id: tok.id,
+                    name: tok.name,
+                    token_prefix: tok.token_prefix,
+                    scopes: tok.scopes,
+                    token: tok.token,
+                };
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_created_token(vm, cx);
+                });
+            }
+            SyncUiEvent::WorkspaceAdminError(msg) => {
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_online_error(Some(msg), cx);
+                });
+            }
+            SyncUiEvent::RfidEpcLookupResult(res) => {
+                let mapped = res.map(|tag| RfidTagVm {
+                    id: tag.id,
+                    epc: tag.epc,
+                    tid: tag.tid,
+                    tag_type: tag.tag_type,
+                    target_type: tag.target_type,
+                    item_id: tag.item_id,
+                    location_id: tag.location_id,
+                    batch_id: tag.batch_id,
+                    item_uom_id: tag.item_uom_id,
+                    status: tag.status,
+                    version: tag.version,
+                });
+                self.workspace_admin.update(cx, |view, cx| {
+                    view.set_epc_lookup_result(mapped, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn dispatch_retry_conflict(&self, operation_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.retry_conflict(operation_id);
+        } else {
+            self.clear_offline_reconciling(
+                "No hay conexión configurada para conciliar con el servidor.",
+                cx,
+            );
+        }
+    }
+
+    fn dispatch_discard_conflict(&self, request: ConflictDiscardRequest, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.discard_conflict(request.operation_id, request.cascade_dependents);
+        } else {
+            self.clear_offline_reconciling(
+                "No hay conexión configurada para descartar con el servidor.",
+                cx,
+            );
+        }
+    }
+
+    fn dispatch_retry_failed_media(&self, media_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.retry_failed_media(media_id);
+        } else {
+            self.clear_offline_reconciling(
+                "No hay conexión configurada para reintentar subidas.",
+                cx,
+            );
+        }
+    }
+
+    fn clear_offline_reconciling(&self, msg: &'static str, cx: &mut Context<Self>) {
+        self.dashboard.update(cx, |view, cx| {
+            view.clear_reconciling(cx);
+            view.set_feedback(Some(msg.into()), cx);
+        });
+    }
+
+    fn dispatch_start_auth(&self, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.start_authentik_login();
+        } else {
+            self.dashboard.update(cx, |view, cx| {
+                view.set_auth_error(Some("Trabajador de sincronización no disponible.".into()), cx);
+            });
+        }
+    }
+
+    fn dispatch_cancel_auth(&self, _cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.cancel_authentik_login();
+        }
+    }
+
+    fn dispatch_select_workspace(&self, workspace_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.select_workspace(workspace_id);
+        } else {
+            self.dashboard.update(cx, |view, cx| {
+                view.set_auth_error(Some("Trabajador de sincronización no disponible.".into()), cx);
+            });
+        }
+    }
+
+    fn reload_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_catalog_data() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.catalog_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.catalog.update(cx, |view, cx| {
+                            view.replace_data(data, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.catalog.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_item_detail(
+        &mut self,
+        item_id: Uuid,
+        intake_target: Option<CycleCountBatchIntakeTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_item_detail_data(item_id, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.detail_task = None;
+                match outcome {
+                    Ok(detail) => {
+                        let uncached_media_id = if detail.photo_local_path.is_none() {
+                            detail.item.photo_media_id
+                        } else {
+                            None
+                        };
+                        root.item_detail.update(cx, |view, cx| {
+                            view.replace_data(detail, cx);
+                            if let Some(target) = intake_target {
+                                view.prepare_batch_intake(
+                                    target.location_id,
+                                    target.suggested_qty,
+                                    cx,
+                                );
+                            }
+                        });
+                        if let Some(media_id) = uncached_media_id
+                            && let Some(worker) = &root.sync_worker
+                        {
+                            worker.ensure_cached_media(media_id, MediaPurpose::ItemPhoto, None);
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.item_detail.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn pick_local_photo_for(&mut self, purpose: MediaPurpose, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let pick_task = (self.photo_picker)(cx);
+        self.photo_task = Some(cx.spawn(async move |this, cx| {
+            let picked = match pick_task.await {
+                Ok(Some(path)) => path,
+                Ok(None) => {
+                    let _ = this.update(cx, |root, _cx| {
+                        root.photo_task = None;
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let _ = this.update(cx, |root, cx| {
+                        root.photo_task = None;
+                        match purpose {
+                            MediaPurpose::IncidentPhoto => {
+                                root.incidents.update(cx, |view, cx| {
+                                    view.set_feedback(Some(err.into()), cx);
+                                });
+                            }
+                            _ => {
+                                root.catalog.update(cx, |view, cx| {
+                                    view.set_feedback(Some(err.into()), cx);
+                                });
+                            }
+                        }
+                    });
+                    return;
+                }
+            };
+            let label = picked
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "foto".to_string());
+            let outcome = cx
+                .background_spawn(async move { service.register_local_photo(&picked, purpose) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.photo_task = None;
+                match outcome {
+                    Ok(media_id) => match purpose {
+                        MediaPurpose::IncidentPhoto => {
+                            root.incidents.update(cx, |view, cx| {
+                                view.set_attached_photo(media_id, label, cx);
+                            });
+                        }
+                        _ => {
+                            root.catalog.update(cx, |view, cx| {
+                                view.set_attached_photo(media_id, label, cx);
+                            });
+                        }
+                    },
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        match purpose {
+                            MediaPurpose::IncidentPhoto => {
+                                root.incidents.update(cx, |view, cx| {
+                                    view.set_feedback(Some(msg.into()), cx);
+                                });
+                            }
+                            _ => {
+                                root.catalog.update(cx, |view, cx| {
+                                    view.set_feedback(Some(msg.into()), cx);
+                                });
+                            }
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_cycle_count(&mut self, location_id: Option<Uuid>, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.cycle_count_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_cycle_count_data(location_id) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.cycle_count_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.cycle_count.update(cx, |view, cx| {
+                            view.replace_data(data, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.cycle_count.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn submit_cycle_count(&mut self, req: SubmitCycleCountRequest, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.cycle_count_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.submit_cycle_count(req, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.cycle_count_task = None;
+                match outcome {
+                    Ok((cc, dashboard)) => {
+                        root.cycle_count.update(cx, |view, cx| {
+                            view.replace_data(cc, cx);
+                            view.set_feedback(Some("Conteo rápido confirmado localmente.".into()), cx);
+                        });
+                        root.dashboard.update(cx, |view, cx| {
+                            view.replace_data(dashboard, cx);
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.cycle_count.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_incidents(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.incidents_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_incidents_data() })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.incidents_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.incidents.update(cx, |view, cx| {
+                            view.replace_data(data, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.incidents.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn create_incident(&mut self, req: CreateIncidentRequest, cx: &mut Context<Self>) {
+        self.run_incidents_mutation(
+            move |service, date| service.create_incident(req, date),
+            "Incidencia registrada localmente.",
+            cx,
+        );
+    }
+
+    fn resolve_incident(&mut self, req: ResolveIncidentRequest, cx: &mut Context<Self>) {
+        self.run_incidents_mutation(
+            move |service, date| service.resolve_incident(req, date),
+            "Incidencia actualizada.",
+            cx,
+        );
+    }
+
+    fn run_incidents_mutation<F>(
+        &mut self,
+        work: F,
+        success_msg: &'static str,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&DesktopAppService, chrono::NaiveDate) -> StorageResult<(IncidentsData, DashboardData)>
+            + Send
+            + 'static,
+    {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.incidents_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { work(&service, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.incidents_task = None;
+                match outcome {
+                    Ok((incidents, dashboard)) => {
+                        root.incidents.update(cx, |view, cx| {
+                            view.replace_data(incidents, cx);
+                            view.set_feedback(Some(success_msg.into()), cx);
+                        });
+                        root.dashboard.update(cx, |view, cx| {
+                            view.replace_data(dashboard, cx);
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.incidents.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_restock(&mut self, cx: &mut Context<Self>) {
+        self.run_restock_op(|service| service.load_restock_data(), None, cx);
+    }
+
+    fn save_restock_order(&mut self, req: SaveRestockOrderRequest, cx: &mut Context<Self>) {
+        self.run_restock_op(
+            move |service| service.save_restock_order(req),
+            Some("Borrador de reposición guardado localmente."),
+            cx,
+        );
+    }
+
+    fn send_restock_order(&mut self, req: SendRestockOrderRequest, cx: &mut Context<Self>) {
+        self.run_restock_op(
+            move |service| service.send_restock_order(req),
+            Some("Orden marcada como enviada y lista para recepción."),
+            cx,
+        );
+    }
+
+    fn run_restock_op<F>(
+        &mut self,
+        work: F,
+        success_msg: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&DesktopAppService) -> StorageResult<RestockData> + Send + 'static,
+    {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.restock_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx.background_spawn(async move { work(&service) }).await;
+            let _ = this.update(cx, |root, cx| {
+                root.restock_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.restock.update(cx, |view, cx| {
+                            view.replace_data(data, cx);
+                            if let Some(msg) = success_msg {
+                                view.set_feedback(Some(msg.into()), cx);
+                            }
+                        });
+                        if success_msg.is_some()
+                            && let Some(worker) = &root.sync_worker
+                        {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.restock.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_receiving(&mut self, selected_order_id: Option<Uuid>, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.receiving_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_receiving_data(selected_order_id) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.receiving_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.receiving.update(cx, |view, cx| {
+                            view.replace_data(data, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.receiving.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn receive_restock_order(&mut self, req: ReceiveOrderRequest, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.receiving_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.receive_restock_order(req, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.receiving_task = None;
+                match outcome {
+                    Ok((receiving, restock, dashboard)) => {
+                        root.receiving.update(cx, |view, cx| {
+                            view.replace_data(receiving, cx);
+                            view.set_feedback(
+                                Some("Recepción confirmada localmente y stock actualizado.".into()),
+                                cx,
+                            );
+                        });
+                        root.restock.update(cx, |view, cx| {
+                            view.replace_data(restock, cx);
+                        });
+                        root.dashboard.update(cx, |view, cx| {
+                            view.replace_data(dashboard, cx);
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.receiving.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn request_online_analytics(&mut self, window_days: u32, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.load_analytics(Some(window_days));
+        } else {
+            self.analytics.update(cx, |view, cx| {
+                view.set_analytics_error(
+                    Some("Sin conexión: la analítica requiere conexión con el servidor.".to_string()),
+                    cx,
+                );
+            });
+        }
+    }
+
+    fn apply_starter_template(
+        &mut self,
+        profile: StarterTemplateProfileVm,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let label = profile.label_es();
+        self.analytics_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.apply_starter_template(profile) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.analytics_task = None;
+                match outcome {
+                    Ok(cat_data) => {
+                        root.catalog.update(cx, |v, cx| v.replace_data(cat_data, cx));
+                        root.analytics.update(cx, |v, cx| {
+                            v.set_feedback(
+                                Some(format!("Plantilla «{label}» encolada para sincronización.").into()),
+                                cx,
+                            );
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.analytics.update(cx, |v, cx| {
+                            v.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn reload_workspace_admin(&mut self, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let is_online = self.sync_worker.is_some();
+        self.admin_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.load_workspace_admin_data(is_online) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.admin_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.workspace_admin.update(cx, |v, cx| {
+                            v.replace_local_data(data, cx);
+                        });
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.workspace_admin.update(cx, |v, cx| {
+                            v.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn save_rfid_tag(&mut self, req: SaveRfidTagRequest, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let is_online = self.sync_worker.is_some();
+        self.admin_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.save_rfid_tag(req, is_online) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.admin_task = None;
+                match outcome {
+                    Ok(data) => {
+                        root.workspace_admin.update(cx, |v, cx| {
+                            v.replace_local_data(data, cx);
+                            v.set_feedback(
+                                Some("Etiqueta RFID guardada y encolada en outbox.".into()),
+                                cx,
+                            );
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.workspace_admin.update(cx, |v, cx| {
+                            v.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn save_catalog_item(&mut self, req: CatalogSaveItemRequest, cx: &mut Context<Self>) {
+        self.run_catalog_mutation(
+            move |service, date| service.save_catalog_item(req, date),
+            "Artículo guardado localmente.",
+            cx,
+        );
+    }
+
+    fn save_catalog_location(&mut self, req: CatalogSaveLocationRequest, cx: &mut Context<Self>) {
+        self.run_catalog_mutation(
+            move |service, date| service.save_catalog_location(req, date),
+            "Ubicación guardada localmente.",
+            cx,
+        );
+    }
+
+    fn save_catalog_supplier(&mut self, req: CatalogSaveSupplierRequest, cx: &mut Context<Self>) {
+        self.run_catalog_mutation(
+            move |service, date| service.save_catalog_supplier(req, date),
+            "Proveedor guardado localmente.",
+            cx,
+        );
+    }
+
+    fn run_catalog_mutation<F>(
+        &mut self,
+        work: F,
+        success_msg: &'static str,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&DesktopAppService, chrono::NaiveDate) -> StorageResult<(Uuid, CatalogData, DashboardData)>
+            + Send
+            + 'static,
+    {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { work(&service, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.catalog_task = None;
+                match outcome {
+                    Ok((_id, catalog, dashboard)) => {
+                        root.catalog.update(cx, |view, cx| {
+                            view.replace_data(catalog, cx);
+                            view.set_feedback(Some(success_msg.into()), cx);
+                        });
+                        root.dashboard.update(cx, |view, cx| {
+                            view.replace_data(dashboard, cx);
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.catalog.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn apply_transfer_out(&mut self, req: TransferOutRequest, cx: &mut Context<Self>) {
+        self.run_detail_mutation(
+            move |service, date| service.apply_transfer_out(req, date),
+            "Traslado registrado localmente.",
+            cx,
+        );
+    }
+
+    fn apply_batch_intake(&mut self, req: BatchIntakeRequest, cx: &mut Context<Self>) {
+        self.run_detail_mutation(
+            move |service, date| service.apply_batch_intake(req, date),
+            "Ingreso de lote registrado localmente.",
+            cx,
+        );
+    }
+
+    fn quarantine_batch(&mut self, req: QuarantineBatchRequest, cx: &mut Context<Self>) {
+        self.run_detail_mutation(
+            move |service, date| service.quarantine_batch(req, date),
+            "Lote puesto en cuarentena.",
+            cx,
+        );
+    }
+
+    fn release_batch(&mut self, req: ReleaseBatchRequest, cx: &mut Context<Self>) {
+        self.run_detail_mutation(
+            move |service, date| service.release_batch(req, date),
+            "Lote liberado a activo.",
+            cx,
+        );
+    }
+
+    fn run_detail_mutation<F>(
+        &mut self,
+        work: F,
+        success_msg: &'static str,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&DesktopAppService, chrono::NaiveDate) -> StorageResult<(ItemDetailData, DashboardData)>
+            + Send
+            + 'static,
+    {
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        let date = local_civil_date();
+        self.detail_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { work(&service, date) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.detail_task = None;
+                match outcome {
+                    Ok((detail, dashboard)) => {
+                        root.item_detail.update(cx, |view, cx| {
+                            view.replace_data(detail, cx);
+                            view.set_feedback(Some(success_msg.into()), cx);
+                        });
+                        root.dashboard.update(cx, |view, cx| {
+                            view.replace_data(dashboard, cx);
+                        });
+                        if let Some(worker) = &root.sync_worker {
+                            worker.trigger_sync();
+                        }
+                    }
+                    Err(err) => {
+                        let msg = format_storage_error(&err);
+                        root.item_detail.update(cx, |view, cx| {
+                            view.set_feedback(Some(msg.into()), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        }));
     }
 
     fn enqueue_adjust(&mut self, req: QuickAdjustRequest, cx: &mut Context<Self>) {
@@ -193,6 +1962,9 @@ impl DesktopRootView {
                                 root.dashboard.update(cx, |view, cx| {
                                     view.replace_data(data, cx);
                                 });
+                                if let Some(worker) = &root.sync_worker {
+                                    worker.trigger_sync();
+                                }
                             }
                         }
                         Err((err, reloaded)) => {
@@ -218,15 +1990,70 @@ impl DesktopRootView {
     }
 }
 
+impl Drop for DesktopRootView {
+    fn drop(&mut self) {
+        self.sync_events_task = None;
+        if let Some(mut worker) = self.sync_worker.take() {
+            worker.request_shutdown();
+        }
+    }
+}
+
 impl Focusable for DesktopRootView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.dashboard.focus_handle(cx)
+        match self.active_section {
+            AppSection::Catalog => self.catalog.focus_handle(cx),
+            AppSection::ItemDetail => self.item_detail.focus_handle(cx),
+            AppSection::CycleCount => self.cycle_count.focus_handle(cx),
+            AppSection::Incidents => self.incidents.focus_handle(cx),
+            AppSection::Restock => self.restock.focus_handle(cx),
+            AppSection::Receiving => self.receiving.focus_handle(cx),
+            AppSection::Analytics => self.analytics.focus_handle(cx),
+            AppSection::Admin => self.workspace_admin.focus_handle(cx),
+            _ => self.dashboard.focus_handle(cx),
+        }
     }
 }
 
 impl Render for DesktopRootView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.dashboard.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = WarehousePalette::dark();
+        let dash = self.dashboard.read(cx).data();
+        let workspace_name = dash.workspace_name.clone();
+        let role = dash.role;
+        let permissions = dash.permissions;
+        let open_incidents = dash.alerts.open_incidents;
+        let pending_review = dash.effective_pending_review_count();
+
+        let body = match self.active_section {
+            AppSection::Catalog => self.catalog.clone().into_any_element(),
+            AppSection::ItemDetail => self.item_detail.clone().into_any_element(),
+            AppSection::CycleCount => self.cycle_count.clone().into_any_element(),
+            AppSection::Incidents => self.incidents.clone().into_any_element(),
+            AppSection::Restock => self.restock.clone().into_any_element(),
+            AppSection::Receiving => self.receiving.clone().into_any_element(),
+            AppSection::Analytics => self.analytics.clone().into_any_element(),
+            AppSection::Admin => self.workspace_admin.clone().into_any_element(),
+            _ => self.dashboard.clone().into_any_element(),
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(palette.app_bg)
+            .child(render_navigation_bar(
+                palette,
+                &workspace_name,
+                role,
+                permissions,
+                self.active_section,
+                open_incidents,
+                pending_review,
+                cx,
+                |root, sec, window, cx| root.open_section(sec, window, cx),
+            ))
+            .child(div().flex_1().min_h_0().child(body))
     }
 }
 

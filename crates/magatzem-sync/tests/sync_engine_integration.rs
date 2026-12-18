@@ -21,7 +21,8 @@ use magatzem_sync::contracts::{
     ConfirmMediaResponse, ConflictResolutionKind, ItemDto, LocationDto, MovementDto,
     PresignUploadResponse, ResolveEscalatedConflictRequest, ResolveEscalatedConflictResponse,
     StockBalanceDto, SyncAudienceDto, SyncChangeKindDto, SyncChangeLogDto, SyncChangesResponse,
-    SyncOperationsRequest, SyncOperationsResponse, SyncSnapshotResponse, WorkspaceCurrentDto,
+    SyncOperationsRequest, SyncOperationsResponse, SyncSnapshotResponse, UserProfileDto,
+    WorkspaceCurrentDto, WorkspaceSummaryDto,
 };
 use magatzem_sync::{
     ApiClientConfig, ApiHttpClient, AuthManager, ConflictDiscardOptions, ConflictReconciler,
@@ -187,12 +188,26 @@ fn build_engine(
     ws_id: Uuid,
     dev_id: Uuid,
 ) -> SyncEngine {
+    build_engine_with_config(api_url, cache_dir, ws_id, dev_id, SyncEngineConfig::default())
+}
+
+fn build_engine_with_config(
+    api_url: &str,
+    cache_dir: &TempDir,
+    ws_id: Uuid,
+    dev_id: Uuid,
+    config: SyncEngineConfig,
+) -> SyncEngine {
     let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
         access_token: "sync-jwt".to_string(),
-        refresh_token: "sync-rt".to_string(),
+        refresh_token: Some("sync-rt".to_string()),
         expires_at: None,
         workspace_id: Some(ws_id),
         user_email: Some("op@magatzem.local".to_string()),
+        user_full_name: Some("Operador Sync".to_string()),
+        issuer_url: None,
+        token_endpoint: None,
+        client_id: None,
     }));
     let auth = Arc::new(AuthManager::new(store));
     let http = ApiHttpClient::new(ApiClientConfig::new(api_url, dev_id).unwrap(), auth);
@@ -206,7 +221,32 @@ fn build_engine(
             retry_backoff: Duration::from_millis(5),
         },
     );
-    SyncEngine::new(http, media_worker, SyncEngineConfig::default())
+    SyncEngine::new(http, media_worker, config)
+}
+
+fn sample_user_profile(workspaces: Vec<WorkspaceSummaryDto>) -> UserProfileDto {
+    UserProfileDto {
+        user_id: Uuid::now_v7(),
+        email: "op@magatzem.local".to_string(),
+        full_name: "Operador Sync".to_string(),
+        status: "active".to_string(),
+        workspaces,
+    }
+}
+
+fn sample_workspace_summary(ws_id: Uuid, name: &str, status: &str) -> WorkspaceSummaryDto {
+    WorkspaceSummaryDto {
+        workspace_id: ws_id,
+        name: name.to_string(),
+        time_zone: "UTC".to_string(),
+        default_currency: "USD".to_string(),
+        status: status.to_string(),
+        role: WorkspaceRole::Owner,
+        inventory_read: PermissionGrant::Granted,
+        inventory_use: PermissionGrant::Granted,
+        inventory_manage: PermissionGrant::Granted,
+        analytics_read: PermissionGrant::Granted,
+    }
 }
 
 fn sample_workspace_dto(ws_id: Uuid, perms: WorkspacePermissions) -> WorkspaceCurrentDto {
@@ -215,6 +255,7 @@ fn sample_workspace_dto(ws_id: Uuid, perms: WorkspacePermissions) -> WorkspaceCu
         name: "Almacen E2E".to_string(),
         time_zone: "UTC".to_string(),
         default_currency: "USD".to_string(),
+        status: Some("active".to_string()),
         role: WorkspaceRole::Member,
         permissions: perms,
         updated_at: Some("2026-12-18T03:00:00Z".to_string()),
@@ -316,6 +357,21 @@ fn sync_engine_e2e_snapshot_offline_movement_media_chain_and_atomic_cursor_swap(
             .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
 
         match (req.method.as_str(), path) {
+            ("GET", "/v1/auth/me") => {
+                assert!(req.header("x-workspace-id").is_none());
+                let profile = sample_user_profile(vec![sample_workspace_summary(
+                    ws_id,
+                    "Almacen E2E",
+                    "active",
+                )]);
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&profile).unwrap().as_bytes(),
+                );
+            }
             ("GET", "/v1/workspaces/current") => {
                 let ws = sample_workspace_dto(ws_id, WorkspacePermissions::owner_all());
                 write_response(
@@ -329,7 +385,7 @@ fn sync_engine_e2e_snapshot_offline_movement_media_chain_and_atomic_cursor_swap(
             ("GET", "/v1/sync/snapshot") => {
                 let snap = SyncSnapshotResponse {
                     cursor: 10,
-                    snapshot_at: "2026-12-18T03:00:00Z".to_string(),
+                    generated_at: "2026-12-18T03:00:00Z".to_string(),
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
@@ -463,6 +519,7 @@ fn sync_engine_e2e_snapshot_offline_movement_media_chain_and_atomic_cursor_swap(
                             Some(next_seq),
                             None,
                             None,
+                            None,
                         )
                         .unwrap(),
                     );
@@ -490,8 +547,10 @@ fn sync_engine_e2e_snapshot_offline_movement_media_chain_and_atomic_cursor_swap(
                     .filter(|c| c.seq > cursor_param)
                     .cloned()
                     .collect();
+                let next_c = i64::try_from(server_cursor_srv.load(Ordering::SeqCst)).unwrap();
                 let resp = SyncChangesResponse {
-                    cursor: i64::try_from(server_cursor_srv.load(Ordering::SeqCst)).unwrap(),
+                    cursor: cursor_param,
+                    next_cursor: next_c,
                     has_more: false,
                     requires_snapshot: false,
                     changes,
@@ -797,6 +856,7 @@ fn sync_engine_handles_410_resync_transient_503_release_403_pause_and_disk_crash
                 if m == 3 {
                     let resp = SyncChangesResponse {
                         cursor: 25,
+                        next_cursor: 25,
                         has_more: false,
                         requires_snapshot: false,
                         changes: vec![],
@@ -821,7 +881,7 @@ fn sync_engine_handles_410_resync_transient_503_release_403_pause_and_disk_crash
             ("GET", "/v1/sync/snapshot") => {
                 let snap = SyncSnapshotResponse {
                     cursor: 25,
-                    snapshot_at: "2026-12-18T03:05:00Z".to_string(),
+                    generated_at: "2026-12-18T03:05:00Z".to_string(),
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
@@ -1034,6 +1094,21 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
             .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
 
         match (req.method.as_str(), path) {
+            ("GET", "/v1/auth/me") => {
+                assert!(req.header("x-workspace-id").is_none());
+                let profile = sample_user_profile(vec![sample_workspace_summary(
+                    ws_id,
+                    "Almacen E2E",
+                    "active",
+                )]);
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&profile).unwrap().as_bytes(),
+                );
+            }
             ("GET", "/v1/workspaces/current") => {
                 let st = state_api.lock().unwrap();
                 let perms = WorkspacePermissions {
@@ -1059,7 +1134,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                 let st = state_api.lock().unwrap();
                 let snap = SyncSnapshotResponse {
                     cursor: st.cursor,
-                    snapshot_at: "2026-12-18T03:00:00Z".to_string(),
+                    generated_at: "2026-12-18T03:00:00Z".to_string(),
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
@@ -1102,7 +1177,8 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                     .cloned()
                     .collect();
                 let resp = SyncChangesResponse {
-                    cursor: st.cursor,
+                    cursor: cursor_param,
+                    next_cursor: st.cursor,
                     has_more: false,
                     requires_snapshot: false,
                     changes,
@@ -1170,6 +1246,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                                         None,
                                         Some(ApiErrorCode::InsufficientStock),
                                         Some("Saldo insuficiente en servidor".to_string()),
+                                        None,
                                     )
                                     .unwrap(),
                                 );
@@ -1202,6 +1279,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                                         Some(seq),
                                         None,
                                         None,
+                                        None,
                                     )
                                     .unwrap(),
                                 );
@@ -1218,6 +1296,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                                         None,
                                         Some(ApiErrorCode::VersionConflict),
                                         Some("Version obsoleta".to_string()),
+                                        None,
                                     )
                                     .unwrap(),
                                 );
@@ -1246,6 +1325,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                                         Some(seq),
                                         None,
                                         None,
+                                        None,
                                     )
                                     .unwrap(),
                                 );
@@ -1260,6 +1340,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                                     op.operation_id,
                                     SyncOperationStatus::Applied,
                                     Some(seq),
+                                    None,
                                     None,
                                     None,
                                 )
@@ -1278,8 +1359,19 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                 );
             }
             ("POST", p) if p.starts_with("/v1/sync/conflicts/") && p.ends_with("/resolve") => {
-                let parsed: ResolveEscalatedConflictRequest =
+                let path_op_id = p
+                    .strip_prefix("/v1/sync/conflicts/")
+                    .and_then(|s| s.strip_suffix("/resolve"))
+                    .and_then(|id| Uuid::parse_str(id).ok())
+                    .unwrap();
+                let body_val: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                assert!(
+                    body_val.get("operationId").is_none(),
+                    "ResolveSyncConflictRequest must not serialize operationId in JSON body"
+                );
+                let mut parsed: ResolveEscalatedConflictRequest =
                     serde_json::from_slice(&req.body).unwrap();
+                parsed.operation_id = path_op_id;
                 assert!(req.header("idempotency-key").is_some());
                 let mut st = state_api.lock().unwrap();
                 if !st.can_manage {
@@ -1299,6 +1391,12 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                     operation_id: parsed.operation_id,
                     resolution: parsed.resolution,
                     resolved_at: "2026-12-18T03:07:30Z".to_string(),
+                    action: Some("RecordMovement".to_string()),
+                    status: Some("conflict".to_string()),
+                    resolved_by_user_id: Some(Uuid::now_v7()),
+                    pending_review_count: Some(0),
+                    note: parsed.note.clone(),
+                    replacement_operation_id: parsed.replacement_operation_id,
                 };
                 st.resolved_requests.push(parsed);
                 write_response(
@@ -1633,6 +1731,21 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
     let api = MockServer::spawn(move |req, mut stream| {
         let path = req.target.split('?').next().unwrap();
         match (req.method.as_str(), path) {
+            ("GET", "/v1/auth/me") => {
+                assert!(req.header("x-workspace-id").is_none());
+                let profile = sample_user_profile(vec![sample_workspace_summary(
+                    ws_id,
+                    "Almacen E2E",
+                    "active",
+                )]);
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&profile).unwrap().as_bytes(),
+                );
+            }
             ("GET", "/v1/workspaces/current") => {
                 let ws = sample_workspace_dto(ws_id, WorkspacePermissions::owner_all());
                 write_response(
@@ -1646,7 +1759,7 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
             ("GET", "/v1/sync/snapshot") => {
                 let snap = SyncSnapshotResponse {
                     cursor: 10,
-                    snapshot_at: "2026-12-18T03:00:00Z".to_string(),
+                    generated_at: "2026-12-18T03:00:00Z".to_string(),
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
@@ -1687,6 +1800,7 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
                             Some(15),
                             None,
                             None,
+                            None,
                         )
                         .unwrap()
                     })
@@ -1702,9 +1816,10 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
             }
             ("GET", "/v1/sync/changes") => {
                 changes_calls_srv.fetch_add(1, Ordering::SeqCst);
-                // Pathological server: returns hasMore=true with stalled cursor=10 (< receipt cursor=15).
+                // Pathological server: returns hasMore=true with stalled nextCursor=10 (< receipt cursor=15).
                 let resp = SyncChangesResponse {
                     cursor: 10,
+                    next_cursor: 10,
                     has_more: true,
                     requires_snapshot: false,
                     changes: vec![SyncChangeLogDto {
@@ -1771,4 +1886,403 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
         db.get_outbox_entry(op_id).unwrap().unwrap().status,
         OutboxStatus::Pending
     );
+}
+
+#[test]
+fn sync_engine_bootstrap_discovers_multi_workspace_preferred_archived_and_mismatch() {
+    let ws_1 = Uuid::now_v7();
+    let ws_2 = Uuid::now_v7();
+    let dev_id = Uuid::now_v7();
+    let cache_dir = TempDir::new("ws-bootstrap-cache");
+    let only_archived = Arc::new(AtomicBool::new(false));
+    let only_archived_srv = Arc::clone(&only_archived);
+    let current_calls = Arc::new(AtomicUsize::new(0));
+    let current_calls_srv = Arc::clone(&current_calls);
+
+    let api = MockServer::spawn(move |req, mut stream| {
+        let path = req.target.split('?').next().unwrap();
+        match (req.method.as_str(), path) {
+            ("GET", "/v1/auth/me") => {
+                assert!(req.header("x-workspace-id").is_none());
+                let workspaces = if only_archived_srv.load(Ordering::SeqCst) {
+                    vec![sample_workspace_summary(ws_1, "Archivado", "archived")]
+                } else {
+                    vec![
+                        sample_workspace_summary(ws_1, "Almacen Norte", "active"),
+                        sample_workspace_summary(ws_2, "Almacen Sur", "active"),
+                    ]
+                };
+                let profile = sample_user_profile(workspaces);
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&profile).unwrap().as_bytes(),
+                );
+            }
+            ("GET", "/v1/workspaces/current") => {
+                current_calls_srv.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(req.header("x-workspace-id"), Some(ws_2.to_string().as_str()));
+                let mut ws = sample_workspace_dto(ws_2, WorkspacePermissions::owner_all());
+                ws.name = "Almacen Sur".to_string();
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&ws).unwrap().as_bytes(),
+                );
+            }
+            ("GET", "/v1/sync/snapshot") => {
+                assert_eq!(req.header("x-workspace-id"), Some(ws_2.to_string().as_str()));
+                let mut ws = sample_workspace_dto(ws_2, WorkspacePermissions::owner_all());
+                ws.name = "Almacen Sur".to_string();
+                let snap = SyncSnapshotResponse {
+                    cursor: 1,
+                    generated_at: "2026-12-18T03:00:00Z".to_string(),
+                    workspace: ws,
+                    locations: vec![],
+                    suppliers: vec![],
+                    items: vec![],
+                    item_uoms: vec![],
+                    stock_balances: vec![],
+                    batches: vec![],
+                    rfid_tags: vec![],
+                    movements: vec![],
+                    restock_orders: vec![],
+                    restock_order_items: vec![],
+                    cycle_counts: vec![],
+                    incidents: vec![],
+                };
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&snap).unwrap().as_bytes(),
+                );
+            }
+            _ => write_response(&mut stream, 404, "Not Found", "application/json", b"{}"),
+        }
+    });
+
+    let db_mutex = Mutex::new(Storage::open_in_memory().unwrap());
+
+    // 1. Multiple active workspaces without preference -> WorkspaceSelectionRequired, no DB mutation.
+    let engine_no_pref = build_engine(&api.base_url, &cache_dir, ws_2, dev_id);
+    let err = engine_no_pref.sync_once(&db_mutex, None, None).unwrap_err();
+    match err {
+        SyncError::WorkspaceSelectionRequired { workspaces } => {
+            assert_eq!(workspaces.len(), 2);
+        }
+        other => panic!("expected WorkspaceSelectionRequired, got {other:?}"),
+    }
+    assert_eq!(current_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(db_mutex.lock().unwrap().bound_workspace_id().unwrap(), None);
+
+    // 2. Only archived workspaces -> NoActiveWorkspaces.
+    only_archived.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        engine_no_pref.sync_once(&db_mutex, None, None),
+        Err(SyncError::NoActiveWorkspaces)
+    ));
+    only_archived.store(false, Ordering::SeqCst);
+
+    // 3. Preferred workspace selects ws_2, binds DB, and applies snapshot.
+    let engine_pref = build_engine_with_config(
+        &api.base_url,
+        &cache_dir,
+        ws_2,
+        dev_id,
+        SyncEngineConfig {
+            preferred_workspace_id: Some(ws_2),
+            ..SyncEngineConfig::default()
+        },
+    );
+    let report = engine_pref.sync_once(&db_mutex, None, None).unwrap();
+    assert_eq!(report.workspace_id, ws_2);
+    assert!(report.snapshot_applied);
+    assert_eq!(db_mutex.lock().unwrap().bound_workspace_id().unwrap(), Some(ws_2));
+
+    // 4. Subsequent sync with mismatched explicit workspace rejects cleanly.
+    let mismatch = engine_pref.sync_once(&db_mutex, Some(ws_1), None).unwrap_err();
+    assert!(matches!(
+        mismatch,
+        SyncError::Storage(ref err) if matches!(**err, StorageError::WorkspaceMismatch { .. })
+    ));
+}
+
+#[test]
+fn reconcile_phase1_404_resolve_allows_retry_and_discard_with_notice() {
+    let ws_id = Uuid::now_v7();
+    let dev_id = Uuid::now_v7();
+    let loc_id = Uuid::now_v7();
+    let item_id = Uuid::now_v7();
+    let cache_dir = TempDir::new("phase1-reconcile-cache");
+
+    let qty_srv = Arc::new(AtomicUsize::new(10));
+    let qty_srv_api = Arc::clone(&qty_srv);
+    let can_manage = Arc::new(AtomicBool::new(true));
+    let can_manage_api = Arc::clone(&can_manage);
+
+    let api = MockServer::spawn(move |req, mut stream| {
+        let path = req.target.split('?').next().unwrap();
+        match (req.method.as_str(), path) {
+            ("GET", "/v1/workspaces/current") => {
+                let mut perms = WorkspacePermissions::owner_all();
+                if !can_manage_api.load(Ordering::SeqCst) {
+                    perms.inventory_manage = PermissionGrant::None;
+                }
+                let ws = sample_workspace_dto(ws_id, perms);
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&ws).unwrap().as_bytes(),
+                );
+            }
+            ("GET", "/v1/sync/snapshot") => {
+                let snap = SyncSnapshotResponse {
+                    cursor: 10,
+                    generated_at: "2026-12-18T03:00:00Z".to_string(),
+                    workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
+                    locations: vec![sample_location_dto(ws_id, loc_id)],
+                    suppliers: vec![],
+                    items: vec![sample_item_dto(ws_id, item_id, loc_id, 1)],
+                    item_uoms: vec![],
+                    stock_balances: vec![StockBalanceDto {
+                        workspace_id: ws_id,
+                        item_id,
+                        location_id: loc_id,
+                        qty_on_hand: u32::try_from(qty_srv_api.load(Ordering::SeqCst)).unwrap(),
+                        updated_at: "2026-12-18T03:00:00Z".to_string(),
+                    }],
+                    batches: vec![],
+                    rfid_tags: vec![],
+                    movements: vec![],
+                    restock_orders: vec![],
+                    restock_order_items: vec![],
+                    cycle_counts: vec![],
+                    incidents: vec![],
+                };
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&snap).unwrap().as_bytes(),
+                );
+            }
+            ("GET", "/v1/sync/changes") => {
+                let req_cursor: i64 = req
+                    .target
+                    .split_once("cursor=")
+                    .and_then(|(_, rest)| rest.split('&').next())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(10);
+                let q = u32::try_from(qty_srv_api.load(Ordering::SeqCst)).unwrap();
+                let resp = if req_cursor < 11 {
+                    SyncChangesResponse {
+                        cursor: req_cursor,
+                        next_cursor: 11,
+                        has_more: false,
+                        requires_snapshot: false,
+                        changes: vec![SyncChangeLogDto {
+                            seq: 11,
+                            audience: SyncAudienceDto::Inventory,
+                            entity_type: "stock_balance".to_string(),
+                            entity_id: item_id,
+                            change_kind: SyncChangeKindDto::Upsert,
+                            payload: serde_json::to_value(StockBalanceDto {
+                                workspace_id: ws_id,
+                                item_id,
+                                location_id: loc_id,
+                                qty_on_hand: q,
+                                updated_at: "2026-12-18T03:01:00Z".to_string(),
+                            })
+                            .unwrap(),
+                            occurred_at: "2026-12-18T03:01:00Z".to_string(),
+                        }],
+                    }
+                } else if q == 5 && req_cursor < 12 {
+                    SyncChangesResponse {
+                        cursor: req_cursor,
+                        next_cursor: 12,
+                        has_more: false,
+                        requires_snapshot: false,
+                        changes: vec![SyncChangeLogDto {
+                            seq: 12,
+                            audience: SyncAudienceDto::Inventory,
+                            entity_type: "stock_balance".to_string(),
+                            entity_id: item_id,
+                            change_kind: SyncChangeKindDto::Upsert,
+                            payload: serde_json::to_value(StockBalanceDto {
+                                workspace_id: ws_id,
+                                item_id,
+                                location_id: loc_id,
+                                qty_on_hand: 5,
+                                updated_at: "2026-12-18T03:02:00Z".to_string(),
+                            })
+                            .unwrap(),
+                            occurred_at: "2026-12-18T03:02:00Z".to_string(),
+                        }],
+                    }
+                } else {
+                    SyncChangesResponse {
+                        cursor: req_cursor,
+                        next_cursor: req_cursor,
+                        has_more: false,
+                        requires_snapshot: false,
+                        changes: vec![],
+                    }
+                };
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&resp).unwrap().as_bytes(),
+                );
+            }
+            ("POST", "/v1/sync/operations") => {
+                let payload: SyncOperationsRequest = serde_json::from_slice(&req.body).unwrap();
+                let q = qty_srv_api.load(Ordering::SeqCst);
+                let receipts = payload
+                    .operations
+                    .into_iter()
+                    .map(|op| {
+                        if q == 5 {
+                            SyncOperationReceipt::new(
+                                op.operation_id,
+                                SyncOperationStatus::Applied,
+                                Some(12),
+                                None,
+                                None,
+                                None,
+                            )
+                            .unwrap()
+                        } else {
+                            SyncOperationReceipt::new(
+                                op.operation_id,
+                                SyncOperationStatus::Conflict,
+                                None,
+                                Some(ApiErrorCode::InsufficientStock),
+                                Some("Stock insuficiente en servidor".to_string()),
+                                None,
+                            )
+                            .unwrap()
+                        }
+                    })
+                    .collect();
+                let resp = SyncOperationsResponse { results: receipts };
+                write_response(
+                    &mut stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    serde_json::to_string(&resp).unwrap().as_bytes(),
+                );
+            }
+            ("POST", p) if p.starts_with("/v1/sync/conflicts/") && p.ends_with("/resolve") => {
+                // Phase 1 magatzem-api omits /resolve and returns 404.
+                write_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    br#"{"error":{"code":"NOT_FOUND","message":"Not implemented in Phase 1"}}"#,
+                );
+            }
+            _ => write_response(&mut stream, 404, "Not Found", "application/json", b"{}"),
+        }
+    });
+
+    let db_mutex = Mutex::new(Storage::open_in_memory().unwrap());
+    let engine = build_engine(&api.base_url, &cache_dir, ws_id, dev_id);
+    let reconciler = ConflictReconciler::new(&engine);
+
+    // Initial snapshot brings qty=10 + items_view/locations_view; then server drops to 1 before push.
+    engine.sync_once(&db_mutex, Some(ws_id), None).unwrap();
+    qty_srv.store(1, Ordering::SeqCst);
+
+    let (retry_op_id, discard_op_id) = {
+        let mut db = db_mutex.lock().unwrap();
+        let op1 = db
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ws_id,
+                item_id,
+                location_id: loc_id,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Qr,
+                qty_delta: -3,
+                batch_id: None,
+                reason: None,
+                depends_on: vec![],
+            })
+            .unwrap();
+        let op2 = db
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ws_id,
+                item_id,
+                location_id: loc_id,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -2,
+                batch_id: None,
+                reason: None,
+                depends_on: vec![],
+            })
+            .unwrap();
+        (op1.operation_id, op2.operation_id)
+    };
+    engine.sync_once(&db_mutex, Some(ws_id), None).unwrap();
+    assert_eq!(db_mutex.lock().unwrap().list_pending_review().unwrap().len(), 2);
+
+    // Without inventory_manage, discard must still reject before local mutation.
+    can_manage.store(false, Ordering::SeqCst);
+    assert!(matches!(
+        reconciler.discard_conflict(
+            &db_mutex,
+            ws_id,
+            discard_op_id,
+            ConflictDiscardOptions::default(),
+            None,
+        ),
+        Err(SyncError::ForbiddenPermission { .. })
+    ));
+    can_manage.store(true, Ordering::SeqCst);
+
+    // Discard against Phase 1 404 still cleans local DB and flags `phase1_fallback_notice`.
+    let discarded = reconciler
+        .discard_conflict(
+            &db_mutex,
+            ws_id,
+            discard_op_id,
+            ConflictDiscardOptions::default(),
+            None,
+        )
+        .unwrap();
+    assert!(discarded.phase1_fallback_notice);
+    assert_eq!(discarded.operation_id, discard_op_id);
+
+    // Restock server to 5 and retry against Phase 1 404: sets `phase1_fallback_notice` and pushes cleanly!
+    qty_srv.store(5, Ordering::SeqCst);
+    let retried = reconciler
+        .retry_conflict(
+            &db_mutex,
+            ws_id,
+            retry_op_id,
+            ConflictRetryOptions {
+                note: None,
+                updated_payload_json: None,
+                push_immediately: true,
+            },
+            None,
+        )
+        .unwrap();
+    assert!(retried.phase1_fallback_notice);
+    assert_eq!(retried.sync_report.unwrap().operations_applied, 1);
+    assert!(db_mutex.lock().unwrap().list_pending_review().unwrap().is_empty());
 }

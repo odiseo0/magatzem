@@ -33,6 +33,10 @@ pub enum StorageError {
         requested_delta: i32,
     },
     #[error(
+        "expirable item {item_id} at location {location_id} requires batch code and expiration date for positive adjustment"
+    )]
+    BatchRequiredForPositiveAdjustment { item_id: Uuid, location_id: Uuid },
+    #[error(
         "quantity overflow for item {item_id} at location {location_id}: resulting qty {resulting_qty} exceeds MAX_BASE_QTY"
     )]
     QuantityOverflow {

@@ -14,7 +14,7 @@ use magatzem_storage::{
 };
 use uuid::Uuid;
 
-use crate::contracts::{SyncAudienceDto, WorkspaceCurrentDto};
+use crate::contracts::{SyncAudienceDto, WorkspaceCurrentDto, WorkspaceSummaryDto};
 use crate::error::{SyncError, SyncResult, lock_storage};
 use crate::http_client::ApiHttpClient;
 use crate::mapper::{
@@ -37,6 +37,7 @@ pub struct SyncEngineConfig {
     pub outbox_batch_size: usize,
     pub max_outbox_rounds: usize,
     pub drain_media_before_push: bool,
+    pub preferred_workspace_id: Option<Uuid>,
 }
 
 impl Default for SyncEngineConfig {
@@ -47,6 +48,7 @@ impl Default for SyncEngineConfig {
             outbox_batch_size: DEFAULT_OUTBOX_BATCH_SIZE,
             max_outbox_rounds: DEFAULT_MAX_OUTBOX_ROUNDS,
             drain_media_before_push: true,
+            preferred_workspace_id: None,
         }
     }
 }
@@ -282,28 +284,44 @@ impl SyncEngine {
         recovered: RecoveredQueues,
         stop: Option<&StopSignal>,
     ) -> SyncResult<ServerRefreshOutcome> {
-        let (requested_ws, stored_cursor) = {
+        let local_ws = {
             let db = lock_storage(storage)?;
             let bound = db.bound_workspace_id()?;
             let active = db.active_workspace_id()?;
-            let req = expected_workspace_id.or(bound).or(active);
-            let cursor = match req {
-                Some(ws_id) => db.sync_state(ws_id)?.map_or(0, |s| s.last_cursor),
-                None => 0,
-            };
-            (req, cursor)
+            bound.or(active)
         };
 
-        let ws_dto = match self.http_client.current_workspace(requested_ws) {
+        let target_ws = match local_ws {
+            Some(existing_ws) => {
+                if let Some(expected) = expected_workspace_id
+                    && expected != existing_ws
+                {
+                    return Err(SyncError::Storage(Box::new(
+                        StorageError::WorkspaceMismatch {
+                            expected,
+                            actual: existing_ws,
+                        },
+                    )));
+                }
+                existing_ws
+            }
+            None => match expected_workspace_id {
+                Some(chosen) => chosen,
+                None => self.discover_bootstrap_workspace()?,
+            },
+        };
+
+        let stored_cursor = {
+            let db = lock_storage(storage)?;
+            db.sync_state(target_ws)?.map_or(0, |s| s.last_cursor)
+        };
+
+        let ws_dto = match self.http_client.current_workspace(target_ws) {
             Ok(dto) => dto,
             Err(SyncError::ForbiddenPermission { .. }) => {
-                if let Some(ws_id) = requested_ws {
-                    persist_revoked_permissions(storage, ws_id)?;
-                }
+                persist_revoked_permissions(storage, target_ws)?;
                 return Ok(ServerRefreshOutcome {
-                    workspace: fallback_revoked_workspace(
-                        requested_ws.unwrap_or_else(Uuid::nil),
-                    ),
+                    workspace: fallback_revoked_workspace(target_ws),
                     recovered,
                     snapshot_applied: false,
                     changes_applied: 0,
@@ -314,12 +332,10 @@ impl SyncEngine {
             Err(err) => return Err(err),
         };
 
-        if let Some(expected) = expected_workspace_id
-            && ws_dto.workspace_id != expected
-        {
+        if ws_dto.workspace_id != target_ws {
             return Err(SyncError::Storage(Box::new(
                 StorageError::WorkspaceMismatch {
-                    expected,
+                    expected: target_ws,
                     actual: ws_dto.workspace_id,
                 },
             )));
@@ -334,6 +350,10 @@ impl SyncEngine {
             db.apply_workspace_context(&ws_proj)?;
             db.sync_state(ws_id)?
         };
+        let _ = self
+            .http_client
+            .auth()
+            .update_session_metadata(Some(ws_id), None, None);
 
         if !ws_dto.permissions.can_read() {
             return Ok(ServerRefreshOutcome {
@@ -422,13 +442,44 @@ impl SyncEngine {
         Ok(outcome)
     }
 
+    fn discover_bootstrap_workspace(&self) -> SyncResult<Uuid> {
+        let profile = self.http_client.fetch_auth_me()?;
+        let _ = self.http_client.auth().update_session_metadata(
+            None,
+            Some(profile.email),
+            Some(profile.full_name),
+        );
+
+        let active_workspaces: Vec<WorkspaceSummaryDto> = profile
+            .workspaces
+            .into_iter()
+            .filter(WorkspaceSummaryDto::is_active)
+            .collect();
+        if active_workspaces.is_empty() {
+            return Err(SyncError::NoActiveWorkspaces);
+        }
+        if let Some(preferred) = self.config.preferred_workspace_id
+            && active_workspaces
+                .iter()
+                .any(|ws| ws.workspace_id == preferred)
+        {
+            return Ok(preferred);
+        }
+        if active_workspaces.len() == 1 {
+            return Ok(active_workspaces[0].workspace_id);
+        }
+        Err(SyncError::WorkspaceSelectionRequired {
+            workspaces: active_workspaces,
+        })
+    }
+
     fn refresh_member_permissions_after_delta(
         &self,
         storage: &Mutex<Storage>,
         ws_id: Uuid,
         outcome: &mut ServerRefreshOutcome,
     ) -> SyncResult<()> {
-        let ws_dto = match self.http_client.current_workspace(Some(ws_id)) {
+        let ws_dto = match self.http_client.current_workspace(ws_id) {
             Ok(dto) => dto,
             Err(SyncError::ForbiddenPermission { .. }) => {
                 persist_revoked_permissions(storage, ws_id)?;
@@ -724,7 +775,7 @@ impl SyncEngine {
             let raw_len = page.changes.len();
             let has_more = page.has_more;
             let prev_cursor = cursor;
-            cursor = page.cursor.max(cursor);
+            cursor = page.next_cursor.max(cursor);
 
             for delta in page.changes {
                 if delta.audience == SyncAudienceDto::Members {
@@ -739,7 +790,7 @@ impl SyncEngine {
             if !has_more || raw_len == 0 {
                 break;
             }
-            if page.cursor <= prev_cursor || page_idx + 1 == self.config.max_changes_pages {
+            if page.next_cursor <= prev_cursor || page_idx + 1 == self.config.max_changes_pages {
                 truncated = true;
                 break;
             }
@@ -882,7 +933,7 @@ fn receipt_to_failure_resolution(receipt: &SyncOperationReceipt) -> SyncResult<S
         ),
     })?;
     let error_message = receipt
-        .error_message()
+        .message()
         .map(str::trim)
         .filter(|msg| !msg.is_empty())
         .map(str::to_string);
@@ -912,6 +963,7 @@ fn fallback_revoked_workspace(workspace_id: Uuid) -> WorkspaceCurrentDto {
         name: String::new(),
         time_zone: "UTC".to_string(),
         default_currency: "USD".to_string(),
+        status: None,
         role: magatzem_core::WorkspaceRole::Member,
         permissions: magatzem_core::WorkspacePermissions {
             inventory_read: magatzem_core::PermissionGrant::None,

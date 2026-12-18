@@ -244,7 +244,7 @@ pub struct MovementProjection {
 }
 
 /// Restock order header projected into `restock_orders_view`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestockOrderProjection {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -260,7 +260,7 @@ pub struct RestockOrderProjection {
 }
 
 /// Restock order line projected into `restock_order_items_view`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestockOrderItemProjection {
     pub id: Uuid,
     pub workspace_id: Uuid,
@@ -292,7 +292,7 @@ pub struct CycleCountProjection {
 }
 
 /// Incident row projected into `incidents_view`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncidentProjection {
     pub id: Uuid,
     pub workspace_id: Uuid,

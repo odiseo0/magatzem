@@ -16,7 +16,7 @@ sha2.workspace = true
 thiserror.workspace = true
 ureq.workspace = true
 url.workspace = true
-uuid = { workspace = true, features = ["v7", "std"] }
+uuid = { workspace = true, features = ["v4", "v7", "std"] }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { workspace = true, features = ["windows-native"] }

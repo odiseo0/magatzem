@@ -1,18 +1,25 @@
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
-use gpui::{AppContext, KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+use gpui::{AppContext, KeyDownEvent, Keystroke, Modifiers, Task, VisualTestContext};
 use magatzem_core::{
-    ApiErrorCode, CaptureMethod, CountingUnit, ItemKind, MovementKind, PermissionGrant, StockStatus,
-    StockThresholds, WorkspacePermissions, WorkspaceRole,
+    ApiErrorCode, CaptureMethod, CountingUnit, ItemKind, LocationRole, LocationType, MovementKind,
+    PermissionGrant, RfidTagType, RfidTargetType, StockStatus, StockThresholds, UomUsageRole,
+    WorkspacePermissions, WorkspaceRole,
 };
 use magatzem_desktop::app_service::{
     DesktopAppService, local_civil_date, resolve_db_path_from,
 };
-use magatzem_desktop::shell::DesktopRootView;
+use magatzem_desktop::shell::{DesktopRootView, PhotoPickerHandler};
 use magatzem_storage::{
-    EnqueueMovementInput, EntityStatus, ItemProjection, LocationProjection, SnapshotProjection,
-    StockBalanceProjection, Storage, StorageError, SyncReceiptResolution, WorkspaceContextProjection,
+    EnqueueMovementInput, EntityStatus, ItemProjection, LocationProjection, MediaUploadStatus,
+    SnapshotProjection, StockBalanceProjection, Storage, StorageError, SyncReceiptResolution,
+    WorkspaceContextProjection,
+};
+use magatzem_ui::{
+    AdminTab, AppSection, CatalogFocusField, CatalogTab, CycleCountFocusField, IncidentFocusField,
+    IncidentKindVm, IncidentStatusVm, ItemDetailFocusField, RestockOrderStatusVm,
+    StarterTemplateProfileVm,
 };
 use uuid::Uuid;
 
@@ -734,4 +741,697 @@ async fn desktop_root_view_handles_altgr_ignores_held_repeat_and_preserves_local
             .expect("concurrent local guard error must not be cleared by background Ok");
         assert!(banner.contains("lote y fecha"));
     });
+}
+
+fn minimal_png_bytes() -> Vec<u8> {
+    // Valid 8-byte PNG signature + minimal IHDR chunk payload.
+    vec![
+        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89,
+    ]
+}
+
+fn type_text(cx: &mut VisualTestContext, window: gpui::AnyWindowHandle, text: &str) {
+    for ch in text.chars() {
+        let s = ch.to_string();
+        cx.update_window(window, |_, window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: Keystroke {
+                        modifiers: Modifiers::none(),
+                        key: s.clone(),
+                        key_char: Some(s),
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                }),
+                cx,
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui::test]
+async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("t05-catalog-ficha-flow");
+    let db_path = temp.path().to_path_buf();
+    let png_path = db_path.parent().unwrap().join("muestra-reactivo.png");
+    std::fs::write(&png_path, minimal_png_bytes()).unwrap();
+
+    let picker_path = png_path.clone();
+    let test_picker: PhotoPickerHandler =
+        std::sync::Arc::new(move |_cx| Task::ready(Ok(Some(picker_path.clone()))));
+
+    let window = cx
+        .update(|cx| {
+            let path = db_path.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| DesktopRootView::from_db_path(path, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let root = window.root(&mut cx).unwrap();
+
+    // Inject test photo picker (avoids native modal file dialog in headless tests).
+    root.update(&mut cx, |r, _| {
+        r.set_photo_picker(test_picker);
+    });
+
+    // Navigate Tablero -> Catálogo and verify focus switches cleanly.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Catalog, window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, _| {
+        assert_eq!(r.active_section(), AppSection::Catalog);
+    });
+
+    let catalog = root.read_with(&cx, |r, _| r.catalog().clone());
+
+    // Create a new Supplier + Location + ExpirableConsumable item with Multi-UOM & ingested photo.
+    catalog.update_in(&mut cx, |cat, _window, cx| {
+        cat.set_active_tab(CatalogTab::Suppliers, cx);
+        cat.set_focus_field(CatalogFocusField::SupplierName, cx);
+    });
+    type_text(&mut cx, window.into(), "Lab Proveedor");
+    catalog.update_in(&mut cx, |cat, window, cx| {
+        assert!(cat.submit_supplier(window, cx));
+    });
+    cx.run_until_parked();
+
+    catalog.update_in(&mut cx, |cat, _window, cx| {
+        cat.set_active_tab(CatalogTab::Locations, cx);
+        cat.set_location_type(LocationType::Zone, cx);
+        cat.set_location_role(LocationRole::Reserve, cx);
+        cat.set_focus_field(CatalogFocusField::LocationName, cx);
+    });
+    type_text(&mut cx, window.into(), "Cámara Fría");
+    catalog.update_in(&mut cx, |cat, _window, cx| {
+        cat.set_focus_field(CatalogFocusField::LocationCode, cx);
+    });
+    type_text(&mut cx, window.into(), "FRIA-1");
+    catalog.update_in(&mut cx, |cat, window, cx| {
+        assert!(cat.submit_location(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Switch back to Items tab, trigger injected photo picker, add UOM pack, and save item.
+    catalog.update_in(&mut cx, |cat, window, cx| {
+        cat.set_active_tab(CatalogTab::Items, cx);
+        cat.set_item_kind(ItemKind::ExpirableConsumable, cx);
+        assert!(cat.trigger_pick_photo(window, cx));
+    });
+    cx.run_until_parked();
+
+    catalog.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::ItemName, cx);
+    });
+    type_text(&mut cx, window.into(), "Reactivo Glucosa Pro");
+    catalog.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::ItemSku, cx);
+    });
+    type_text(&mut cx, window.into(), "GLU-PRO-9");
+    catalog.update(&mut cx, |cat, cx| {
+        cat.set_uom_role(UomUsageRole::Purchase, cx);
+        cat.set_focus_field(CatalogFocusField::UomCode, cx);
+    });
+    type_text(&mut cx, window.into(), "BOX10");
+    catalog.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::UomLabel, cx);
+    });
+    type_text(&mut cx, window.into(), "Caja x10");
+    catalog.update_in(&mut cx, |cat, window, cx| {
+        assert!(cat.add_draft_uom(cx));
+        assert!(cat.submit_item(window, cx));
+    });
+    cx.run_until_parked();
+
+    let (new_item_id, cold_loc_id, shelf_loc_id, media_id, seeded_reagent_id) = {
+        let storage = Storage::open(&db_path).unwrap();
+        let ws_id = storage.active_workspace_id().unwrap().unwrap();
+        let items = storage.query_catalog_items(ws_id).unwrap();
+        let new_item = items
+            .iter()
+            .find(|it| it.sku.as_deref() == Some("GLU-PRO-9"))
+            .expect("created offline item must be folded in catalog query");
+        let mid = new_item.photo_media_id.expect("ingested photo_media_id");
+        let media = storage.get_media_entry(mid).unwrap().unwrap();
+        assert_eq!(media.upload_status, MediaUploadStatus::LocalPending);
+        assert!(Path::new(&media.local_path).is_file());
+
+        let locs = storage.query_catalog_locations(ws_id).unwrap();
+        let cold = locs.iter().find(|l| l.code == "FRIA-1").unwrap();
+        let shelf = locs.iter().find(|l| l.code == "EST-A").unwrap();
+        let reagent = items
+            .iter()
+            .find(|it| it.sku.as_deref() == Some("REA-GLU-500"))
+            .unwrap();
+        (new_item.id, cold.id, shelf.id, mid, reagent.id)
+    };
+
+    // Open Ficha for the new item -> verify ingested photo path, UOM, and intake a new batch.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_item_detail(new_item_id, window, cx);
+    });
+    cx.run_until_parked();
+    let detail_entity = root.read_with(&cx, |r, _| r.item_detail().clone());
+    detail_entity.read_with(&cx, |view, _| {
+        assert_eq!(root.read_with(&cx, |r, _| r.active_section()), AppSection::ItemDetail);
+        let d = view.data().unwrap();
+        assert_eq!(d.item.photo_media_id, Some(media_id));
+        assert!(d.photo_local_path.is_some());
+        assert_eq!(d.item.uoms.len(), 1);
+    });
+
+    // Submit Batch Intake (+5 units in Cámara Fría) then Transfer Out (2 units -> Estantería A).
+    detail_entity.update(&mut cx, |view, cx| {
+        view.set_intake_location(cold_loc_id, cx);
+        view.set_focus_field(ItemDetailFocusField::BatchCode, cx);
+    });
+    type_text(&mut cx, window.into(), "LOT-FRIA-01");
+    detail_entity.update(&mut cx, |view, cx| {
+        view.set_focus_field(ItemDetailFocusField::BatchExpiresAt, cx);
+    });
+    type_text(&mut cx, window.into(), "2027-06-30");
+    detail_entity.update(&mut cx, |view, cx| {
+        view.set_focus_field(ItemDetailFocusField::BatchQty, cx);
+        assert_eq!(view.focus_field(), ItemDetailFocusField::BatchQty);
+    });
+    cx.simulate_keystrokes("backspace");
+    type_text(&mut cx, window.into(), "5");
+    detail_entity.update_in(&mut cx, |view, window, cx| {
+        assert!(view.submit_batch_intake(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Transfer 2 units from Cámara Fría -> Estantería A.
+    detail_entity.update(&mut cx, |view, cx| {
+        view.set_transfer_locations(cold_loc_id, shelf_loc_id, cx);
+        view.set_focus_field(ItemDetailFocusField::TransferQty, cx);
+    });
+    cx.simulate_keystrokes("backspace");
+    type_text(&mut cx, window.into(), "2");
+    detail_entity.update_in(&mut cx, |view, window, cx| {
+        assert!(view.submit_transfer(window, cx));
+    });
+    cx.run_until_parked();
+
+    detail_entity.read_with(&cx, |view, _| {
+        let d = view.data().unwrap();
+        let cold_bal = d.balances.iter().find(|b| b.location_id == cold_loc_id).unwrap();
+        let shelf_bal = d.balances.iter().find(|b| b.location_id == shelf_loc_id).unwrap();
+        assert_eq!(cold_bal.folded_qty, 3);
+        assert_eq!(shelf_bal.folded_qty, 2);
+        assert_eq!(d.total_folded_qty, 5);
+        assert_eq!(d.batches.len(), 1);
+        assert_eq!(d.movements.len(), 2);
+    });
+
+    // Open seeded Reagent -> test Quarantine (blank blocked, non-blank succeeds) and Release.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_item_detail(seeded_reagent_id, window, cx);
+    });
+    cx.run_until_parked();
+
+    let (batch_id, batch_ver) = detail_entity.read_with(&cx, |view, _| {
+        let b = &view.data().unwrap().batches[0];
+        (b.id.unwrap(), b.version)
+    });
+
+    detail_entity.update_in(&mut cx, |view, window, cx| {
+        assert!(!view.trigger_quarantine(batch_id, batch_ver, window, cx));
+        assert!(view.feedback().unwrap().contains("obligatorio"));
+        view.set_focus_field(ItemDetailFocusField::QuarantineReason, cx);
+    });
+    type_text(&mut cx, window.into(), "Caja dañada");
+    detail_entity.update_in(&mut cx, |view, window, cx| {
+        assert!(view.trigger_quarantine(batch_id, batch_ver, window, cx));
+    });
+    cx.run_until_parked();
+
+    detail_entity.read_with(&cx, |view, _| {
+        let b = &view.data().unwrap().batches[0];
+        assert_eq!(b.status, magatzem_core::BatchStatus::Quarantined);
+        assert_eq!(b.quarantine_reason.as_deref(), Some("Caja dañada"));
+    });
+
+    // Back button returns to Dashboard.
+    detail_entity.update_in(&mut cx, |view, window, cx| {
+        view.trigger_back(window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, _| {
+        assert_eq!(r.active_section(), AppSection::Dashboard);
+    });
+
+    // Reopen SQLite from disk and verify folded state + outbox persistence.
+    drop(cx);
+    let reopened = DesktopAppService::open_existing(&db_path).unwrap();
+    let persisted_detail = reopened
+        .load_item_detail_data(new_item_id, local_civil_date())
+        .unwrap();
+    assert_eq!(persisted_detail.total_folded_qty, 5);
+    assert_eq!(persisted_detail.item.photo_media_id, Some(media_id));
+}
+
+#[gpui::test]
+async fn t08_desktop_cycle_count_batch_jump_and_incident_with_photo(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("t08-cc-incidents-flow");
+    let db_path = temp.path().to_path_buf();
+    let png_path = db_path.parent().unwrap().join("incidencia-foto.png");
+    std::fs::write(&png_path, minimal_png_bytes()).unwrap();
+    let picker_path = png_path.clone();
+    let test_picker: PhotoPickerHandler =
+        std::sync::Arc::new(move |_cx| Task::ready(Ok(Some(picker_path.clone()))));
+
+    let window = cx
+        .update(|cx| {
+            let path = db_path.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| DesktopRootView::from_db_path(path, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let root = window.root(&mut cx).unwrap();
+    root.update(&mut cx, |r, _| r.set_photo_picker(test_picker));
+
+    // 1. Open Cycle Count, submit +2 count on seeded Consumable (gloves: 12 -> 14).
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::CycleCount, window, cx);
+    });
+    cx.run_until_parked();
+
+    let cc_entity = root.read_with(&cx, |r, _| r.cycle_count().clone());
+    let (gloves_idx, reagent_idx, reagent_id) = cc_entity.read_with(&cx, |v, _| {
+        let rows = &v.data().rows;
+        let g = rows.iter().position(|r| r.sku.as_deref() == Some("GUA-NIT-M")).unwrap();
+        let e = rows.iter().position(|r| r.sku.as_deref() == Some("REA-GLU-500")).unwrap();
+        (g, e, rows[e].item_id)
+    });
+
+    cc_entity.update_in(&mut cx, |v, window, cx| {
+        v.select_row(gloves_idx, cx);
+        v.set_row_counted_text(gloves_idx, "14".to_string(), cx);
+        assert!(v.submit_cycle_count(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Dashboard alert/row reflects folded 14 immediately.
+    let dash_entity = root.read_with(&cx, |r, _| r.dashboard().clone());
+    dash_entity.read_with(&cx, |v, _| {
+        let gloves = v
+            .data()
+            .rows
+            .iter()
+            .find(|r| r.sku.as_deref() == Some("GUA-NIT-M"))
+            .unwrap();
+        assert_eq!(gloves.folded_qty, 14);
+    });
+
+    // 2. Expirable surplus on Reactivo (2 -> 5) blocks blind submit and jumps straight into Batch Intake.
+    cc_entity.update_in(&mut cx, |v, window, cx| {
+        v.set_focus_field(CycleCountFocusField::RowQty, cx);
+        v.select_row(reagent_idx, cx);
+        v.set_row_counted_text(reagent_idx, "5".to_string(), cx);
+        assert!(!v.submit_cycle_count(window, cx));
+        assert!(v.trigger_open_batch_intake(reagent_idx, window, cx));
+    });
+    cx.run_until_parked();
+
+    root.read_with(&cx, |r, app| {
+        assert_eq!(r.active_section(), AppSection::ItemDetail);
+        assert_eq!(
+            r.item_detail().read(app).data().unwrap().item.id,
+            reagent_id
+        );
+    });
+
+    // 3. Open IncidentsView, pick PNG photo + short note, create incident (<10 s flow), then resolve it.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Incidents, window, cx);
+    });
+    cx.run_until_parked();
+    let inc_entity = root.read_with(&cx, |r, _| r.incidents().clone());
+
+    inc_entity.update_in(&mut cx, |v, window, cx| {
+        v.set_draft_kind(IncidentKindVm::Damaged, cx);
+        assert!(v.trigger_pick_photo(window, cx));
+    });
+    cx.run_until_parked();
+
+    inc_entity.update(&mut cx, |v, cx| {
+        v.set_focus_field(IncidentFocusField::Notes, cx);
+    });
+    type_text(&mut cx, window.into(), "Envase roto");
+    inc_entity.update_in(&mut cx, |v, window, cx| {
+        assert!(v.submit_incident(window, cx));
+    });
+    cx.run_until_parked();
+
+    let created_inc_id = inc_entity.read_with(&cx, |v, _| {
+        let inc = &v.data().incidents[0];
+        assert_eq!(inc.kind, IncidentKindVm::Damaged);
+        assert_eq!(inc.status, IncidentStatusVm::Open);
+        assert!(inc.photo_media_id.is_some());
+        inc.id
+    });
+
+    // Verify outbox CreateIncident links pending IncidentPhoto via depends_on_json.
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let pending = storage.list_outbox_pending().unwrap();
+        let inc_op = pending
+            .iter()
+            .find(|o| o.action == "CreateIncident")
+            .expect("CreateIncident outbox row");
+        assert!(!inc_op.depends_on.is_empty());
+    }
+
+    // Resolve the incident and reopen SQLite from disk to verify persistence.
+    inc_entity.update_in(&mut cx, |v, window, cx| {
+        assert!(v.trigger_resolve(created_inc_id, IncidentStatusVm::Resolved, window, cx));
+    });
+    cx.run_until_parked();
+
+    drop(cx);
+    let reopened = DesktopAppService::open_existing(&db_path).unwrap();
+    let persisted_incs = reopened.load_incidents_data().unwrap();
+    assert_eq!(persisted_incs.incidents[0].status, IncidentStatusVm::Resolved);
+}
+
+#[gpui::test]
+async fn t11_desktop_whatsapp_restock_and_blind_receiving_end_to_end(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("t11-restock-blind-receiving");
+    let db_path = temp.path().to_path_buf();
+
+    let window = cx
+        .update(|cx| {
+            let path = db_path.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| DesktopRootView::from_db_path(path, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let root = window.root(&mut cx).unwrap();
+
+    // Seed supplier + assign both Consumable (ETQ-TER-50, qty=0) and Expirable (REA-GLU-500, qty=2)
+    // to the same supplier via Catalog offline ops so both appear in one restock card.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Catalog, window, cx);
+    });
+    cx.run_until_parked();
+
+    let catalog = root.read_with(&cx, |r, _| r.catalog().clone());
+    catalog.update_in(&mut cx, |cat, _window, cx| {
+        cat.set_active_tab(CatalogTab::Suppliers, cx);
+        cat.set_focus_field(CatalogFocusField::SupplierName, cx);
+    });
+    type_text(&mut cx, window.into(), "Suministros Central");
+    catalog.update_in(&mut cx, |cat, window, cx| {
+        assert!(cat.submit_supplier(window, cx));
+    });
+    cx.run_until_parked();
+
+    let (sup_id, labels_id, reagent_id) = catalog.read_with(&cx, |cat, _| {
+        let d = cat.data();
+        let sup = d.suppliers.iter().find(|s| s.name == "Suministros Central").unwrap().id;
+        let lbl = d.items.iter().find(|it| it.sku.as_deref() == Some("ETQ-TER-50")).unwrap().id;
+        let rgt = d.items.iter().find(|it| it.sku.as_deref() == Some("REA-GLU-500")).unwrap().id;
+        (sup, lbl, rgt)
+    });
+    for item_id in [labels_id, reagent_id] {
+        catalog.update_in(&mut cx, |cat, window, cx| {
+            cat.edit_item(item_id, cx);
+            cat.set_item_preferred_supplier(Some(sup_id), cx);
+            assert!(cat.submit_item(window, cx));
+        });
+        cx.run_until_parked();
+    }
+
+    // 1. Open RestockView, copy WhatsApp text, save Draft (blind_receiving=true), and send it.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Restock, window, cx);
+    });
+    cx.run_until_parked();
+
+    let restock_entity = root.read_with(&cx, |r, _| r.restock().clone());
+    let group_idx = restock_entity.read_with(&cx, |v, _| {
+        v.data()
+            .suggestion_groups
+            .iter()
+            .position(|g| g.supplier_id == Some(sup_id))
+            .expect("restock suggestion card for Suministros Central")
+    });
+
+    restock_entity.update_in(&mut cx, |v, window, cx| {
+        assert!(v.copy_whatsapp_for_group(group_idx, window, cx));
+        v.set_group_blind_receiving(group_idx, true, cx);
+        assert!(v.submit_draft_for_group(group_idx, window, cx));
+    });
+    cx.run_until_parked();
+
+    let clip = cx
+        .update(|_window, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+        .unwrap();
+    assert!(clip.contains("Suministros Central"));
+    assert!(clip.contains("Almacén Principal"));
+
+    let (order_id, order_ver) = restock_entity.read_with(&cx, |v, _| {
+        let ord = v
+            .data()
+            .orders
+            .iter()
+            .find(|o| o.supplier_id == Some(sup_id))
+            .unwrap();
+        assert_eq!(ord.status, RestockOrderStatusVm::Draft);
+        assert!(ord.blind_receiving);
+        (ord.id, ord.version)
+    });
+
+    restock_entity.update_in(&mut cx, |v, window, cx| {
+        assert!(v.trigger_send_order(order_id, order_ver, window, cx));
+    });
+    cx.run_until_parked();
+
+    // 2. Open ReceivingView -> blind_receiving hides requested_qty prior to confirm!
+    restock_entity.update_in(&mut cx, |v, window, cx| {
+        v.trigger_open_receiving(order_id, window, cx);
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, _| {
+        assert_eq!(r.active_section(), AppSection::Receiving);
+    });
+    assert!(cx.debug_bounds("recv-expected-qty-0").is_none());
+    assert!(cx.debug_bounds("recv-expected-qty-1").is_none());
+
+    let recv_entity = root.read_with(&cx, |r, _| r.receiving().clone());
+    let (lbl_idx, rgt_idx) = recv_entity.read_with(&cx, |v, _| {
+        let ord = &v.data().orders[0];
+        let l = ord.lines.iter().position(|x| x.item_id == labels_id).unwrap();
+        let r = ord.lines.iter().position(|x| x.item_id == reagent_id).unwrap();
+        (l, r)
+    });
+
+    // Progressive Disclosure: only Expirable line renders batch_code & expires_at fields.
+    if lbl_idx == 0 {
+        assert!(cx.debug_bounds("recv-batch-code-0").is_none());
+        assert!(cx.debug_bounds("recv-batch-code-1").is_some());
+    } else {
+        assert!(cx.debug_bounds("recv-batch-code-1").is_none());
+        assert!(cx.debug_bounds("recv-batch-code-0").is_some());
+    }
+
+    // Fill counted qtys (labels = 5 -> discrepancy vs requested par=8; reagent = 8 with batch+expiry) and confirm.
+    recv_entity.update_in(&mut cx, |v, window, cx| {
+        v.set_line_values(lbl_idx, "5".to_string(), None, None, cx);
+        v.set_line_values(
+            rgt_idx,
+            "8".to_string(),
+            Some("LOT-BLIND-1".to_string()),
+            Some("2028-02-01".to_string()),
+            cx,
+        );
+        assert!(v.submit_receive(window, cx));
+    });
+    cx.run_until_parked();
+
+    // Post-confirm reveals requested_qty & discrepancy!
+    assert!(cx.debug_bounds("recv-expected-qty-0").is_some());
+    recv_entity.read_with(&cx, |v, _| {
+        let ord = &v.data().orders[0];
+        assert_eq!(ord.status, RestockOrderStatusVm::Received);
+        assert!(ord.lines[lbl_idx].discrepancy_qty.unwrap_or(0) != 0);
+    });
+
+    // Reopen SQLite from disk and assert stock balance increased and batch persisted cleanly.
+    drop(cx);
+    let reopened = DesktopAppService::open_existing(&db_path).unwrap();
+    let detail = reopened
+        .load_item_detail_data(reagent_id, local_civil_date())
+        .unwrap();
+    assert_eq!(detail.total_folded_qty, 10); // seeded 2 + received 8
+    assert!(detail.batches.iter().any(|b| b.batch_code == "LOT-BLIND-1"));
+}
+
+#[gpui::test]
+async fn t13_desktop_analytics_templates_admin_rbac_tokens_and_rfid(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("t13-analytics-admin-rfid");
+    let db_path = temp.path().to_path_buf();
+
+    let window = cx
+        .update(|cx| {
+            let path = db_path.clone();
+            cx.open_window(Default::default(), |window, cx| {
+                cx.new(|cx| DesktopRootView::from_db_path(path, window, cx))
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let root = window.root(&mut cx).unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if root.read_with(&cx, |r, app| !r.dashboard().read(app).data().rows.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    // 1. Navigate to Analytics offline: shows offline notice, applies StarterTemplate offline.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Analytics, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("analytics-offline-notice").is_some());
+
+    let analytics = root.read_with(&cx, |r, _| r.analytics().clone());
+    analytics.update_in(&mut cx, |v, window, cx| {
+        v.trigger_apply_template(StarterTemplateProfileVm::Pharmacy, window, cx);
+    });
+    for _ in 0..100 {
+        cx.run_until_parked();
+        let storage = Storage::open(&db_path).unwrap();
+        if storage
+            .list_outbox_pending()
+            .unwrap()
+            .iter()
+            .any(|op| op.action == "ApplyStarterTemplate")
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    {
+        let storage = Storage::open(&db_path).unwrap();
+        let pending = storage.list_outbox_pending().unwrap();
+        assert!(pending.iter().any(|op| op.action == "ApplyStarterTemplate"));
+    }
+
+    // 2. Navigate to Admin: check Owner guard vs Member/Integration, then register + update RFID offline.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Admin, window, cx);
+    });
+    let admin = root.read_with(&cx, |r, _| r.workspace_admin().clone());
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if admin.read_with(&cx, |v, _| !v.data().items.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    admin.update(&mut cx, |v, cx| {
+        v.set_shell_context(WorkspaceRole::Integration, WorkspacePermissions::owner_all(), false, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("admin-owner-only-denied").is_some());
+
+    admin.update(&mut cx, |v, cx| {
+        v.set_shell_context(WorkspaceRole::Owner, WorkspacePermissions::owner_all(), false, cx);
+        v.select_tab(AdminTab::RfidTags, cx);
+        v.set_rfid_draft(
+            "E280T130001".to_string(),
+            Some("TID-T13-1".to_string()),
+            RfidTagType::Uhf,
+            RfidTargetType::ItemUnit,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    admin.update_in(&mut cx, |v, window, cx| {
+        v.trigger_save_rfid_tag(window, cx);
+    });
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if admin.read_with(&cx, |v, _| !v.data().rfid_tags.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    let created_tag_id = admin.read_with(&cx, |v, _| {
+        assert_eq!(v.data().rfid_tags.len(), 1);
+        assert_eq!(v.data().rfid_tags[0].epc, "E280T130001");
+        v.data().rfid_tags[0].id
+    });
+
+    // Edit existing RFID tag locally -> enqueues UpdateRfidTag.
+    admin.update_in(&mut cx, |v, window, cx| {
+        v.select_rfid_for_edit(created_tag_id, cx);
+        v.set_rfid_draft(
+            "E280T130002".to_string(),
+            Some("TID-T13-2".to_string()),
+            RfidTagType::Uhf,
+            RfidTargetType::ItemUnit,
+            cx,
+        );
+        v.trigger_save_rfid_tag(window, cx);
+    });
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if admin.read_with(&cx, |v, _| {
+            v.data()
+                .rfid_tags
+                .first()
+                .is_some_and(|t| t.epc == "E280T130002")
+        }) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    drop(cx);
+    let reopened = DesktopAppService::open_existing(&db_path).unwrap();
+    let persisted = reopened.load_workspace_admin_data(false).unwrap();
+    assert_eq!(persisted.rfid_tags.len(), 1);
+    assert_eq!(persisted.rfid_tags[0].epc, "E280T130002");
+
+    let storage = Storage::open(&db_path).unwrap();
+    let pending = storage.list_outbox_pending().unwrap();
+    assert!(pending.iter().any(|op| op.action == "RegisterRfidTag"));
+    assert!(pending.iter().any(|op| op.action == "UpdateRfidTag"));
 }

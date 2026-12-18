@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -7,11 +7,14 @@ use gpui::{
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
-    CountingUnit, ItemKind, StockStatus, StockThresholds, derive_stock_status,
-    suggested_restock_qty,
+    CountingUnit, ItemKind, StockStatus, StockThresholds, WorkspacePermissions, WorkspaceRole,
+    derive_stock_status, suggested_restock_qty,
 };
 use uuid::Uuid;
 
+use crate::review_panel::{
+    ConflictDiscardRequest, FailedMediaViewModel, PendingReviewViewModel, render_review_panel,
+};
 use crate::theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
 
 /// Callback invoked when the operator triggers `-1` or `+1` on a dashboard row.
@@ -19,6 +22,44 @@ pub type QuickAdjustHandler = Arc<dyn Fn(QuickAdjustRequest, &mut Window, &mut A
 
 /// Optional callback translating raw desktop keystrokes into a decoded HID scan string.
 pub type HidKeyHandler = Arc<dyn Fn(&KeyDownEvent) -> Option<String> + Send + Sync>;
+
+/// Callback invoked when the operator clicks `Reintentar` on a «Por revisar» conflict.
+pub type ConflictRetryHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator clicks `Descartar` on a «Por revisar» conflict.
+pub type ConflictDiscardHandler =
+    Arc<dyn Fn(ConflictDiscardRequest, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator clicks `Reintentar subida` on failed media.
+pub type MediaRetryHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator initiates goauthentik OIDC PKCE sign-in.
+pub type AuthStartHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator cancels an in-flight goauthentik OIDC sign-in.
+pub type AuthCancelHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator selects one active workspace from `/v1/auth/me`.
+pub type WorkspaceSelectHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + Send + Sync>;
+
+/// Callback invoked when the operator opens an item's detail view («Ficha»).
+pub type ItemSelectHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + Send + Sync>;
+
+/// Compact view model for choosing among active workspaces returned by `/v1/auth/me`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceOptionViewModel {
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub role_label: String,
+}
+
+/// Explicit keyboard focus routing target preventing auth panel shortcuts from leaking to search/HID.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FocusTarget {
+    #[default]
+    Search,
+    AuthPanel,
+}
 
 /// Non-color-alone status indicator (`icon + label`) required for all stock states.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,14 +146,44 @@ pub struct DashboardRowViewModel {
 }
 
 /// Complete dashboard state delivered asynchronously to `DailyDashboardView`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardData {
     pub workspace_name: String,
+    pub role: WorkspaceRole,
+    pub permissions: WorkspacePermissions,
     pub locations: Vec<DashboardLocationOption>,
     pub alerts: DashboardAlertCounts,
     pub pending_review_item_ids: Vec<Uuid>,
     pub pending_review_summary: Option<String>,
+    pub pending_review: Vec<PendingReviewViewModel>,
+    pub failed_media: Vec<FailedMediaViewModel>,
     pub rows: Vec<DashboardRowViewModel>,
+}
+
+impl Default for DashboardData {
+    fn default() -> Self {
+        Self {
+            workspace_name: String::new(),
+            role: WorkspaceRole::Member,
+            permissions: WorkspacePermissions::none(),
+            locations: Vec::new(),
+            alerts: DashboardAlertCounts::default(),
+            pending_review_item_ids: Vec::new(),
+            pending_review_summary: None,
+            pending_review: Vec::new(),
+            failed_media: Vec::new(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl DashboardData {
+    /// Returns the total actionable count for «Por revisar» (`pending_review + failed_media`).
+    #[must_use]
+    pub fn effective_pending_review_count(&self) -> usize {
+        let items = self.pending_review.len().saturating_add(self.failed_media.len());
+        self.alerts.pending_review.max(items)
+    }
 }
 
 /// Quick `-1`/`+1` stock adjustment request emitted to the application service.
@@ -154,11 +225,24 @@ pub struct DailyDashboardView {
     palette: WarehousePalette,
     data: DashboardData,
     filters: DashboardFilterState,
+    focus_target: FocusTarget,
+    auth_prompt_visible: bool,
+    auth_waiting_browser: bool,
+    auth_error: Option<SharedString>,
+    workspace_choices: Vec<WorkspaceOptionViewModel>,
+    reconciling_ids: HashSet<Uuid>,
     loading: bool,
     fatal_error: Option<SharedString>,
     feedback_banner: Option<SharedString>,
     on_adjust: Option<QuickAdjustHandler>,
     on_hid_key: Option<HidKeyHandler>,
+    on_retry_conflict: Option<ConflictRetryHandler>,
+    on_discard_conflict: Option<ConflictDiscardHandler>,
+    on_retry_failed_media: Option<MediaRetryHandler>,
+    on_auth_start: Option<AuthStartHandler>,
+    on_auth_cancel: Option<AuthCancelHandler>,
+    on_workspace_select: Option<WorkspaceSelectHandler>,
+    on_open_item: Option<ItemSelectHandler>,
 }
 
 impl DailyDashboardView {
@@ -170,11 +254,24 @@ impl DailyDashboardView {
             palette: WarehousePalette::dark(),
             data,
             filters: DashboardFilterState::default(),
+            focus_target: FocusTarget::Search,
+            auth_prompt_visible: false,
+            auth_waiting_browser: false,
+            auth_error: None,
+            workspace_choices: Vec::new(),
+            reconciling_ids: HashSet::new(),
             loading: false,
             fatal_error: None,
             feedback_banner: None,
             on_adjust: None,
             on_hid_key: None,
+            on_retry_conflict: None,
+            on_discard_conflict: None,
+            on_retry_failed_media: None,
+            on_auth_start: None,
+            on_auth_cancel: None,
+            on_workspace_select: None,
+            on_open_item: None,
         }
     }
 
@@ -192,20 +289,284 @@ impl DailyDashboardView {
         self
     }
 
+    /// Attaches the handler for retrying a conflicted/rejected outbox operation.
+    #[must_use]
+    pub fn with_on_retry_conflict(mut self, handler: ConflictRetryHandler) -> Self {
+        self.on_retry_conflict = Some(handler);
+        self
+    }
+
+    /// Attaches the handler for discarding a conflicted/rejected outbox operation.
+    #[must_use]
+    pub fn with_on_discard_conflict(mut self, handler: ConflictDiscardHandler) -> Self {
+        self.on_discard_conflict = Some(handler);
+        self
+    }
+
+    /// Attaches the handler for requeuing a failed Garage media upload.
+    #[must_use]
+    pub fn with_on_retry_failed_media(mut self, handler: MediaRetryHandler) -> Self {
+        self.on_retry_failed_media = Some(handler);
+        self
+    }
+
+    /// Attaches the handler invoked when starting the goauthentik browser sign-in flow.
+    #[must_use]
+    pub fn with_on_auth_start(mut self, handler: AuthStartHandler) -> Self {
+        self.on_auth_start = Some(handler);
+        self
+    }
+
+    /// Attaches the handler invoked when canceling an in-flight goauthentik sign-in flow.
+    #[must_use]
+    pub fn with_on_auth_cancel(mut self, handler: AuthCancelHandler) -> Self {
+        self.on_auth_cancel = Some(handler);
+        self
+    }
+
+    /// Attaches the handler invoked when the operator picks an active workspace.
+    #[must_use]
+    pub fn with_on_workspace_select(mut self, handler: WorkspaceSelectHandler) -> Self {
+        self.on_workspace_select = Some(handler);
+        self
+    }
+
+    /// Attaches the handler invoked when the operator opens an item's detail view.
+    #[must_use]
+    pub fn with_on_open_item(mut self, handler: ItemSelectHandler) -> Self {
+        self.on_open_item = Some(handler);
+        self
+    }
+
     /// Replaces the dashboard snapshot with authoritative data from SQLite.
     pub fn replace_data(&mut self, data: DashboardData, cx: &mut Context<Self>) {
         if self.filters.alert_filter == AlertFilter::PendingReview
-            && data.alerts.pending_review == 0
+            && data.effective_pending_review_count() == 0
         {
             self.filters.alert_filter = AlertFilter::All;
         }
         if self.filters.alert_filter == AlertFilter::Expired && data.alerts.expired == 0 {
             self.filters.alert_filter = AlertFilter::All;
         }
+        self.reconciling_ids.clear();
         self.loading = false;
         self.fatal_error = None;
         self.data = data;
         cx.notify();
+    }
+
+    /// Clears any pending «Por revisar» busy indicators after an action finishes or errors.
+    pub fn clear_reconciling(&mut self, cx: &mut Context<Self>) {
+        if !self.reconciling_ids.is_empty() {
+            self.reconciling_ids.clear();
+            cx.notify();
+        }
+    }
+
+    /// Shows the goauthentik session panel (with optional Spanish reason/message).
+    pub fn show_auth_prompt(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.auth_prompt_visible = true;
+        self.auth_waiting_browser = false;
+        self.auth_error = message;
+        self.workspace_choices.clear();
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+    }
+
+    /// Hides the goauthentik session panel and returns focus to search/HID scanning.
+    pub fn hide_auth_prompt(&mut self, cx: &mut Context<Self>) {
+        self.auth_prompt_visible = false;
+        self.auth_waiting_browser = false;
+        self.auth_error = None;
+        self.workspace_choices.clear();
+        self.focus_target = FocusTarget::Search;
+        cx.notify();
+    }
+
+    /// Updates whether the desktop client is currently waiting for the browser OIDC callback.
+    pub fn set_auth_waiting_browser(&mut self, waiting: bool, cx: &mut Context<Self>) {
+        self.loading = false;
+        self.auth_prompt_visible = true;
+        self.auth_waiting_browser = waiting;
+        if waiting {
+            self.auth_error = None;
+            self.workspace_choices.clear();
+        }
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+    }
+
+    /// Displays the compact active-workspace picker when `/v1/auth/me` returns multiple workspaces.
+    pub fn show_workspace_selector(
+        &mut self,
+        choices: Vec<WorkspaceOptionViewModel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.loading = false;
+        self.auth_prompt_visible = true;
+        self.auth_waiting_browser = false;
+        self.auth_error = None;
+        self.workspace_choices = choices;
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+    }
+
+    /// Updates an authentication error while keeping the goauthentik panel interactive.
+    pub fn set_auth_error(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
+        self.auth_prompt_visible = true;
+        self.auth_waiting_browser = false;
+        self.auth_error = message;
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+    }
+
+    /// Routes keyboard input explicitly to search or the auth panel.
+    pub fn set_focus_target(&mut self, target: FocusTarget, cx: &mut Context<Self>) {
+        let next = if self.auth_prompt_visible {
+            target
+        } else {
+            FocusTarget::Search
+        };
+        if self.focus_target != next {
+            self.focus_target = next;
+            cx.notify();
+        }
+    }
+
+    /// Returns the active keyboard routing target.
+    #[must_use]
+    pub const fn focus_target(&self) -> FocusTarget {
+        if self.auth_prompt_visible {
+            self.focus_target
+        } else {
+            FocusTarget::Search
+        }
+    }
+
+    /// Returns whether the goauthentik session panel is currently visible.
+    #[must_use]
+    pub const fn auth_prompt_visible(&self) -> bool {
+        self.auth_prompt_visible
+    }
+
+    /// Returns whether an OIDC browser login is currently awaiting confirmation.
+    #[must_use]
+    pub const fn auth_waiting_browser(&self) -> bool {
+        self.auth_waiting_browser
+    }
+
+    /// Returns active workspace choices awaiting operator selection.
+    #[must_use]
+    pub fn workspace_choices(&self) -> &[WorkspaceOptionViewModel] {
+        &self.workspace_choices
+    }
+
+    /// Triggers initiating the goauthentik browser sign-in flow.
+    pub fn trigger_start_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.auth_waiting_browser {
+            return false;
+        }
+        self.auth_waiting_browser = true;
+        self.auth_error = None;
+        self.workspace_choices.clear();
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+
+        if let Some(handler) = self.on_auth_start.clone() {
+            handler(window, cx);
+        }
+        true
+    }
+
+    /// Triggers canceling an in-flight goauthentik browser sign-in flow.
+    pub fn trigger_cancel_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.auth_waiting_browser {
+            return false;
+        }
+        self.auth_waiting_browser = false;
+        cx.notify();
+
+        if let Some(handler) = self.on_auth_cancel.clone() {
+            handler(window, cx);
+        }
+        true
+    }
+
+    /// Triggers selecting a workspace from the active list returned by `/v1/auth/me`.
+    pub fn trigger_select_workspace(
+        &mut self,
+        workspace_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self
+            .workspace_choices
+            .iter()
+            .any(|opt| opt.workspace_id == workspace_id)
+        {
+            return false;
+        }
+        self.workspace_choices.clear();
+        self.auth_waiting_browser = true;
+        self.auth_error = None;
+        cx.notify();
+
+        if let Some(handler) = self.on_workspace_select.clone() {
+            handler(workspace_id, window, cx);
+        }
+        true
+    }
+
+    fn begin_reconciling(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        if !self.reconciling_ids.insert(id) {
+            return false;
+        }
+        self.feedback_banner = None;
+        cx.notify();
+        true
+    }
+
+    /// Triggers reconciliation retry for `operation_id`.
+    pub fn trigger_retry_conflict(
+        &mut self,
+        operation_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.begin_reconciling(operation_id, cx)
+            && let Some(handler) = self.on_retry_conflict.clone()
+        {
+            handler(operation_id, window, cx);
+        }
+    }
+
+    /// Triggers discard (single or cascade) for a conflicted operation.
+    pub fn trigger_discard_conflict(
+        &mut self,
+        request: ConflictDiscardRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.begin_reconciling(request.operation_id, cx)
+            && let Some(handler) = self.on_discard_conflict.clone()
+        {
+            handler(request, window, cx);
+        }
+    }
+
+    /// Triggers requeue/retry for a failed Garage media upload.
+    pub fn trigger_retry_failed_media(
+        &mut self,
+        media_id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.begin_reconciling(media_id, cx)
+            && let Some(handler) = self.on_retry_failed_media.clone()
+        {
+            handler(media_id, window, cx);
+        }
     }
 
     /// Updates whether the initial local SQLite load is still running.
@@ -434,9 +795,14 @@ impl DailyDashboardView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_target() != FocusTarget::Search {
+            self.handle_auth_panel_key_down(event, window, cx);
+            return;
+        }
+
         if let Some(hid) = &self.on_hid_key
             && let Some(scanned) = hid(event)
         {
@@ -468,15 +834,202 @@ impl DailyDashboardView {
             return;
         }
 
-        if let Some(text) = event.keystroke.key_char.as_deref() {
-            let mut chars = text.chars();
-            if let (Some(ch), None) = (chars.next(), chars.next())
-                && !ch.is_control()
-            {
-                self.filters.search_query.push(ch);
-                cx.notify();
+        if let Some(ch) = single_printable_char(event.keystroke.key_char.as_deref()) {
+            self.filters.search_query.push(ch);
+            cx.notify();
+        }
+    }
+
+    fn handle_auth_panel_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key.eq_ignore_ascii_case("enter") {
+            if !self.auth_waiting_browser && self.workspace_choices.is_empty() {
+                self.trigger_start_auth(window, cx);
+            }
+            return;
+        }
+
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.auth_waiting_browser {
+                self.trigger_cancel_auth(window, cx);
+            } else {
+                self.set_focus_target(FocusTarget::Search, cx);
             }
         }
+    }
+
+    fn render_auth_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let panel_border = if self.focus_target() == FocusTarget::AuthPanel {
+            p.border_active
+        } else {
+            p.border_subtle
+        };
+
+        let hint = if !self.workspace_choices.is_empty() {
+            "Elige el almacén a sincronizar"
+        } else if self.auth_waiting_browser {
+            "Completa el acceso en tu navegador"
+        } else {
+            "Autenticación segura vía goauthentik (PKCE)"
+        };
+
+        let mut panel = div()
+            .id("auth-panel")
+            .debug_selector(|| "auth-panel".to_string())
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(panel_border)
+            .bg(p.surface_bg)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("🔑 Sesión con Authentik"),
+                    )
+                    .child(div().text_xs().text_color(p.text_muted).child(hint)),
+            )
+            .when_some(self.auth_error.clone(), |el, err| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(p.banner_border)
+                        .bg(p.banner_bg)
+                        .text_xs()
+                        .text_color(p.critical_fg)
+                        .child(format!("✕ {err}")),
+                )
+            });
+
+        if !self.workspace_choices.is_empty() {
+            let mut choices_row = div().flex().flex_wrap().items_center().gap_2();
+            for opt in &self.workspace_choices {
+                let ws_id = opt.workspace_id;
+                let choice_id = format!("ws-choice-{ws_id}");
+                let choice_selector = choice_id.clone();
+                let label = format!("🏢 {} · {}", opt.name, opt.role_label);
+                choices_row = choices_row.child(
+                    div()
+                        .id(ElementId::Name(choice_id.into()))
+                        .debug_selector(move || choice_selector.clone())
+                        .min_h(px(QUICK_ACTION_MIN_PX))
+                        .px_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(p.border_active)
+                        .bg(p.elevated_bg)
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(p.text_primary)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.trigger_select_workspace(ws_id, window, cx);
+                        }))
+                        .child(label),
+                );
+            }
+            panel = panel
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .child("Selecciona un almacén activo:"),
+                )
+                .child(choices_row);
+        } else if self.auth_waiting_browser {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(p.warning_bg)
+                            .text_xs()
+                            .text_color(p.warning_fg)
+                            .child("◷ Esperando confirmación en el navegador…"),
+                    )
+                    .child(
+                        div()
+                            .id("auth-cancel-btn")
+                            .debug_selector(|| "auth-cancel-btn".to_string())
+                            .min_h(px(QUICK_ACTION_MIN_PX))
+                            .px_4()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.banner_border)
+                            .bg(p.critical_bg)
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.critical_fg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_cancel_auth(window, cx);
+                            }))
+                            .child("✕ Cancelar"),
+                    ),
+            );
+        } else {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("auth-start-btn")
+                            .debug_selector(|| "auth-start-btn".to_string())
+                            .min_h(px(QUICK_ACTION_MIN_PX))
+                            .px_4()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(p.border_active)
+                            .bg(p.accent_bg)
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(p.accent_fg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.trigger_start_auth(window, cx);
+                            }))
+                            .child("🔑 Iniciar sesión con Authentik"),
+                    ),
+            );
+        }
+
+        panel
     }
 
     fn render_header(&self) -> impl IntoElement {
@@ -571,13 +1124,14 @@ impl DailyDashboardView {
             cx,
         ));
 
-        // Silent sync policy: surface «Por revisar» only when conflicts or rejections exist.
-        if alerts.pending_review > 0 {
+        // Silent sync policy: surface «Por revisar» only when conflicts or failed media exist.
+        let pending_review_count = self.data.effective_pending_review_count();
+        if pending_review_count > 0 {
             band = band.child(self.render_alert_card(
                 "alert-pending-review",
                 "!",
                 "Por revisar",
-                alerts.pending_review,
+                pending_review_count,
                 AlertFilter::PendingReview,
                 p.critical_bg,
                 p.critical_fg,
@@ -707,12 +1261,19 @@ impl DailyDashboardView {
             ));
         }
 
+        let search_border = if self.focus_target() == FocusTarget::Search && self.auth_prompt_visible {
+            p.border_active
+        } else {
+            p.border_subtle
+        };
+
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(
                 div()
+                    .id("search-filter-box")
                     .min_h(px(44.0))
                     .flex()
                     .items_center()
@@ -722,8 +1283,12 @@ impl DailyDashboardView {
                     .py_1()
                     .rounded_md()
                     .border_1()
-                    .border_color(p.border_subtle)
+                    .border_color(search_border)
                     .bg(p.surface_bg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.set_focus_target(FocusTarget::Search, cx);
+                    }))
                     .child(div().text_sm().text_color(search_color).child(search_text))
                     .when(!self.filters.search_query.is_empty(), |row| {
                         row.child(
@@ -817,8 +1382,11 @@ impl DailyDashboardView {
 
         let minus_id = format!("{row_key}-minus");
         let plus_id = format!("{row_key}-plus");
+        let detail_id = format!("{row_key}-detail");
         let minus_selector = minus_id.clone();
         let plus_selector = plus_id.clone();
+        let detail_selector = detail_id.clone();
+        let has_open_item = self.on_open_item.is_some();
 
         div()
             .id(ElementId::Name(row_key.clone().into()))
@@ -984,7 +1552,33 @@ impl DailyDashboardView {
                                         );
                                     }))
                                     .child("+1"),
-                            ),
+                            )
+                            .when(has_open_item, |actions| {
+                                actions.child(
+                                    div()
+                                        .id(ElementId::Name(detail_id.into()))
+                                        .debug_selector(move || detail_selector.clone())
+                                        .min_h(px(QUICK_ACTION_MIN_PX))
+                                        .px_2p5()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .bg(p.surface_bg)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if let Some(handler) = this.on_open_item.clone() {
+                                                handler(item_id, window, cx);
+                                            }
+                                        }))
+                                        .child("Ficha →"),
+                                )
+                            }),
                     ),
             )
     }
@@ -1000,13 +1594,16 @@ impl Render for DailyDashboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let filtered = self.filtered_rows();
-        let review_notice = (self.filters.alert_filter == AlertFilter::PendingReview
-            && self.data.alerts.pending_review > 0)
+        let show_actionable_review = self.filters.alert_filter == AlertFilter::PendingReview
+            && (!self.data.pending_review.is_empty() || !self.data.failed_media.is_empty());
+        let review_notice = (!show_actionable_review
+            && self.filters.alert_filter == AlertFilter::PendingReview
+            && self.data.effective_pending_review_count() > 0)
             .then(|| {
                 self.data.pending_review_summary.clone().unwrap_or_else(|| {
                     format!(
                         "Por revisar: {} operación(es) con conflicto o rechazo esperan conciliación al sincronizar.",
-                        self.data.alerts.pending_review
+                        self.data.effective_pending_review_count()
                     )
                 })
             });
@@ -1058,6 +1655,9 @@ impl Render for DailyDashboardView {
             .bg(p.app_bg)
             .text_color(p.text_primary)
             .child(self.render_header())
+            .when(self.auth_prompt_visible, |root| {
+                root.child(self.render_auth_panel(cx))
+            })
             .child(self.render_alert_band(cx))
             .child(self.render_filter_bar(cx))
             .when_some(self.fatal_error.clone(), |root, msg| {
@@ -1074,6 +1674,15 @@ impl Render for DailyDashboardView {
                         .text_color(p.critical_fg)
                         .child(format!("✕ {msg}")),
                 )
+            })
+            .when(show_actionable_review, |root| {
+                root.child(render_review_panel(
+                    p,
+                    &self.data.pending_review,
+                    &self.data.failed_media,
+                    &self.reconciling_ids,
+                    cx,
+                ))
             })
             .when_some(review_notice, |root, notice| {
                 root.child(
@@ -1106,6 +1715,15 @@ impl Render for DailyDashboardView {
                 )
             })
             .child(list)
+    }
+}
+
+fn single_printable_char(key_char: Option<&str>) -> Option<char> {
+    let text = key_char?;
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(ch), None) if !ch.is_control() => Some(ch),
+        _ => None,
     }
 }
 

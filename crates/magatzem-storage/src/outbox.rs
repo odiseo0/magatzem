@@ -1,8 +1,9 @@
 use std::collections::{HashSet, VecDeque};
 
+use chrono::NaiveDate;
 use magatzem_core::{
-    ApiErrorCode, BatchStatus, CaptureMethod, ItemKind, MAX_BASE_QTY, MovementKind, OutboxStatus,
-    WorkspacePermissions,
+    ApiErrorCode, AssetStatus, BatchStatus, CaptureMethod, ItemKind, MAX_BASE_QTY, MovementKind,
+    OutboxStatus, WorkspacePermissions,
 };
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -14,37 +15,65 @@ use crate::db::{
 };
 use crate::error::{StorageError, StorageResult};
 use crate::media_queue::MediaUploadStatus;
+use crate::ops_outbox::{
+    load_active_batch_status_intents, load_extra_stock_deltas, push_unique_dep,
+    resolve_active_entity_with_op, resolve_active_item_with_op,
+};
 
 /// Maximum `depends_on` entries permitted per outbox operation (`docs/database-schema.md` §4.2).
 pub const MAX_OUTBOX_DEPENDS_ON: usize = 8;
 
-/// Payload for `RecordMovement` matching `docs/api-v1.md` §2.9.
+/// Payload for `RecordMovement` matching `SyncRecordMovementPayload` in `contracts/api-v1/schemas.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecordMovementPayload {
     pub item_id: Uuid,
     pub location_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_location_id: Option<Uuid>,
     pub movement_kind: MovementKind,
     pub capture_method: CaptureMethod,
     pub qty_delta: i32,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<Uuid>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rfid_tag_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_cost: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_sale_price: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_asset_status: Option<AssetStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
-/// Optimistic delta stored in `local_intents.delta_json` for stock folding.
+/// Optimistic delta stored in `local_intents.delta_json` for stock folding (including transfers & new batches).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StockDeltaIntent {
     pub workspace_id: Uuid,
     pub item_id: Uuid,
     pub location_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_location_id: Option<Uuid>,
     pub movement_kind: MovementKind,
     pub capture_method: CaptureMethod,
     pub qty_delta: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_asset_status: Option<AssetStatus>,
 }
 
 /// Input parameters to record an offline stock movement (`-1`, `+1`, etc.) locally.
@@ -59,6 +88,37 @@ pub struct EnqueueMovementInput {
     pub batch_id: Option<Uuid>,
     pub reason: Option<String>,
     pub depends_on: Vec<Uuid>,
+}
+
+/// Extended movement input supporting transfers (`transfer_out`), batch intake (`batch_code` +
+/// `expires_at`), cost/price metadata, RFID tag references, and `asset_status_change`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueExtendedMovementInput {
+    pub base: EnqueueMovementInput,
+    pub target_location_id: Option<Uuid>,
+    pub batch_code: Option<String>,
+    pub expires_at: Option<NaiveDate>,
+    pub rfid_tag_id: Option<Uuid>,
+    pub unit_cost: Option<String>,
+    pub unit_sale_price: Option<String>,
+    pub currency: Option<String>,
+    pub new_asset_status: Option<AssetStatus>,
+}
+
+impl From<EnqueueMovementInput> for EnqueueExtendedMovementInput {
+    fn from(base: EnqueueMovementInput) -> Self {
+        Self {
+            base,
+            target_location_id: None,
+            batch_code: None,
+            expires_at: None,
+            rfid_tag_id: None,
+            unit_cost: None,
+            unit_sale_price: None,
+            currency: None,
+            new_asset_status: None,
+        }
+    }
 }
 
 /// Confirmation returned when a local stock movement is atomically queued.
@@ -150,31 +210,66 @@ impl Storage {
         &mut self,
         input: EnqueueMovementInput,
     ) -> StorageResult<EnqueuedMovement> {
+        self.enqueue_extended_movement(input.into())
+    }
+
+    /// Atomically enqueues a full `RecordMovement` operation (`transfer_out`, batch intake with
+    /// `batch_code` + `expires_at`, `asset_status_change`, etc.) inside `BEGIN IMMEDIATE`, auto-chaining
+    /// any pending offline `CreateItem` / `CreateLocation` operations into `depends_on_json`.
+    pub fn enqueue_extended_movement(
+        &mut self,
+        input: EnqueueExtendedMovementInput,
+    ) -> StorageResult<EnqueuedMovement> {
+        let base = input.base;
         let payload = RecordMovementPayload {
-            item_id: input.item_id,
-            location_id: input.location_id,
-            movement_kind: input.movement_kind,
-            capture_method: input.capture_method,
-            qty_delta: input.qty_delta,
-            batch_id: input.batch_id,
-            reason: input.reason,
+            item_id: base.item_id,
+            location_id: base.location_id,
+            target_location_id: input.target_location_id,
+            movement_kind: base.movement_kind,
+            capture_method: base.capture_method,
+            qty_delta: base.qty_delta,
+            batch_id: base.batch_id,
+            batch_code: input
+                .batch_code
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            expires_at: input.expires_at,
+            rfid_tag_id: input.rfid_tag_id,
+            unit_cost: input
+                .unit_cost
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            unit_sale_price: input
+                .unit_sale_price
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            currency: input
+                .currency
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            new_asset_status: input.new_asset_status,
+            reason: base.reason,
         };
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        validate_depends_on(&tx, &input.depends_on)?;
-        let (folded_qty_after, intent_delta) =
-            validate_and_compute_movement_delta(&tx, input.workspace_id, &payload)?;
+        let mut depends_on = base.depends_on;
+        let (folded_qty_after, intent_delta, auto_deps) =
+            validate_and_compute_movement_delta(&tx, base.workspace_id, &payload)?;
+        for dep in auto_deps {
+            push_unique_dep(&mut depends_on, dep)?;
+        }
+        validate_depends_on(&tx, &depends_on)?;
 
         let operation_id = Uuid::now_v7();
         let now = now_rfc3339_utc();
 
         let payload_json = serde_json::to_string(&payload)?;
-        let depends_on_json = serde_json::to_string(&input.depends_on)?;
+        let depends_on_json = serde_json::to_string(&depends_on)?;
         let delta_json = serde_json::to_string(&intent_delta)?;
 
         let status_sql = enum_to_sql(&OutboxStatus::Pending)?;
-        let item_id_str = input.item_id.to_string();
+        let item_id_str = base.item_id.to_string();
 
         tx.execute(
             "INSERT INTO sync_outbox (
@@ -691,7 +786,7 @@ fn validate_and_compute_movement_delta(
     conn: &Connection,
     workspace_id: Uuid,
     payload: &RecordMovementPayload,
-) -> StorageResult<(u32, StockDeltaIntent)> {
+) -> StorageResult<(u32, StockDeltaIntent, Vec<Uuid>)> {
     validate_movement_delta_sign(payload.movement_kind, payload.qty_delta)?;
 
     if let Some(reason) = &payload.reason
@@ -705,8 +800,97 @@ fn validate_and_compute_movement_delta(
     let perms = load_workspace_permissions(conn, workspace_id)?;
     check_movement_permission(payload.movement_kind, perms)?;
 
-    let item_kind = ensure_active_item(conn, workspace_id, payload.item_id)?;
-    ensure_active_entity(conn, "locations_view", workspace_id, payload.location_id)?;
+    let mut auto_deps = Vec::new();
+    let (item_kind, item_dep) = resolve_active_item_with_op(conn, workspace_id, payload.item_id)?;
+    if let Some(op) = item_dep {
+        auto_deps.push(op);
+    }
+    if let Some(op) =
+        resolve_active_entity_with_op(conn, "locations_view", workspace_id, payload.location_id)?
+    {
+        auto_deps.push(op);
+    }
+
+    if payload.movement_kind == MovementKind::AssetStatusChange {
+        if item_kind != ItemKind::ReusableAsset {
+            return Err(StorageError::InvalidInput {
+                message: "asset_status_change is only valid for reusable_asset items".to_string(),
+            });
+        }
+        if payload.new_asset_status.is_none() {
+            return Err(StorageError::InvalidInput {
+                message: "asset_status_change requires new_asset_status".to_string(),
+            });
+        }
+    }
+
+    if payload.movement_kind == MovementKind::TransferOut {
+        let Some(target_loc) = payload.target_location_id else {
+            return Err(StorageError::InvalidInput {
+                message: "transfer_out requires target_location_id".to_string(),
+            });
+        };
+        if target_loc == payload.location_id {
+            return Err(StorageError::InvalidInput {
+                message: "transfer_out target_location_id must differ from location_id".to_string(),
+            });
+        }
+        if let Some(op) =
+            resolve_active_entity_with_op(conn, "locations_view", workspace_id, target_loc)?
+        {
+            auto_deps.push(op);
+        }
+
+        let transfer_qty = i64::from(payload.qty_delta).checked_neg().ok_or(
+            StorageError::QuantityOverflow {
+                item_id: payload.item_id,
+                location_id: target_loc,
+                resulting_qty: i64::MAX,
+            },
+        )?;
+        let (dst_accepted, dst_pending, _) =
+            read_folded_balance_parts(conn, workspace_id, payload.item_id, target_loc)?;
+        let dst_resulting = i64::from(dst_accepted)
+            .checked_add(dst_pending)
+            .and_then(|v| v.checked_add(transfer_qty))
+            .ok_or(StorageError::QuantityOverflow {
+                item_id: payload.item_id,
+                location_id: target_loc,
+                resulting_qty: i64::MAX,
+            })?;
+        if dst_resulting > i64::from(MAX_BASE_QTY) {
+            return Err(StorageError::QuantityOverflow {
+                item_id: payload.item_id,
+                location_id: target_loc,
+                resulting_qty: dst_resulting,
+            });
+        }
+    } else if payload.target_location_id.is_some() {
+        return Err(StorageError::InvalidInput {
+            message: "target_location_id is only allowed on transfer_out movements".to_string(),
+        });
+    }
+
+    if item_kind == ItemKind::ExpirableConsumable
+        && matches!(
+            payload.movement_kind,
+            MovementKind::PurchaseIn | MovementKind::ReturnIn
+        )
+        && payload.batch_id.is_none()
+    {
+        let valid_code = payload
+            .batch_code
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty() && c.chars().count() <= 64);
+        if !valid_code || payload.expires_at.is_none() {
+            return Err(StorageError::BatchRequiredForPositiveAdjustment {
+                item_id: payload.item_id,
+                location_id: payload.location_id,
+            });
+        }
+    }
+
     if let Some(batch_id) = payload.batch_id {
         validate_batch_target(
             conn,
@@ -764,11 +948,16 @@ fn validate_and_compute_movement_delta(
             workspace_id,
             item_id: payload.item_id,
             location_id: payload.location_id,
+            target_location_id: payload.target_location_id,
             movement_kind: payload.movement_kind,
             capture_method: payload.capture_method,
             qty_delta: payload.qty_delta,
             batch_id: payload.batch_id,
+            batch_code: payload.batch_code.clone(),
+            expires_at: payload.expires_at,
+            new_asset_status: payload.new_asset_status,
         },
+        auto_deps,
     ))
 }
 
@@ -852,7 +1041,7 @@ fn validate_retry_state(
                 ),
             });
         }
-        let (_folded_qty, intent) =
+        let (_folded_qty, intent, _) =
             validate_and_compute_movement_delta(conn, workspace_id, &payload)?;
         Some(intent)
     } else {
@@ -996,6 +1185,26 @@ pub(crate) fn map_outbox_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<Ou
     })())
 }
 
+/// Computes the signed delta entries applied by `intent` across source (and optional destination)
+/// locations so `read_folded_balance_parts` and `load_active_stock_deltas` share identical rules.
+pub(crate) fn stock_intent_location_deltas(intent: &StockDeltaIntent) -> StorageResult<Vec<(Uuid, i64)>> {
+    let mut entries = vec![(intent.location_id, i64::from(intent.qty_delta))];
+    if intent.movement_kind == MovementKind::TransferOut
+        && let Some(target_loc) = intent.target_location_id
+        && target_loc != intent.location_id
+    {
+        let inflow = i64::from(intent.qty_delta).checked_neg().ok_or(
+            StorageError::QuantityOverflow {
+                item_id: intent.item_id,
+                location_id: target_loc,
+                resulting_qty: i64::MAX,
+            },
+        )?;
+        entries.push((target_loc, inflow));
+    }
+    Ok(entries)
+}
+
 pub(crate) fn read_folded_balance_parts(
     conn: &Connection,
     workspace_id: Uuid,
@@ -1022,13 +1231,30 @@ pub(crate) fn read_folded_balance_parts(
 
     let mut pending_delta: i64 = 0;
     for intent in intents {
-        if intent.workspace_id == workspace_id && intent.location_id == location_id {
-            pending_delta = pending_delta
-                .checked_add(i64::from(intent.qty_delta))
-                .ok_or(StorageError::InvalidStoredData {
-                    context: "local_intents.qty_delta",
-                    detail: "pending delta sum overflowed i64".to_string(),
-                })?;
+        if intent.workspace_id != workspace_id {
+            continue;
+        }
+        for (loc, delta) in stock_intent_location_deltas(&intent)? {
+            if loc == location_id {
+                pending_delta =
+                    pending_delta
+                        .checked_add(delta)
+                        .ok_or(StorageError::InvalidStoredData {
+                            context: "local_intents.qty_delta",
+                            detail: "pending delta sum overflowed i64".to_string(),
+                        })?;
+            }
+        }
+    }
+    for extra in load_extra_stock_deltas(conn, workspace_id)? {
+        if extra.item_id == item_id && extra.location_id == location_id {
+            pending_delta =
+                pending_delta
+                    .checked_add(extra.delta)
+                    .ok_or(StorageError::InvalidStoredData {
+                        context: "local_intents.qty_delta",
+                        detail: "extra pending delta sum overflowed i64".to_string(),
+                    })?;
         }
     }
 
@@ -1092,9 +1318,11 @@ fn validate_movement_delta_sign(
             }
         }
         MovementKind::AssetStatusChange => {
-            return Err(StorageError::InvalidInput {
-                message: "asset_status_change cannot be enqueued via stock movement".to_string(),
-            });
+            if qty_delta != 0 {
+                return Err(StorageError::InvalidInput {
+                    message: format!("asset_status_change requires qty_delta == 0, got {qty_delta}"),
+                });
+            }
         }
     }
     Ok(())
@@ -1137,7 +1365,12 @@ fn validate_batch_target(
         });
     };
 
-    let status: BatchStatus = enum_from_sql("batches_view.status", &status_raw)?;
+    let mut status: BatchStatus = enum_from_sql("batches_view.status", &status_raw)?;
+    for b_intent in load_active_batch_status_intents(conn)? {
+        if b_intent.workspace_id == workspace_id && b_intent.batch_id == batch_id {
+            status = b_intent.status;
+        }
+    }
     if status == BatchStatus::Quarantined {
         return Err(StorageError::InvalidInput {
             message: format!("quarantined batch {batch_id} cannot be used for stock movements"),
@@ -1229,61 +1462,7 @@ fn check_movement_permission(
     Ok(())
 }
 
-fn ensure_active_item(
-    conn: &Connection,
-    workspace_id: Uuid,
-    item_id: Uuid,
-) -> StorageResult<ItemKind> {
-    let kind_raw: Option<String> = conn
-        .query_row(
-            "SELECT item_kind FROM items_view WHERE workspace_id = ?1 AND id = ?2 AND status = 'active'",
-            params![workspace_id.to_string(), item_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(kind_raw) = kind_raw else {
-        return Err(StorageError::NotFound {
-            entity: "items_view",
-            id: item_id.to_string(),
-        });
-    };
-    enum_from_sql("items_view.item_kind", &kind_raw)
-}
-
-fn ensure_active_entity(
-    conn: &Connection,
-    table: &'static str,
-    workspace_id: Uuid,
-    entity_id: Uuid,
-) -> StorageResult<()> {
-    let sql = match table {
-        "locations_view" => {
-            "SELECT 1 FROM locations_view WHERE workspace_id = ?1 AND id = ?2 AND status = 'active'"
-        }
-        _ => {
-            return Err(StorageError::InvalidInput {
-                message: format!("unsupported entity lookup table {table}"),
-            });
-        }
-    };
-
-    let found: Option<i64> = conn
-        .query_row(
-            sql,
-            params![workspace_id.to_string(), entity_id.to_string()],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if found.is_none() {
-        return Err(StorageError::NotFound {
-            entity: table,
-            id: entity_id.to_string(),
-        });
-    }
-    Ok(())
-}
-
-fn validate_depends_on(conn: &Connection, depends_on: &[Uuid]) -> StorageResult<()> {
+pub(crate) fn validate_depends_on(conn: &Connection, depends_on: &[Uuid]) -> StorageResult<()> {
     if depends_on.len() > MAX_OUTBOX_DEPENDS_ON {
         return Err(StorageError::InvalidInput {
             message: format!(
@@ -1734,10 +1913,14 @@ mod tests {
             workspace_id: Uuid::now_v7(),
             item_id: mismatched_item,
             location_id: Uuid::now_v7(),
+            target_location_id: None,
             movement_kind: MovementKind::UsageOut,
             capture_method: CaptureMethod::Manual,
             qty_delta: -1,
             batch_id: None,
+            batch_code: None,
+            expires_at: None,
+            new_asset_status: None,
         })
         .unwrap();
         let mismatch_err = storage
