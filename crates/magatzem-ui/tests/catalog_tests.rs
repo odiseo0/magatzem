@@ -292,6 +292,15 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
         assert_eq!(cat.draft_item_min_stock(), "17");
     });
 
+    // Bump par_level from "5" to "50" so par_level >= min_stock ("17") succeeds.
+    view.update(&mut cx, |cat, cx| {
+        cat.set_focus_field(CatalogFocusField::ItemParLevel, cx);
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(PlatformInput::KeyDown(char_key("0")), cx);
+    })
+    .unwrap();
+
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_item(window, cx));
         assert_eq!(cat.active_modal(), None);
