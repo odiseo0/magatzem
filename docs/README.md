@@ -33,3 +33,11 @@ El sistema se divide en **dos repositorios independientes** desacoplados por con
 1. **`magatzem-api` es el productor autoritativo** del paquete `contracts/api-v1/` (especificación OpenAPI, esquemas de modelos públicos, catálogo de operaciones de sincronización y códigos de error).
 2. **`magatzem` consume una copia fijada (*vendored*)** de `contracts/api-v1/` dentro de su árbol de código y la valida en compilación y pruebas mediante tests de contrato en Rust (`magatzem-core` / `magatzem-sync`).
 3. Ningún cambio en rutas, enums, payloads de sincronización o reglas de validación se implementa en código sin actualizar primero la documentación correspondiente y exportar/verificar el paquete de contratos.
+
+---
+
+## Gobernanza y Guías de Trabajo
+
+* **Guía principal del agente e invariantes:** [AGENTS.md](../AGENTS.md)
+* **Planificación y nomenclatura de tareas (`P-YYYYMMDD-NN-slug`):** [tasks/README.md](../tasks/README.md)
+* **Skills operativas del workspace:** [.agents/skills/](../.agents/skills/) (`gpui-rust`, `laws-of-ux`, `planning-task-breakdown`, `minimal-code`, `docs-first-framework-code`, `code-review`).
