@@ -1,38 +1,26 @@
-use rusqlite::Connection;
+//! Local-first SQLite persistence, outbox intents, media cache queue, and view projections.
 
-/// Opens an in-memory SQLite connection with baseline client PRAGMAs enabled.
-///
-/// Configures `foreign_keys = ON`, `synchronous = NORMAL`, and `busy_timeout = 5000`;
-/// file-backed `WAL` mode and schema migrations are implemented in T09.
-/// Source: https://docs.rs/rusqlite/0.44.0/rusqlite/struct.Connection.html#method.pragma_update
-pub fn open_in_memory() -> rusqlite::Result<Connection> {
-    let conn = Connection::open_in_memory()?;
-    conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    Ok(conn)
-}
+pub mod db;
+pub mod error;
+pub mod media_queue;
+mod migrations;
+pub mod outbox;
+pub mod projector;
+pub mod queries;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn in_memory_sqlite_enables_required_pragmas() {
-        let conn = open_in_memory().unwrap();
-        let fk_enabled: i64 = conn
-            .pragma_query_value(None, "foreign_keys", |row| row.get(0))
-            .unwrap();
-        let sync_mode: i64 = conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
-        let busy_timeout: i64 = conn
-            .pragma_query_value(None, "busy_timeout", |row| row.get(0))
-            .unwrap();
-
-        assert_eq!(fk_enabled, 1);
-        assert_eq!(sync_mode, 1); // NORMAL
-        assert_eq!(busy_timeout, 5000);
-        assert!(rusqlite::version_number() >= 3_045_000);
-    }
-}
+pub use db::{PragmaStatus, Storage};
+pub use error::{StorageError, StorageResult};
+pub use media_queue::{MediaCacheRecord, MediaPurpose, MediaUploadStatus, OfflineMediaInput};
+pub use outbox::{
+    EnqueueMovementInput, EnqueueOutboxInput, EnqueuedMovement, MAX_OUTBOX_DEPENDS_ON,
+    NewLocalIntent, OutboxRecord, RecordMovementPayload, StockDeltaIntent,
+};
+pub use projector::{
+    BatchProjection, EntityStatus, IncidentProjection, IncidentStatus, IncidentType,
+    ItemProjection, LocationProjection, SnapshotProjection, StockBalanceProjection,
+    SupplierProjection, SyncReceiptResolution, WorkspaceContextProjection,
+};
+pub use queries::{
+    AlertSummary, DashboardItemRow, DashboardQuery, DashboardSnapshot, FoldedBalance,
+    PendingReviewEntry, SyncCursorState,
+};

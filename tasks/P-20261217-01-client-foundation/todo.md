@@ -1,7 +1,7 @@
 # Task List: P-20261217-01-client-foundation
 
 **Plan:** [plan.md](plan.md)
-**Updated:** 2026-12-17
+**Updated:** 2026-12-18
 
 ## T01: Inicializar workspace Cargo base con `magatzem-core`
 
@@ -237,25 +237,25 @@
 ## C03: Después de T07–T08
 - [x] `cargo test -p magatzem-core --locked` pasa al 100% cubriendo todo el dominio puro de Fase 1
 - [x] `magatzem-core` sigue libre de dependencias de GPUI, SQLite o red
-- [ ] Revisión del usuario completada
+- [x] Revisión del usuario completada
 
 ---
 
 ## T09: Configurar conexión SQLite WAL y migración v1 de tablas
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar en `magatzem-storage` la apertura de base SQLite local (en archivo o `:memory:` para pruebas) aplicando `PRAGMA journal_mode = WAL`, `PRAGMA foreign_keys = ON`, `PRAGMA synchronous = NORMAL` y `PRAGMA busy_timeout = 5000`, junto con la migración idempotente `0001_init.sql` que crea las tablas `*_view`, `sync_state`, `sync_outbox`, `local_intents` y `media_cache_queue` según `docs/database-schema.md`.
 
 **Acceptance criteria:**
-- [ ] Toda conexión abierta ejecuta y verifica `WAL`, `foreign_keys = ON`, `synchronous = NORMAL` y `busy_timeout = 5000`.
-- [ ] La migración `0001_init.sql` se aplica de forma idempotente mediante tabla de control de esquema y crea todas las tablas `*_view` y locales con sus `CHECK`s y claves foráneas (`local_intents.operation_id -> sync_outbox(operation_id) ON DELETE CASCADE`).
-- [ ] Pruebas unitarias verifican que las migraciones repetidas no fallan y que los `PRAGMA` quedan activos.
+- [x] Toda conexión abierta ejecuta y verifica `WAL`, `foreign_keys = ON`, `synchronous = NORMAL` y `busy_timeout = 5000`.
+- [x] La migración `0001_init.sql` se aplica de forma idempotente mediante tabla de control de esquema y crea todas las tablas `*_view` y locales con sus `CHECK`s y claves foráneas (`local_intents.operation_id -> sync_outbox(operation_id) ON DELETE CASCADE`).
+- [x] Pruebas unitarias verifican que las migraciones repetidas no fallan y que los `PRAGMA` quedan activos.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --locked migrations'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy --workspace --all-targets'`
-- [ ] Manual check: Inspeccionar `0001_init.sql` frente a `docs/database-schema.md` §4 para comprobar paridad de columnas y restricciones.
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --locked migrations'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy --workspace --all-targets'`
+- [x] Manual check: Inspeccionar `0001_init.sql` frente a `docs/database-schema.md` §4 para comprobar paridad de columnas y restricciones.
 
 **Dependencies:** T02
 
@@ -271,19 +271,19 @@
 
 ## T10: Implementar escrituras atómicas `BEGIN IMMEDIATE` para outbox, intenciones y medios
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar en `magatzem-storage` el repositorio transaccional de escritura local usando `TransactionBehavior::Immediate` (`BEGIN IMMEDIATE`) para encolar operaciones `-1`/`+1` en `sync_outbox` + `local_intents` (sin tocar `*_view`), encadenar `depends_on_json` y registrar adjuntos offline en `media_cache_queue`, incluyendo validación local para impedir saldos plegados negativos.
 
 **Acceptance criteria:**
-- [ ] Cada mutación local se ejecuta dentro de `TransactionBehavior::Immediate`, insertando atómicamente en `sync_outbox` y `local_intents` (con `operation_id` UUIDv7 y `active = 1`) sin modificar ninguna tabla `*_view`.
-- [ ] Un movimiento negativo (`qty_delta < 0`) que dejaría el saldo plegado `< 0` o sin permiso `inventory_use` se rechaza antes de confirmar la transacción, sin crear registros parciales.
-- [ ] `media_cache_queue` registra fotos offline (`local_pending`) y permite encolar una operación en `sync_outbox` con `depends_on_json` apuntando al `operation_id`/`media_id` previo.
+- [x] Cada mutación local se ejecuta dentro de `TransactionBehavior::Immediate`, insertando atómicamente en `sync_outbox` y `local_intents` (con `operation_id` UUIDv7 y `active = 1`) sin modificar ninguna tabla `*_view`.
+- [x] Un movimiento negativo (`qty_delta < 0`) que dejaría el saldo plegado `< 0` o sin permiso `inventory_use` se rechaza antes de confirmar la transacción, sin crear registros parciales.
+- [x] `media_cache_queue` registra fotos offline (`local_pending`) y permite encolar una operación en `sync_outbox` con `depends_on_json` apuntando al `operation_id`/`media_id` previo.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --locked outbox'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy -p magatzem-storage --all-targets'`
-- [ ] Manual check: Verificar que si falla la inserción en `local_intents`, `sync_outbox` hace rollback completo.
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --locked outbox'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy -p magatzem-storage --all-targets'`
+- [x] Manual check: Verificar que si falla la inserción en `local_intents`, `sync_outbox` hace rollback completo.
 
 **Dependencies:** T09
 
@@ -299,19 +299,19 @@
 
 ## T11: Implementar proyector de vistas, lectura plegada y pruebas tras reinicio
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar en `magatzem-storage` el proyector autorizado sobre `*_view`, las consultas del Tablero Diario que pliegan `stock_balances_view` + `local_intents` activos (`active = 1`), y el manejo de recibos de conflicto/rechazo (`conflict` / `rejected` -> `local_intents.active = 0` visible en «Por revisar»), acompañado de pruebas de integración con archivo SQLite real cerrado y reabierto.
 
 **Acceptance criteria:**
-- [ ] Las consultas del tablero pliegan `*_view` + `local_intents` (`active = 1`) devolviendo existencias, semáforo y conteo de alertas sin alterar `*_view`.
-- [ ] Aplicar un recibo `applied` limpia `sync_outbox`/`local_intents` junto a la proyección actualizada; aplicar `conflict` (`INSUFFICIENT_STOCK` / `VERSION_CONFLICT`) o `rejected` pone `local_intents.active = 0` y expone el ítem en la consulta de **«Por revisar»**.
-- [ ] Las pruebas en archivo temporal SQLite cierran todas las conexiones tras registrar `-1`/`+1`, errores de `media_cache_queue` (`failed`) y conflictos, reabren la base desde disco y comprueban que el estado sobrevivió intacto.
+- [x] Las consultas del tablero pliegan `*_view` + `local_intents` (`active = 1`) devolviendo existencias, semáforo y conteo de alertas sin alterar `*_view`.
+- [x] Aplicar un recibo `applied` limpia `sync_outbox`/`local_intents` junto a la proyección actualizada; aplicar `conflict` (`INSUFFICIENT_STOCK` / `VERSION_CONFLICT`) o `rejected` pone `local_intents.active = 0` y expone el ítem en la consulta de **«Por revisar»**.
+- [x] Las pruebas en archivo temporal SQLite cierran todas las conexiones tras registrar `-1`/`+1`, errores de `media_cache_queue` (`failed`) y conflictos, reabren la base desde disco y comprueban que el estado sobrevivió intacto.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --test persistence_tests --locked'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked'`
-- [ ] Manual check: Verificar en `persistence_tests.rs` que las operaciones normales `pending` no generan alertas de error mientras los conflictos sí aparecen en «Por revisar».
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-storage --test persistence_tests --locked'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked'`
+- [x] Manual check: Verificar en `persistence_tests.rs` que las operaciones normales `pending` no generan alertas de error mientras los conflictos sí aparecen en «Por revisar».
 
 **Dependencies:** T04, T10
 
@@ -326,9 +326,9 @@
 ---
 
 ## C04: Después de T09–T11
-- [ ] Pruebas de persistencia tras reinicio en disco (`WAL` + `BEGIN IMMEDIATE`) pasan
-- [ ] Manejo de conflictos (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`) y fallos de medio (`media_cache_queue`) verificado
-- [ ] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
+- [x] Pruebas de persistencia tras reinicio en disco (`WAL` + `BEGIN IMMEDIATE`) pasan
+- [x] Manejo de conflictos (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`) y fallos de medio (`media_cache_queue`) verificado
+- [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
 - [ ] Revisión del usuario completada
 
 ---

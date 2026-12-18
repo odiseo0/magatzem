@@ -6,4 +6,10 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+chrono = { workspace = true, features = ["now"] }
+magatzem-core.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid = { workspace = true, features = ["v7", "std"] }

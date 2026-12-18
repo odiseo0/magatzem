@@ -2,7 +2,7 @@
 
 **Status:** In progress
 **Created:** 2026-12-17
-**Updated:** 2026-12-17
+**Updated:** 2026-12-18
 **Task list:** [todo.md](todo.md)
 
 ## Overview
@@ -150,17 +150,17 @@ T01 (Cargo workspace + magatzem-core base)
 ### C03: Después de T07–T08 (Suite completa de dominio puro)
 - [x] Toda la suite `cargo test -p magatzem-core --locked` pasa cubriendo `item_kind`, semáforo, FEFO, Multi-UOM, conteo y WhatsApp
 - [x] Ningún tipo de GPUI, `rusqlite` o red existe en `magatzem-core`
-- [ ] Revisión y confirmación en checkpoint
+- [x] Revisión y confirmación en checkpoint
 
 ### Phase 1C: Motor Local-First SQLite en `magatzem-storage`
-- [ ] T09: Configurar conexión SQLite WAL y migración v1 de tablas
-- [ ] T10: Implementar escrituras atómicas `BEGIN IMMEDIATE` para outbox, intenciones y medios
-- [ ] T11: Implementar proyector de vistas, lectura plegada y pruebas tras reinicio
+- [x] T09: Configurar conexión SQLite WAL y migración v1 de tablas
+- [x] T10: Implementar escrituras atómicas `BEGIN IMMEDIATE` para outbox, intenciones y medios
+- [x] T11: Implementar proyector de vistas, lectura plegada y pruebas tras reinicio
 
 ### C04: Después de T09–T11 (Persistencia offline y conflictos verificados)
-- [ ] Pruebas de persistencia tras cierre y reapertura de archivo SQLite en disco pasan (`WAL` + `BEGIN IMMEDIATE`)
-- [ ] Simulación de rechazo/conflicto (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`, fallo de medio) apaga `local_intents.active = 0` preservando «Por revisar»
-- [ ] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
+- [x] Pruebas de persistencia tras cierre y reapertura de archivo SQLite en disco pasan (`WAL` + `BEGIN IMMEDIATE`)
+- [x] Simulación de rechazo/conflicto (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`, fallo de medio) apaga `local_intents.active = 0` preservando «Por revisar»
+- [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
 - [ ] Revisión y confirmación en checkpoint
 
 ### Phase 1D: `HardwareBridge` y Primera Ventana GPUI de Escritorio
