@@ -3,29 +3,50 @@
 // Source: https://docs.rs/gpui/0.3.0/gpui/enum.QuitMode.html
 // Source: https://gpui.rs/docs/platforms/windows/
 use gpui::{
-    App, AppContext, Bounds, Pixels, QuitMode, Size, TaskExt, WindowBounds, WindowOptions, px,
-    size,
+    App, AppContext, Bounds, Pixels, QuitMode, Size, TitlebarOptions, WindowBounds,
+    WindowOptions, px, size,
 };
 use gpui_platform::application;
-use magatzem_ui::MagatzemShell;
+use magatzem_desktop::app_service::resolve_db_path;
+use magatzem_desktop::shell::DesktopRootView;
 
 fn default_window_size() -> Size<Pixels> {
     size(px(1120.0), px(740.0))
 }
 
+fn minimum_window_size() -> Size<Pixels> {
+    size(px(760.0), px(520.0))
+}
+
 fn main() {
+    let db_path = resolve_db_path();
+
     application()
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             let bounds = Bounds::centered(None, default_window_size(), cx);
-            cx.open_window(
+            let db_path = db_path.clone();
+            let opened = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(minimum_window_size()),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("Magatzem — Tablero de Estado Diario".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(|_| MagatzemShell::new()),
-            )
-            .detach_and_log_err(cx);
+                move |window, cx| {
+                    cx.new(|cx| DesktopRootView::from_desktop_db_path(db_path, window, cx))
+                },
+            );
+            cx.spawn(async move |cx| {
+                if let Err(err) = opened.await {
+                    eprintln!("No se pudo abrir la ventana principal de Magatzem: {err:?}");
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
             cx.activate(true);
         });
 }

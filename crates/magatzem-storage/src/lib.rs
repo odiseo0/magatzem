@@ -21,6 +21,6 @@ pub use projector::{
     SupplierProjection, SyncReceiptResolution, WorkspaceContextProjection,
 };
 pub use queries::{
-    AlertSummary, DashboardItemRow, DashboardQuery, DashboardSnapshot, FoldedBalance,
-    PendingReviewEntry, SyncCursorState,
+    AlertSummary, DashboardBundle, DashboardItemRow, DashboardQuery, DashboardSnapshot,
+    FoldedBalance, PendingReviewEntry, SyncCursorState,
 };

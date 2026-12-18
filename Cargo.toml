@@ -19,6 +19,7 @@ chrono = { version = "=0.4.46", default-features = false, features = ["std", "se
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 magatzem-core = { path = "crates/magatzem-core" }
+magatzem-storage = { path = "crates/magatzem-storage" }
 magatzem-ui = { path = "crates/magatzem-ui" }
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 serde = { version = "=1.0.230", features = ["derive"] }

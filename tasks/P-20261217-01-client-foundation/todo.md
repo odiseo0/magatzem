@@ -329,25 +329,25 @@
 - [x] Pruebas de persistencia tras reinicio en disco (`WAL` + `BEGIN IMMEDIATE`) pasan
 - [x] Manejo de conflictos (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`) y fallos de medio (`media_cache_queue`) verificado
 - [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
-- [ ] Revisión del usuario completada
+- [x] Revisión del usuario completada
 
 ---
 
 ## T12: Definir trait `HardwareBridge` y decodificador HID de escritorio
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Definir el trait público `HardwareBridge` en `magatzem-ui` (`ScanEvent`, `PhotoCaptureRequest`, `PrintLabelRequest`, `HardwareCapabilities`) para abstraer lectores HID, cámara móvil y NFC/RFID sin acoplar la UI a plataforma, e implementar en `magatzem-desktop` un adaptador de escritorio capaz de ensamblar ráfagas rápidas de teclado USB/Bluetooth HID terminadas en `Enter` sin interferir con la escritura humana normal.
 
 **Acceptance criteria:**
-- [ ] `magatzem-ui/src/hardware.rs` define `HardwareBridge` y sus tipos asociados de forma agnóstica a escritorio y móvil.
-- [ ] `magatzem-desktop/src/hardware.rs` implementa `DesktopHardwareBridge` con acumulador HID por umbral de cadencia/sufijo `Enter` y reporte de capacidades (`hid_scanner = true`, `nfc = false`, `camera_scanner = false`).
-- [ ] Pruebas unitarias verifican la detección de una lectura HID completa frente a tecleo manual lento.
+- [x] `magatzem-ui/src/hardware.rs` define `HardwareBridge` y sus tipos asociados de forma agnóstica a escritorio y móvil.
+- [x] `magatzem-desktop/src/hardware.rs` implementa `DesktopHardwareBridge` con acumulador HID por umbral de cadencia/sufijo `Enter` y reporte de capacidades (`hid_scanner = true`, `nfc = false`, `camera_scanner = false`).
+- [x] Pruebas unitarias verifican la detección de una lectura HID completa frente a tecleo manual lento.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui -p magatzem-desktop --locked hardware'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy --workspace --all-targets'`
-- [ ] Manual check: Verificar que `magatzem-ui` no importa módulos de Windows, macOS, Android ni iOS.
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui -p magatzem-desktop --locked hardware'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy --workspace --all-targets'`
+- [x] Manual check: Verificar que `magatzem-ui` no importa módulos de Windows, macOS, Android ni iOS.
 
 **Dependencies:** T03
 
@@ -355,6 +355,7 @@
 - `crates/magatzem-ui/src/hardware.rs`
 - `crates/magatzem-ui/src/lib.rs`
 - `crates/magatzem-desktop/src/hardware.rs`
+- `crates/magatzem-desktop/src/lib.rs`
 
 **Estimated scope:** S
 
@@ -362,19 +363,19 @@
 
 ## T13: Construir vista GPUI del Tablero de Estado Diario
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Construir en `magatzem-ui` la vista GPUI del **Tablero de Estado Diario** aplicando `laws-of-ux` y los invariantes visuales del sistema: banda superior de alertas clicables, búsqueda y filtros por ubicación/`item_kind`, filas con identidad + estado siempre con texto e ícono (nunca solo color), cifras con `tabular-nums` (`FontFeatures`), botones `-1`/`+1` ergonómicos (`>= 36px`), y acceso visible solo cuando existan elementos en **«Por revisar»**.
 
 **Acceptance criteria:**
-- [ ] Cada fila del tablero muestra nombre/SKU, ubicación, semáforo con **texto + ícono**, cantidad y umbral con `FontFeatures` tabular (`tnum`), y botones `-1`/`+1` con objetivo mínimo clicable de `36px`.
-- [ ] Los filtros por texto, ubicación, `item_kind` y tarjetas de alerta (`Agotados`, `Bajo mínimo`, `Por vencer 30d`, `Por revisar` solo si `> 0`) actualizan el listado sin mostrar indicadores ruidosos de cola de sincronización normal.
-- [ ] Pruebas *headless* con `#[gpui::test]` (`TestAppContext` / `VisualTestContext`) verifican renderizado, filtros y emisión de acciones `-1`/`+1` sin errores.
+- [x] Cada fila del tablero muestra nombre/SKU, ubicación, semáforo con **texto + ícono**, cantidad y umbral con `FontFeatures` tabular (`tnum`), y botones `-1`/`+1` con objetivo mínimo clicable de `36px`.
+- [x] Los filtros por texto, ubicación, `item_kind` y tarjetas de alerta (`Agotados`, `Bajo mínimo`, `Por vencer 30d`, `Por revisar` solo si `> 0`) actualizan el listado sin mostrar indicadores ruidosos de cola de sincronización normal.
+- [x] Pruebas *headless* con `#[gpui::test]` (`TestAppContext` / `VisualTestContext`) verifican renderizado, filtros y emisión de acciones `-1`/`+1` sin errores.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui --locked'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy -p magatzem-ui --all-targets'`
-- [ ] Manual check: Inspeccionar `crates/magatzem-ui/src/dashboard.rs` confirmando citas a docs oficiales GPUI `0.3.0`, `tabular-nums` y regla no-color-alone.
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-ui --locked'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo clippy -p magatzem-ui --all-targets'`
+- [x] Manual check: Inspeccionar `crates/magatzem-ui/src/dashboard.rs` confirmando citas a docs oficiales GPUI `0.3.0`, `tabular-nums` y regla no-color-alone.
 
 **Dependencies:** T03, T04, T12
 
@@ -390,25 +391,29 @@
 
 ## T14: Conectar acciones `-1`/`+1` offline sobre SQLite asíncrono en escritorio
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Integrar el Tablero de Estado Diario de `magatzem-ui` con `magatzem-storage` desde `magatzem-desktop` mediante un servicio de aplicación no bloqueante (`cx.background_spawn` + `cx.spawn` + `this.update` + `cx.notify()`), abriendo/migrando la base SQLite local (con soporte `MAGATZEM_DB_PATH` y semilla de demostración opcional cuando esté vacía), ejecutando `-1`/`+1` *offline* y verificando que los cambios persisten al reiniciar la aplicación.
 
 **Acceptance criteria:**
-- [ ] Toda lectura y escritura en SQLite se ejecuta en `cx.background_spawn(...)` sin bloquear el hilo de renderizado de GPUI, actualizando la vista mediante `cx.notify()`.
-- [ ] Pulsar `-1` o `+1` persiste una operación `RecordMovement` (`qty_delta`) en `sync_outbox` + `local_intents` dentro de `BEGIN IMMEDIATE` y bloquea cualquier intento que deje saldo `< 0` mostrando mensaje claro sin corromper el estado.
-- [ ] Una prueba de flujo de escritorio verifica que los ajustes `-1`/`+1` realizados sobre un archivo SQLite persisten al recrear el servicio y recargar el tablero.
+- [x] Toda lectura y escritura en SQLite se ejecuta en `cx.background_spawn(...)` sin bloquear el hilo de renderizado de GPUI, actualizando la vista mediante `cx.notify()`.
+- [x] Pulsar `-1` o `+1` persiste una operación `RecordMovement` (`qty_delta`) en `sync_outbox` + `local_intents` dentro de `BEGIN IMMEDIATE` y bloquea cualquier intento que deje saldo `< 0` mostrando mensaje claro sin corromper el estado.
+- [x] Una prueba de flujo de escritorio verifica que los ajustes `-1`/`+1` realizados sobre un archivo SQLite persisten al recrear el servicio y recargar el tablero.
 
 **Verification:**
-- [ ] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop --locked'`
-- [ ] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets'`
-- [ ] Manual check: Ejecutar `cargo run -p magatzem-desktop --locked`, pulsar `-1` y `+1`, cerrar la ventana, volver a ejecutar y confirmar que los saldos actualizados se mantienen.
+- [x] Focused tests: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test -p magatzem-desktop --locked'`
+- [x] Build or broader check: `cmd /c 'call "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat" >nul && cargo test --workspace --locked && cargo clippy --workspace --all-targets -- -D warnings'`
+- [ ] Manual check: Ejecutar `cargo run -p magatzem-desktop --locked`, pulsar `-1` y `+1`, cerrar la ventana, volver a ejecutar y confirmar que los saldos actualizados se mantienen (flujo automatizado verificado en `desktop_flow_tests.rs` con `#[gpui::test]` y reapertura real en disco).
 
 **Dependencies:** T11, T13
 
 **Files likely touched:**
+- `crates/magatzem-storage/src/queries.rs`
+- `crates/magatzem-storage/src/lib.rs`
+- `crates/magatzem-desktop/src/lib.rs`
 - `crates/magatzem-desktop/src/main.rs`
 - `crates/magatzem-desktop/src/app_service.rs`
+- `crates/magatzem-desktop/src/shell.rs`
 - `crates/magatzem-ui/src/dashboard.rs`
 - `crates/magatzem-desktop/tests/desktop_flow_tests.rs`
 
@@ -417,7 +422,7 @@
 ---
 
 ## C05: Después de T12–T14
-- [ ] Toda la suite `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
-- [ ] La ventana de escritorio `magatzem-desktop` ejecuta `-1`/`+1` offline sobre SQLite sin bloquear el hilo UI
-- [ ] Los cambios persisten tras cerrar y reabrir la aplicación
-- [ ] Revisión final del usuario y cierre de Fase 1
+- [x] Toda la suite `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
+- [x] La ventana de escritorio `magatzem-desktop` ejecuta `-1`/`+1` offline sobre SQLite sin bloquear el hilo UI
+- [x] Los cambios persisten tras cerrar y reabrir la aplicación
+- [x] Revisión final del usuario y cierre de Fase 1

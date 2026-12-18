@@ -22,6 +22,27 @@ pub enum ApiErrorCode {
     MediaNotConfirmed,
 }
 
+impl ApiErrorCode {
+    /// Returns the `SCREAMING_SNAKE_CASE` wire code matching `docs/api-v1.md`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ValidationError => "VALIDATION_ERROR",
+            Self::Unauthorized => "UNAUTHORIZED",
+            Self::ForbiddenPermission => "FORBIDDEN_PERMISSION",
+            Self::NotFound => "NOT_FOUND",
+            Self::VersionConflict => "VERSION_CONFLICT",
+            Self::InsufficientStock => "INSUFFICIENT_STOCK",
+            Self::ExpiredBatchBlocked => "EXPIRED_BATCH_BLOCKED",
+            Self::QuarantinedBatchBlocked => "QUARANTINED_BATCH_BLOCKED",
+            Self::BatchRequiredForPositiveAdjustment => "BATCH_REQUIRED_FOR_POSITIVE_ADJUSTMENT",
+            Self::DuplicateEpc => "DUPLICATE_EPC",
+            Self::UnknownRfidTag => "UNKNOWN_RFID_TAG",
+            Self::MediaNotConfirmed => "MEDIA_NOT_CONFIRMED",
+        }
+    }
+}
+
 /// Client `sync_outbox.status` values shared by `magatzem-storage` and `magatzem-sync` (`docs/database-schema.md` §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -385,6 +406,22 @@ mod tests {
             serde_json::to_string(&ApiErrorCode::BatchRequiredForPositiveAdjustment).unwrap(),
             "\"BATCH_REQUIRED_FOR_POSITIVE_ADJUSTMENT\""
         );
+        for code in [
+            ApiErrorCode::ValidationError,
+            ApiErrorCode::Unauthorized,
+            ApiErrorCode::ForbiddenPermission,
+            ApiErrorCode::NotFound,
+            ApiErrorCode::VersionConflict,
+            ApiErrorCode::InsufficientStock,
+            ApiErrorCode::ExpiredBatchBlocked,
+            ApiErrorCode::QuarantinedBatchBlocked,
+            ApiErrorCode::BatchRequiredForPositiveAdjustment,
+            ApiErrorCode::DuplicateEpc,
+            ApiErrorCode::UnknownRfidTag,
+            ApiErrorCode::MediaNotConfirmed,
+        ] {
+            assert_eq!(serde_json::to_string(&code).unwrap(), format!("\"{}\"", code.as_str()));
+        }
         assert_eq!(
             serde_json::to_string(&OutboxStatus::Pending).unwrap(),
             "\"pending\""

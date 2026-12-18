@@ -1,6 +1,6 @@
 # P-20261217-01-client-foundation: Fundación del Cliente Magatzem (Escritorio Primero, Preparado para Móvil)
 
-**Status:** In progress
+**Status:** Completed
 **Created:** 2026-12-17
 **Updated:** 2026-12-18
 **Task list:** [todo.md](todo.md)
@@ -161,18 +161,18 @@ T01 (Cargo workspace + magatzem-core base)
 - [x] Pruebas de persistencia tras cierre y reapertura de archivo SQLite en disco pasan (`WAL` + `BEGIN IMMEDIATE`)
 - [x] Simulación de rechazo/conflicto (`INSUFFICIENT_STOCK`, `VERSION_CONFLICT`, fallo de medio) apaga `local_intents.active = 0` preservando «Por revisar»
 - [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
-- [ ] Revisión y confirmación en checkpoint
+- [x] Revisión y confirmación en checkpoint
 
 ### Phase 1D: `HardwareBridge` y Primera Ventana GPUI de Escritorio
-- [ ] T12: Definir trait `HardwareBridge` y decodificador HID de escritorio
-- [ ] T13: Construir vista GPUI del Tablero de Estado Diario
-- [ ] T14: Conectar acciones `-1`/`+1` offline sobre SQLite asíncrono en escritorio
+- [x] T12: Definir trait `HardwareBridge` y decodificador HID de escritorio
+- [x] T13: Construir vista GPUI del Tablero de Estado Diario
+- [x] T14: Conectar acciones `-1`/`+1` offline sobre SQLite asíncrono en escritorio
 
 ### C05: Después de T12–T14 (Cierre de Fase 1 de Fundación)
-- [ ] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración local) pasa
-- [ ] `cargo clippy --workspace --all-targets` pasa sin advertencias
-- [ ] Ventana de escritorio abre el Tablero de Estado Diario, ejecuta `-1`/`+1` sin internet y conserva el saldo plegado tras reiniciar la app
-- [ ] Revisión final del usuario para cerrar Fase 1
+- [x] Toda la suite `cargo test --workspace --locked` (incluyendo `#[gpui::test]` e integración local) pasa
+- [x] `cargo clippy --workspace --all-targets` pasa sin advertencias
+- [x] Ventana de escritorio abre el Tablero de Estado Diario, ejecuta `-1`/`+1` sin internet y conserva el saldo plegado tras reiniciar la app
+- [x] Revisión final del usuario para cerrar Fase 1
 
 ## Risks and Mitigations
 

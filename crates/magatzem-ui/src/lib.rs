@@ -1,3 +1,18 @@
+pub mod dashboard;
+pub mod hardware;
+pub mod theme;
+
+pub use dashboard::{
+    AlertFilter, DailyDashboardView, DashboardAlertCounts, DashboardData, DashboardFilterState,
+    DashboardLocationOption, DashboardRowViewModel, HidKeyHandler, QuickAdjustHandler,
+    QuickAdjustRequest, StatusBadge, status_badge, unit_label_es,
+};
+pub use hardware::{
+    HardwareBridge, HardwareCapabilities, HardwareError, PhotoCaptureRequest, PhotoCaptureResult,
+    PrintLabelRequest, ScanEvent,
+};
+pub use theme::{QUICK_ACTION_MIN_PX, WarehousePalette, tabular_nums};
+
 use gpui::{
     Context, IntoElement, ParentElement, Render, SharedString, Styled, Window, div, rgb,
 };

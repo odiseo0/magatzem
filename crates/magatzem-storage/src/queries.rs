@@ -80,6 +80,15 @@ pub struct DashboardSnapshot {
     pub items: Vec<DashboardItemRow>,
 }
 
+/// Complete single-snapshot desktop dashboard bundle (`workspace_name`, `locations`, `snapshot`, `pending_review`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DashboardBundle {
+    pub workspace_name: String,
+    pub locations: Vec<(Uuid, String)>,
+    pub snapshot: DashboardSnapshot,
+    pub pending_review: Vec<PendingReviewEntry>,
+}
+
 /// Sync conflict or rejection surfaced in the «Por revisar» tray.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingReviewEntry {
@@ -173,6 +182,67 @@ impl Storage {
             .map_err(StorageError::from)
     }
 
+    /// Returns the first projected workspace ID stored in `workspace_context_view`, if any.
+    pub fn active_workspace_id(&self) -> StorageResult<Option<Uuid>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT workspace_id FROM workspace_context_view ORDER BY updated_at DESC, workspace_id ASC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.as_deref()
+            .map(|id| parse_uuid("workspace_context_view.workspace_id", id))
+            .transpose()
+    }
+
+    /// Returns the display name for `workspace_id` from `workspace_context_view`.
+    pub fn workspace_name(&self, workspace_id: Uuid) -> StorageResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT name FROM workspace_context_view WHERE workspace_id = ?1",
+                params![workspace_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+    }
+
+    /// Lists active locations (`(id, name)`) for `workspace_id` in deterministic display order.
+    pub fn list_active_locations(&self, workspace_id: Uuid) -> StorageResult<Vec<(Uuid, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name
+             FROM locations_view
+             WHERE workspace_id = ?1 AND status = 'active'
+             ORDER BY name ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![workspace_id.to_string()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut locations = Vec::new();
+        for row in rows {
+            let (id_raw, name) = row?;
+            locations.push((parse_uuid("locations_view.id", &id_raw)?, name));
+        }
+        Ok(locations)
+    }
+
+    /// Returns the `ItemKind` of an active item in `workspace_id`, if present.
+    pub fn item_kind(&self, workspace_id: Uuid, item_id: Uuid) -> StorageResult<Option<ItemKind>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT item_kind FROM items_view WHERE workspace_id = ?1 AND id = ?2 AND status = 'active'",
+                params![workspace_id.to_string(), item_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        raw.as_deref()
+            .map(|k| enum_from_sql("items_view.item_kind", k))
+            .transpose()
+    }
+
     /// Queries the folded Daily Status Dashboard (`*_view` + active `local_intents`)
     /// inside a consistent SQLite WAL snapshot transaction.
     ///
@@ -185,109 +255,149 @@ impl Storage {
     /// - https://www.sqlite.org/isolation.html
     pub fn query_dashboard(&self, query: &DashboardQuery) -> StorageResult<DashboardSnapshot> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
-        let perms = load_workspace_permissions(&tx, query.workspace_id)?;
-        if !perms.can_read() {
-            return Err(StorageError::ForbiddenPermission {
-                permission: "inventory_read",
-            });
-        }
+        let (snapshot, _) = build_dashboard_snapshot_in_tx(&tx, query)?;
+        Ok(snapshot)
+    }
 
-        let ws_str = query.workspace_id.to_string();
-        let active_deltas = load_active_stock_deltas(&tx, query.workspace_id)?;
-        let locations = load_active_locations(&tx, &ws_str)?;
-        let balances = load_stock_balances(&tx, &ws_str)?;
-        let (batch_flags, expired_count, expiring_30d_count) =
-            load_batch_expiry_summary(&tx, &ws_str, query.local_civil_date)?;
-        let items = load_active_items(&tx, &ws_str)?;
+    /// Queries workspace name, active locations, folded dashboard snapshot, and «Por revisar»
+    /// entries atomically within a single SQLite WAL snapshot transaction.
+    pub fn query_dashboard_bundle(&self, query: &DashboardQuery) -> StorageResult<DashboardBundle> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let (snapshot, locations_map) = build_dashboard_snapshot_in_tx(&tx, query)?;
+        let workspace_name: String = tx
+            .query_row(
+                "SELECT name FROM workspace_context_view WHERE workspace_id = ?1",
+                params![query.workspace_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| "Almacén".to_string());
+        let mut locations: Vec<(Uuid, String)> = locations_map.into_iter().collect();
+        locations.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let pending_review = load_pending_review(&tx)?;
 
-        let (all_rows, out_of_stock_count, low_stock_count) =
-            build_dashboard_rows(&items, &locations, &balances, &active_deltas, &batch_flags)?;
-
-        let alerts = compute_alert_summary(
-            &tx,
-            &ws_str,
-            out_of_stock_count,
-            low_stock_count,
-            expired_count,
-            expiring_30d_count,
-        )?;
-        let filtered = filter_and_sort_rows(all_rows, query);
-
-        Ok(DashboardSnapshot {
-            alerts,
-            items: filtered,
+        Ok(DashboardBundle {
+            workspace_name,
+            locations,
+            snapshot,
+            pending_review,
         })
     }
 
     /// Lists all `conflict` and `rejected` outbox operations for the «Por revisar» tray.
     pub fn list_pending_review(&self) -> StorageResult<Vec<PendingReviewEntry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT o.operation_id, o.action, o.entity_type, o.entity_id,
-                    o.status, o.error_code, o.error_message, o.attempts,
-                    i.active, o.created_at, o.updated_at
-             FROM sync_outbox o
-             LEFT JOIN local_intents i ON i.operation_id = o.operation_id
-             WHERE o.status IN ('conflict', 'rejected')
-             ORDER BY o.updated_at DESC, o.operation_id ASC",
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, Option<String>>(5)?,
-                row.get::<_, Option<String>>(6)?,
-                row.get::<_, i64>(7)?,
-                row.get::<_, Option<i64>>(8)?,
-                row.get::<_, String>(9)?,
-                row.get::<_, String>(10)?,
-            ))
-        })?;
-
-        let mut entries = Vec::new();
-        for row in rows {
-            let (
-                op_raw,
-                action,
-                entity_type,
-                entity_id,
-                status_raw,
-                err_code_raw,
-                error_message,
-                attempts,
-                intent_active_raw,
-                created_at,
-                updated_at,
-            ) = row?;
-
-            let operation_id = parse_uuid("sync_outbox.operation_id", &op_raw)?;
-            let status: OutboxStatus = enum_from_sql("sync_outbox.status", &status_raw)?;
-            let error_code = err_code_raw
-                .as_deref()
-                .map(|raw| enum_from_sql("sync_outbox.error_code", raw))
-                .transpose()?;
-            let intent_active = intent_active_raw.map(|v| v != 0);
-
-            entries.push(PendingReviewEntry {
-                operation_id,
-                action,
-                entity_type,
-                entity_id,
-                status,
-                error_code,
-                error_message,
-                attempts,
-                intent_active,
-                created_at,
-                updated_at,
-            });
-        }
-
-        Ok(entries)
+        load_pending_review(&self.conn)
     }
+}
+
+fn build_dashboard_snapshot_in_tx(
+    tx: &Transaction<'_>,
+    query: &DashboardQuery,
+) -> StorageResult<(DashboardSnapshot, HashMap<Uuid, String>)> {
+    let perms = load_workspace_permissions(tx, query.workspace_id)?;
+    if !perms.can_read() {
+        return Err(StorageError::ForbiddenPermission {
+            permission: "inventory_read",
+        });
+    }
+
+    let ws_str = query.workspace_id.to_string();
+    let active_deltas = load_active_stock_deltas(tx, query.workspace_id)?;
+    let locations = load_active_locations(tx, &ws_str)?;
+    let balances = load_stock_balances(tx, &ws_str)?;
+    let (batch_flags, expired_count, expiring_30d_count) =
+        load_batch_expiry_summary(tx, &ws_str, query.local_civil_date)?;
+    let items = load_active_items(tx, &ws_str)?;
+
+    let (all_rows, out_of_stock_count, low_stock_count) =
+        build_dashboard_rows(&items, &locations, &balances, &active_deltas, &batch_flags)?;
+
+    let alerts = compute_alert_summary(
+        tx,
+        &ws_str,
+        out_of_stock_count,
+        low_stock_count,
+        expired_count,
+        expiring_30d_count,
+    )?;
+    let filtered = filter_and_sort_rows(all_rows, query);
+
+    Ok((
+        DashboardSnapshot {
+            alerts,
+            items: filtered,
+        },
+        locations,
+    ))
+}
+
+fn load_pending_review(conn: &Connection) -> StorageResult<Vec<PendingReviewEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.operation_id, o.action, o.entity_type, o.entity_id,
+                o.status, o.error_code, o.error_message, o.attempts,
+                i.active, o.created_at, o.updated_at
+         FROM sync_outbox o
+         LEFT JOIN local_intents i ON i.operation_id = o.operation_id
+         WHERE o.status IN ('conflict', 'rejected')
+         ORDER BY o.updated_at DESC, o.operation_id ASC",
+    )?;
+
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, Option<String>>(5)?,
+            row.get::<_, Option<String>>(6)?,
+            row.get::<_, i64>(7)?,
+            row.get::<_, Option<i64>>(8)?,
+            row.get::<_, String>(9)?,
+            row.get::<_, String>(10)?,
+        ))
+    })?;
+
+    let mut entries = Vec::new();
+    for row in rows {
+        let (
+            op_raw,
+            action,
+            entity_type,
+            entity_id,
+            status_raw,
+            err_code_raw,
+            error_message,
+            attempts,
+            intent_active_raw,
+            created_at,
+            updated_at,
+        ) = row?;
+
+        let operation_id = parse_uuid("sync_outbox.operation_id", &op_raw)?;
+        let status: OutboxStatus = enum_from_sql("sync_outbox.status", &status_raw)?;
+        let error_code = err_code_raw
+            .as_deref()
+            .map(|raw| enum_from_sql("sync_outbox.error_code", raw))
+            .transpose()?;
+        let intent_active = intent_active_raw.map(|v| v != 0);
+
+        entries.push(PendingReviewEntry {
+            operation_id,
+            action,
+            entity_type,
+            entity_id,
+            status,
+            error_code,
+            error_message,
+            attempts,
+            intent_active,
+            created_at,
+            updated_at,
+        });
+    }
+
+    Ok(entries)
 }
 
 fn load_active_items(conn: &Connection, workspace_id_str: &str) -> StorageResult<Vec<ActiveItemMeta>> {
