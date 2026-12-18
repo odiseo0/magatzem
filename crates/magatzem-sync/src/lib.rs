@@ -1,4 +1,39 @@
+pub mod auth;
+pub mod contract_check;
+pub mod contracts;
+pub mod engine;
+pub mod error;
+pub mod http_client;
+pub mod mapper;
+pub mod media_client;
+pub mod media_worker;
+pub mod reconcile;
+pub mod session_store;
+pub mod sse;
+
+pub use auth::{AuthManager, TokenRefresher};
+pub use engine::{ServerRefreshOutcome, SyncCycleReport, SyncEngine, SyncEngineConfig};
+pub use error::{SyncError, SyncResult};
+pub use http_client::{ApiClientConfig, ApiHttpClient, validate_api_base_url};
 pub use magatzem_core::{ApiErrorCode, OutboxStatus};
+pub use mapper::{
+    map_change_log, map_claimed_outbox_to_envelope, map_snapshot, map_workspace_context,
+};
+pub use media_client::{
+    DownloadedMedia, GarageMediaClient, LocalFileDigest, MAX_MEDIA_TRANSFER_BYTES,
+    MediaUploadTask, compute_file_digest, resolve_media_cache_dir, sanitized_cache_filename,
+    validate_garage_presigned_url,
+};
+pub use media_worker::{MediaDrainReport, MediaQueueWorker, MediaWorkerConfig};
+pub use reconcile::{
+    ConflictDiscardOptions, ConflictDiscardResult, ConflictReconciler, ConflictRetryOptions,
+    ConflictRetryResult,
+};
+pub use session_store::{
+    DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, InMemorySessionStore, KeyringSessionStore,
+    SessionStore, StoredSession,
+};
+pub use sse::{BackoffPolicy, SseClient, SseConfig, SseEvent, SseExitReason, SseFrame, SseParser, StopSignal};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;

@@ -2,12 +2,19 @@ use std::path::Path;
 
 use chrono::{SecondsFormat, Utc};
 use magatzem_core::{MAX_BASE_QTY, WorkspacePermissions};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
 use crate::error::{StorageError, StorageResult};
 use crate::migrations::apply_migrations;
+
+/// Key in `local_meta` storing the persistent client device UUIDv7 (`X-Device-Id`).
+pub const META_DEVICE_ID: &str = "device_id";
+/// Key in `local_meta` storing the latest processed SSE `id:` cursor (`Last-Event-ID`).
+pub const META_LAST_SSE_EVENT_ID: &str = "last_sse_event_id";
+/// Key in `local_meta` binding this SQLite store to a single authoritative remote workspace.
+pub const META_BOUND_WORKSPACE_ID: &str = "bound_workspace_id";
 
 const BUSY_TIMEOUT_MS: i64 = 5000;
 // SQLite maps `synchronous = NORMAL` to integer code `1` in PRAGMA synchronous queries.
@@ -65,6 +72,164 @@ impl Storage {
             .flatten();
         Ok(version.unwrap_or(0))
     }
+
+    /// Reads a non-secret client metadata value from `local_meta`.
+    pub fn get_local_meta(&self, key: &str) -> StorageResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM local_meta WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StorageError::from)
+    }
+
+    /// Persists a mutable non-secret client metadata value in `local_meta` inside `BEGIN IMMEDIATE`.
+    pub fn set_local_meta(&mut self, key: &str, value: &str) -> StorageResult<()> {
+        validate_mutable_meta_key(key)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO local_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Deletes a mutable metadata entry from `local_meta` inside `BEGIN IMMEDIATE`.
+    pub fn delete_local_meta(&mut self, key: &str) -> StorageResult<()> {
+        validate_mutable_meta_key(key)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM local_meta WHERE key = ?1", params![key])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns the persistent client `X-Device-Id`, generating and storing a UUIDv7 on first call.
+    pub fn get_or_create_device_id(&mut self) -> StorageResult<Uuid> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(raw) = tx
+            .query_row(
+                "SELECT value FROM local_meta WHERE key = ?1",
+                params![META_DEVICE_ID],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            return parse_uuid("local_meta.device_id", &raw);
+        }
+        let device_id = Uuid::now_v7();
+        tx.execute(
+            "INSERT INTO local_meta (key, value) VALUES (?1, ?2)",
+            params![META_DEVICE_ID, device_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(device_id)
+    }
+
+    /// Returns the bound remote `workspace_id`, if this store has been bound to a remote workspace.
+    pub fn bound_workspace_id(&self) -> StorageResult<Option<Uuid>> {
+        self.get_local_meta(META_BOUND_WORKSPACE_ID)?
+            .as_deref()
+            .map(|raw| parse_uuid("local_meta.bound_workspace_id", raw))
+            .transpose()
+    }
+
+    /// Binds this local SQLite store to a single remote `workspace_id`, rejecting cross-workspace
+    /// switching when already bound to a different workspace or when outbox operations belong to
+    /// another workspace.
+    pub fn bind_workspace(&mut self, workspace_id: Uuid) -> StorageResult<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(existing_raw) = tx
+            .query_row(
+                "SELECT value FROM local_meta WHERE key = ?1",
+                params![META_BOUND_WORKSPACE_ID],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let existing = parse_uuid("local_meta.bound_workspace_id", &existing_raw)?;
+            if existing != workspace_id {
+                return Err(StorageError::WorkspaceMismatch {
+                    expected: existing,
+                    actual: workspace_id,
+                });
+            }
+            return Ok(());
+        }
+
+        // If any other workspace is already projected locally, refuse binding to a different workspace.
+        if let Some(prev_raw) = tx
+            .query_row(
+                "SELECT workspace_id FROM workspace_context_view WHERE workspace_id <> ?1 LIMIT 1",
+                params![workspace_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            let prev = parse_uuid("workspace_context_view.workspace_id", &prev_raw)?;
+            return Err(StorageError::WorkspaceMismatch {
+                expected: prev,
+                actual: workspace_id,
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO local_meta (key, value) VALUES (?1, ?2)",
+            params![META_BOUND_WORKSPACE_ID, workspace_id.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn validate_mutable_meta_key(key: &str) -> StorageResult<()> {
+    match key {
+        META_LAST_SSE_EVENT_ID => Ok(()),
+        META_DEVICE_ID | META_BOUND_WORKSPACE_ID => Err(StorageError::InvalidInput {
+            message: format!(
+                "local_meta key '{key}' is managed exclusively by dedicated storage helpers"
+            ),
+        }),
+        _ => Err(StorageError::InvalidInput {
+            message: format!(
+                "local_meta key '{key}' is not in the non-secret allowlist (device_id, last_sse_event_id, bound_workspace_id)"
+            ),
+        }),
+    }
+}
+
+pub(crate) fn check_bound_workspace_in_tx(
+    conn: &Connection,
+    workspace_id: Uuid,
+) -> StorageResult<()> {
+    if let Some(raw) = conn
+        .query_row(
+            "SELECT value FROM local_meta WHERE key = ?1",
+            params![META_BOUND_WORKSPACE_ID],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+    {
+        let bound = parse_uuid("local_meta.bound_workspace_id", &raw)?;
+        if bound != workspace_id {
+            return Err(StorageError::WorkspaceMismatch {
+                expected: bound,
+                actual: workspace_id,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Configures and verifies required SQLite PRAGMAs on every opened connection.
@@ -75,8 +240,11 @@ impl Storage {
 fn configure_connection(conn: &Connection, is_file_backed: bool) -> StorageResult<()> {
     conn.pragma_update(None, "busy_timeout", BUSY_TIMEOUT_MS)?;
 
-    let journal_mode: String =
-        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+    let journal_mode: String = if is_file_backed {
+        set_wal_journal_mode(conn)?
+    } else {
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?
+    };
     if is_file_backed {
         if !journal_mode.eq_ignore_ascii_case("wal") {
             return Err(StorageError::InvalidPragma {
@@ -122,6 +290,39 @@ fn configure_connection(conn: &Connection, is_file_backed: bool) -> StorageResul
     }
 
     Ok(())
+}
+
+/// Switches a file-backed SQLite database to WAL mode, retrying transient `SQLITE_BUSY` /
+/// `SQLITE_LOCKED` errors when multiple connections call `Storage::open` on a newly created
+/// file at once (SQLite may bypass `busy_timeout` during the initial `DELETE -> WAL` handshake).
+fn set_wal_journal_mode(conn: &Connection) -> StorageResult<String> {
+    const MAX_WAL_SWITCH_ATTEMPTS: usize = 40;
+    const RETRY_DELAY_MS: u64 = 25;
+
+    for attempt in 0..MAX_WAL_SWITCH_ATTEMPTS {
+        let mode_res = match conn
+            .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+        {
+            Ok(current) if current.eq_ignore_ascii_case("wal") => Ok(current),
+            Ok(_) => conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0)),
+            Err(err) => Err(err),
+        };
+        match mode_res {
+            Ok(mode) => return Ok(mode),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && attempt + 1 < MAX_WAL_SWITCH_ATTEMPTS =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
+        .map_err(StorageError::from)
 }
 
 fn read_pragma_status(conn: &Connection) -> StorageResult<PragmaStatus> {

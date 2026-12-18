@@ -8,17 +8,22 @@ pub mod outbox;
 pub mod projector;
 pub mod queries;
 
-pub use db::{PragmaStatus, Storage};
+pub use db::{
+    META_BOUND_WORKSPACE_ID, META_DEVICE_ID, META_LAST_SSE_EVENT_ID, PragmaStatus, Storage,
+};
 pub use error::{StorageError, StorageResult};
 pub use media_queue::{MediaCacheRecord, MediaPurpose, MediaUploadStatus, OfflineMediaInput};
 pub use outbox::{
-    EnqueueMovementInput, EnqueueOutboxInput, EnqueuedMovement, MAX_OUTBOX_DEPENDS_ON,
-    NewLocalIntent, OutboxRecord, RecordMovementPayload, StockDeltaIntent,
+    ClaimedOutboxOperation, DiscardDependentsPolicy, DiscardedConflictReport, EnqueueMovementInput,
+    EnqueueOutboxInput, EnqueuedMovement, MAX_OUTBOX_DEPENDS_ON, NewLocalIntent, OutboxRecord,
+    RecordMovementPayload, RecoveredQueues, StockDeltaIntent,
 };
 pub use projector::{
-    BatchProjection, EntityStatus, IncidentProjection, IncidentStatus, IncidentType,
-    ItemProjection, LocationProjection, SnapshotProjection, StockBalanceProjection,
-    SupplierProjection, SyncReceiptResolution, WorkspaceContextProjection,
+    BatchProjection, CycleCountAbcScope, CycleCountProjection, CycleCountStatus, EntityStatus,
+    IncidentProjection, IncidentStatus, IncidentType, ItemProjection, ItemUomProjection,
+    LocationProjection, MovementProjection, RestockOrderItemProjection, RestockOrderProjection,
+    RestockOrderStatus, RfidTagProjection, SnapshotProjection, StockBalanceProjection,
+    SupplierProjection, SyncChangeEntity, SyncReceiptResolution, WorkspaceContextProjection,
 };
 pub use queries::{
     AlertSummary, DashboardBundle, DashboardItemRow, DashboardQuery, DashboardSnapshot,

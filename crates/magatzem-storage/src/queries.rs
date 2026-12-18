@@ -12,6 +12,7 @@ use crate::db::{
     Storage, enum_from_sql, fold_qty_u32, load_workspace_permissions, parse_base_qty, parse_uuid,
 };
 use crate::error::{StorageError, StorageResult};
+use crate::media_queue::{MediaCacheRecord, map_media_row};
 use crate::outbox::{StockDeltaIntent, read_folded_balance_parts};
 
 /// Folded stock balance combining accepted `stock_balances_view` and active `local_intents`.
@@ -80,13 +81,14 @@ pub struct DashboardSnapshot {
     pub items: Vec<DashboardItemRow>,
 }
 
-/// Complete single-snapshot desktop dashboard bundle (`workspace_name`, `locations`, `snapshot`, `pending_review`).
+/// Complete single-snapshot desktop dashboard bundle (`workspace_name`, `locations`, `snapshot`, `pending_review`, `failed_media`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DashboardBundle {
     pub workspace_name: String,
     pub locations: Vec<(Uuid, String)>,
     pub snapshot: DashboardSnapshot,
     pub pending_review: Vec<PendingReviewEntry>,
+    pub failed_media: Vec<MediaCacheRecord>,
 }
 
 /// Sync conflict or rejection surfaced in the «Por revisar» tray.
@@ -275,12 +277,14 @@ impl Storage {
         let mut locations: Vec<(Uuid, String)> = locations_map.into_iter().collect();
         locations.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
         let pending_review = load_pending_review(&tx)?;
+        let failed_media = load_failed_media(&tx)?;
 
         Ok(DashboardBundle {
             workspace_name,
             locations,
             snapshot,
             pending_review,
+            failed_media,
         })
     }
 
@@ -288,6 +292,27 @@ impl Storage {
     pub fn list_pending_review(&self) -> StorageResult<Vec<PendingReviewEntry>> {
         load_pending_review(&self.conn)
     }
+
+    /// Lists all `failed` media uploads in `media_cache_queue` ordered most-recent first.
+    pub fn list_failed_media(&self) -> StorageResult<Vec<MediaCacheRecord>> {
+        load_failed_media(&self.conn)
+    }
+}
+
+fn load_failed_media(conn: &Connection) -> StorageResult<Vec<MediaCacheRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT media_id, purpose, local_path, mime_type, byte_size, sha256,
+                upload_status, last_error, created_at, updated_at
+         FROM media_cache_queue
+         WHERE upload_status = 'failed'
+         ORDER BY updated_at DESC, media_id ASC",
+    )?;
+    let rows = stmt.query_map([], map_media_row)?;
+    let mut records = Vec::new();
+    for row in rows {
+        records.push(row??);
+    }
+    Ok(records)
 }
 
 fn build_dashboard_snapshot_in_tx(

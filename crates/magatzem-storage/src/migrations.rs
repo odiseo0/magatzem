@@ -9,11 +9,18 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "0001_init",
-    sql: include_str!("migrations/0001_init.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "0001_init",
+        sql: include_str!("migrations/0001_init.sql"),
+    },
+    Migration {
+        version: 2,
+        name: "0002_local_meta",
+        sql: include_str!("migrations/0002_local_meta.sql"),
+    },
+];
 
 /// Applies pending SQLite migrations idempotently inside a single `BEGIN IMMEDIATE` transaction
 /// covering both schema-table initialization and version checks to eliminate open races.
@@ -93,10 +100,11 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_count, 1);
+        assert_eq!(version_count, 2);
 
         let expected_tables = [
             "schema_migrations",
+            "local_meta",
             "workspace_context_view",
             "locations_view",
             "suppliers_view",

@@ -60,38 +60,14 @@ impl Storage {
         &mut self,
         input: OfflineMediaInput,
     ) -> StorageResult<MediaCacheRecord> {
-        let media_id = match input.media_id {
-            Some(id) => {
-                if id.get_version_num() != 7 {
-                    return Err(StorageError::InvalidInput {
-                        message: format!("media_id {id} must be UUIDv7"),
-                    });
-                }
-                id
-            }
-            None => Uuid::now_v7(),
-        };
-
-        if input.local_path.trim().is_empty() {
-            return Err(StorageError::InvalidInput {
-                message: "local_path must not be empty".to_string(),
-            });
-        }
-        if input.mime_type.trim().is_empty() {
-            return Err(StorageError::InvalidInput {
-                message: "mime_type must not be empty".to_string(),
-            });
-        }
-        if input.byte_size <= 0 {
-            return Err(StorageError::InvalidInput {
-                message: format!("byte_size must be > 0, got {}", input.byte_size),
-            });
-        }
-        if !is_valid_sha256_hex(&input.sha256) {
-            return Err(StorageError::InvalidInput {
-                message: "sha256 must be 64 lowercase hexadecimal characters".to_string(),
-            });
-        }
+        let media_id = input.media_id.unwrap_or_else(Uuid::now_v7);
+        validate_media_fields(
+            media_id,
+            &input.local_path,
+            &input.mime_type,
+            input.byte_size,
+            &input.sha256,
+        )?;
 
         let now = now_rfc3339_utc();
         let purpose_sql = enum_to_sql(&input.purpose)?;
@@ -212,9 +188,298 @@ impl Storage {
         }
         Ok(records)
     }
+
+    /// Records a downloaded Garage asset in `media_cache_queue` with status `cached_only`.
+    ///
+    /// Rejects overwriting entries that still have unsynced upload state (`local_pending`,
+    /// `uploading`, or `failed`).
+    pub fn record_cached_media_download(
+        &mut self,
+        input: OfflineMediaInput,
+    ) -> StorageResult<MediaCacheRecord> {
+        let media_id = input.media_id.ok_or_else(|| StorageError::InvalidInput {
+            message: "cached media download requires an explicit UUIDv7 media_id".to_string(),
+        })?;
+        validate_media_fields(
+            media_id,
+            &input.local_path,
+            &input.mime_type,
+            input.byte_size,
+            &input.sha256,
+        )?;
+
+        let now = now_rfc3339_utc();
+        let purpose_sql = enum_to_sql(&input.purpose)?;
+        let id_str = media_id.to_string();
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT upload_status, created_at FROM media_cache_queue WHERE media_id = ?1",
+                params![id_str],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+
+        let (target_status, created_at) = if let Some((existing_status_raw, existing_created_at)) =
+            existing
+        {
+            let existing_status: MediaUploadStatus =
+                enum_from_sql("media_cache_queue.upload_status", &existing_status_raw)?;
+            match existing_status {
+                MediaUploadStatus::LocalPending
+                | MediaUploadStatus::Uploading
+                | MediaUploadStatus::Failed => {
+                    return Err(StorageError::InvalidInput {
+                        message: format!(
+                            "cannot overwrite unsynced media {media_id} in status {existing_status:?}"
+                        ),
+                    });
+                }
+                MediaUploadStatus::Confirmed => (MediaUploadStatus::Confirmed, existing_created_at),
+                MediaUploadStatus::CachedOnly => {
+                    (MediaUploadStatus::CachedOnly, existing_created_at)
+                }
+            }
+        } else {
+            (MediaUploadStatus::CachedOnly, now.clone())
+        };
+        let status_sql = enum_to_sql(&target_status)?;
+
+        tx.execute(
+            "INSERT INTO media_cache_queue (
+                media_id, purpose, local_path, mime_type, byte_size, sha256,
+                upload_status, last_error, created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9)
+            ON CONFLICT(media_id) DO UPDATE SET
+                purpose = excluded.purpose,
+                local_path = excluded.local_path,
+                mime_type = excluded.mime_type,
+                byte_size = excluded.byte_size,
+                sha256 = excluded.sha256,
+                upload_status = excluded.upload_status,
+                last_error = NULL,
+                updated_at = excluded.updated_at",
+            params![
+                id_str,
+                purpose_sql,
+                input.local_path,
+                input.mime_type,
+                input.byte_size,
+                input.sha256,
+                status_sql,
+                created_at,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(MediaCacheRecord {
+            media_id,
+            purpose: input.purpose,
+            local_path: input.local_path,
+            mime_type: input.mime_type,
+            byte_size: input.byte_size,
+            sha256: input.sha256,
+            upload_status: target_status,
+            last_error: None,
+            created_at,
+            updated_at: now,
+        })
+    }
+
+    /// Requeues a `failed` upload back to `local_pending` and clears `last_error` inside `BEGIN IMMEDIATE`.
+    pub fn requeue_failed_media(&mut self, media_id: Uuid) -> StorageResult<()> {
+        let id_str = media_id.to_string();
+        let now = now_rfc3339_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let status_raw: Option<String> = tx
+            .query_row(
+                "SELECT upload_status FROM media_cache_queue WHERE media_id = ?1",
+                params![id_str],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(status_raw) = status_raw else {
+            return Err(StorageError::NotFound {
+                entity: "media_cache_queue",
+                id: id_str,
+            });
+        };
+        let status: MediaUploadStatus =
+            enum_from_sql("media_cache_queue.upload_status", &status_raw)?;
+        if status != MediaUploadStatus::Failed {
+            return Err(StorageError::InvalidInput {
+                message: format!(
+                    "only failed media can be requeued, got {status:?} for {media_id}"
+                ),
+            });
+        }
+        tx.execute(
+            "UPDATE media_cache_queue
+             SET upload_status = 'local_pending', last_error = NULL, updated_at = ?2
+             WHERE media_id = ?1",
+            params![id_str, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Removes older `cached_only` entries beyond `max_keep` and returns the evicted records.
+    ///
+    /// Never deletes `local_pending`, `uploading`, `confirmed`, or `failed` records.
+    pub fn purge_cached_only_media(
+        &mut self,
+        max_keep: usize,
+    ) -> StorageResult<Vec<MediaCacheRecord>> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cached = {
+            let mut stmt = tx.prepare(
+                "SELECT media_id, purpose, local_path, mime_type, byte_size, sha256,
+                        upload_status, last_error, created_at, updated_at
+                 FROM media_cache_queue
+                 WHERE upload_status = 'cached_only'
+                 ORDER BY updated_at DESC, media_id DESC",
+            )?;
+            let rows = stmt.query_map([], map_media_row)?;
+            let mut all = Vec::new();
+            for row in rows {
+                all.push(row??);
+            }
+            all
+        };
+
+        if cached.len() <= max_keep {
+            return Ok(Vec::new());
+        }
+
+        let evicted = cached[max_keep..].to_vec();
+        for rec in &evicted {
+            tx.execute(
+                "DELETE FROM media_cache_queue WHERE media_id = ?1 AND upload_status = 'cached_only'",
+                params![rec.media_id.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(evicted)
+    }
+
+    /// Claims up to `limit` `local_pending` rows ordered FIFO, transitioning them to `uploading`
+    /// atomically inside `BEGIN IMMEDIATE` before any file hashing or Garage network call.
+    pub fn claim_pending_media_batch(
+        &mut self,
+        limit: usize,
+    ) -> StorageResult<Vec<MediaCacheRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let now = now_rfc3339_utc();
+        let uploading_sql = enum_to_sql(&MediaUploadStatus::Uploading)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT media_id, purpose, local_path, mime_type, byte_size, sha256,
+                        upload_status, last_error, created_at, updated_at
+                 FROM media_cache_queue
+                 WHERE upload_status = 'local_pending'
+                 ORDER BY created_at ASC, media_id ASC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], map_media_row)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row??);
+            }
+            list
+        };
+        for rec in &mut candidates {
+            tx.execute(
+                "UPDATE media_cache_queue
+                 SET upload_status = ?2, last_error = NULL, updated_at = ?3
+                 WHERE media_id = ?1",
+                params![rec.media_id.to_string(), uploading_sql, now],
+            )?;
+            rec.upload_status = MediaUploadStatus::Uploading;
+            rec.last_error = None;
+            rec.updated_at = now.clone();
+        }
+        tx.commit()?;
+        Ok(candidates)
+    }
+
+    /// Releases an interrupted `uploading` entry back to `local_pending` inside `BEGIN IMMEDIATE`.
+    pub fn release_uploading_media(&mut self, media_id: Uuid) -> StorageResult<bool> {
+        Ok(self.release_uploading_media_batch(&[media_id])? > 0)
+    }
+
+    /// Releases multiple interrupted `uploading` entries back to `local_pending` inside one
+    /// `BEGIN IMMEDIATE` transaction.
+    pub fn release_uploading_media_batch(&mut self, media_ids: &[Uuid]) -> StorageResult<usize> {
+        if media_ids.is_empty() {
+            return Ok(0);
+        }
+        let now = now_rfc3339_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut released = 0_usize;
+        for media_id in media_ids {
+            released += tx.execute(
+                "UPDATE media_cache_queue
+                 SET upload_status = 'local_pending', last_error = NULL, updated_at = ?2
+                 WHERE media_id = ?1 AND upload_status = 'uploading'",
+                params![media_id.to_string(), now],
+            )?;
+        }
+        tx.commit()?;
+        Ok(released)
+    }
 }
 
-fn map_media_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<MediaCacheRecord>> {
+fn validate_media_fields(
+    media_id: Uuid,
+    local_path: &str,
+    mime_type: &str,
+    byte_size: i64,
+    sha256: &str,
+) -> StorageResult<()> {
+    if media_id.get_version_num() != 7 {
+        return Err(StorageError::InvalidInput {
+            message: format!("media_id {media_id} must be UUIDv7"),
+        });
+    }
+    if local_path.trim().is_empty() {
+        return Err(StorageError::InvalidInput {
+            message: "local_path must not be empty".to_string(),
+        });
+    }
+    if mime_type.trim().is_empty() {
+        return Err(StorageError::InvalidInput {
+            message: "mime_type must not be empty".to_string(),
+        });
+    }
+    if byte_size <= 0 {
+        return Err(StorageError::InvalidInput {
+            message: format!("byte_size must be > 0, got {byte_size}"),
+        });
+    }
+    if !is_valid_sha256_hex(sha256) {
+        return Err(StorageError::InvalidInput {
+            message: "sha256 must be 64 lowercase hexadecimal characters".to_string(),
+        });
+    }
+    Ok(())
+}
+
+pub(crate) fn map_media_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<MediaCacheRecord>> {
     let media_id_raw: String = row.get(0)?;
     let purpose_raw: String = row.get(1)?;
     let local_path: String = row.get(2)?;
@@ -341,5 +606,44 @@ mod tests {
             .update_media_upload_status(Uuid::now_v7(), MediaUploadStatus::Confirmed, None)
             .unwrap_err();
         assert!(matches!(missing, StorageError::NotFound { .. }));
+    }
+
+    #[test]
+    fn claim_pending_media_batch_and_release_uploading_media_preserve_fifo() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let first = storage
+            .enqueue_offline_media(OfflineMediaInput {
+                media_id: None,
+                purpose: MediaPurpose::IncidentPhoto,
+                local_path: "cache/1.webp".to_string(),
+                mime_type: "image/webp".to_string(),
+                byte_size: 100,
+                sha256: valid_sha256(),
+            })
+            .unwrap();
+        let second = storage
+            .enqueue_offline_media(OfflineMediaInput {
+                media_id: None,
+                purpose: MediaPurpose::ItemPhoto,
+                local_path: "cache/2.webp".to_string(),
+                mime_type: "image/webp".to_string(),
+                byte_size: 200,
+                sha256: valid_sha256(),
+            })
+            .unwrap();
+
+        assert!(storage.claim_pending_media_batch(0).unwrap().is_empty());
+        let claimed = storage.claim_pending_media_batch(1).unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].media_id, first.media_id);
+        assert_eq!(claimed[0].upload_status, MediaUploadStatus::Uploading);
+
+        assert!(storage.release_uploading_media(first.media_id).unwrap());
+        assert!(!storage.release_uploading_media(first.media_id).unwrap());
+
+        let claimed_all = storage.claim_pending_media_batch(5).unwrap();
+        assert_eq!(claimed_all.len(), 2);
+        assert_eq!(claimed_all[0].media_id, first.media_id);
+        assert_eq!(claimed_all[1].media_id, second.media_id);
     }
 }

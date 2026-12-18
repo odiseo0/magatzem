@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use magatzem_core::{
     ApiErrorCode, BatchStatus, CaptureMethod, ItemKind, MAX_BASE_QTY, MovementKind, OutboxStatus,
@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::db::{
-    Storage, enum_from_sql, enum_to_sql, fold_qty_u32, load_workspace_permissions,
-    now_rfc3339_utc, parse_base_qty, parse_uuid,
+    Storage, check_bound_workspace_in_tx, enum_from_sql, enum_to_sql, fold_qty_u32,
+    load_workspace_permissions, now_rfc3339_utc, parse_base_qty, parse_uuid,
 };
 use crate::error::{StorageError, StorageResult};
 use crate::media_queue::MediaUploadStatus;
@@ -106,6 +106,37 @@ pub struct OutboxRecord {
     pub updated_at: String,
 }
 
+/// Counts of interrupted in-flight rows restored on startup by `recover_in_flight_sync_queues`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RecoveredQueues {
+    pub outbox_requeued: usize,
+    pub media_requeued: usize,
+}
+
+/// Outbox entry claimed in `sending` state for dispatch via `POST /v1/sync/operations`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedOutboxOperation {
+    pub record: OutboxRecord,
+    pub occurred_at: String,
+}
+
+/// Policy controlling child outbox operations whose `depends_on` references a discarded conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DiscardDependentsPolicy {
+    /// Reject discarding if any outbox entry references the target `operation_id` in `depends_on`.
+    #[default]
+    BlockIfDependentsExist,
+    /// Atomically discard the parent conflict and every transitive dependent child operation.
+    CascadeAtomic,
+}
+
+/// Summary returned after atomically discarding a conflict/rejected outbox operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscardedConflictReport {
+    pub operation_id: Uuid,
+    pub cascaded_operation_ids: Vec<Uuid>,
+}
+
 impl Storage {
     /// Atomically enqueues a stock movement in `sync_outbox` and `local_intents` inside `BEGIN IMMEDIATE`.
     ///
@@ -119,80 +150,6 @@ impl Storage {
         &mut self,
         input: EnqueueMovementInput,
     ) -> StorageResult<EnqueuedMovement> {
-        validate_movement_delta_sign(input.movement_kind, input.qty_delta)?;
-
-        if let Some(reason) = &input.reason
-            && reason.trim().is_empty()
-        {
-            return Err(StorageError::InvalidInput {
-                message: "reason cannot be blank when provided".to_string(),
-            });
-        }
-
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-        let perms = load_workspace_permissions(&tx, input.workspace_id)?;
-        check_movement_permission(input.movement_kind, perms)?;
-
-        let item_kind = ensure_active_item(&tx, input.workspace_id, input.item_id)?;
-        ensure_active_entity(&tx, "locations_view", input.workspace_id, input.location_id)?;
-        if let Some(batch_id) = input.batch_id {
-            validate_batch_target(
-                &tx,
-                input.workspace_id,
-                input.item_id,
-                item_kind,
-                input.location_id,
-                batch_id,
-                input.qty_delta,
-            )?;
-        }
-        validate_depends_on(&tx, &input.depends_on)?;
-
-        // Compute from the unclamped sum (`accepted_qty + pending_delta`) so a new +delta
-        // accurately reconciles any temporarily negative pending sum instead of double-counting.
-        let (accepted_qty, pending_delta, _folded_qty) =
-            read_folded_balance_parts(&tx, input.workspace_id, input.item_id, input.location_id)?;
-        let current_unclamped = i64::from(accepted_qty).checked_add(pending_delta).ok_or(
-            StorageError::QuantityOverflow {
-                item_id: input.item_id,
-                location_id: input.location_id,
-                resulting_qty: i64::MAX,
-            },
-        )?;
-        let resulting = current_unclamped
-            .checked_add(i64::from(input.qty_delta))
-            .ok_or(StorageError::QuantityOverflow {
-                item_id: input.item_id,
-                location_id: input.location_id,
-                resulting_qty: i64::MAX,
-            })?;
-        if resulting < 0 {
-            return Err(StorageError::InsufficientStock {
-                item_id: input.item_id,
-                location_id: input.location_id,
-                available_qty: current_unclamped.max(0),
-                requested_delta: input.qty_delta,
-            });
-        }
-        if resulting > i64::from(MAX_BASE_QTY) {
-            return Err(StorageError::QuantityOverflow {
-                item_id: input.item_id,
-                location_id: input.location_id,
-                resulting_qty: resulting,
-            });
-        }
-        let folded_qty_after = u32::try_from(resulting).map_err(|_| StorageError::QuantityOverflow {
-            item_id: input.item_id,
-            location_id: input.location_id,
-            resulting_qty: resulting,
-        })?;
-
-        let operation_id = Uuid::now_v7();
-        let now = now_rfc3339_utc();
-
         let payload = RecordMovementPayload {
             item_id: input.item_id,
             location_id: input.location_id,
@@ -202,17 +159,18 @@ impl Storage {
             batch_id: input.batch_id,
             reason: input.reason,
         };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_depends_on(&tx, &input.depends_on)?;
+        let (folded_qty_after, intent_delta) =
+            validate_and_compute_movement_delta(&tx, input.workspace_id, &payload)?;
+
+        let operation_id = Uuid::now_v7();
+        let now = now_rfc3339_utc();
+
         let payload_json = serde_json::to_string(&payload)?;
         let depends_on_json = serde_json::to_string(&input.depends_on)?;
-        let intent_delta = StockDeltaIntent {
-            workspace_id: input.workspace_id,
-            item_id: input.item_id,
-            location_id: input.location_id,
-            movement_kind: input.movement_kind,
-            capture_method: input.capture_method,
-            qty_delta: input.qty_delta,
-            batch_id: input.batch_id,
-        };
         let delta_json = serde_json::to_string(&intent_delta)?;
 
         let status_sql = enum_to_sql(&OutboxStatus::Pending)?;
@@ -379,6 +337,624 @@ impl Storage {
         }
         Ok(records)
     }
+
+    /// Restores `sending` outbox rows to `pending` and `uploading` media rows to `local_pending`
+    /// inside `BEGIN IMMEDIATE` so crash/restart recovery never strands operations.
+    pub fn recover_in_flight_sync_queues(&mut self) -> StorageResult<RecoveredQueues> {
+        let now = now_rfc3339_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outbox_requeued = tx.execute(
+            "UPDATE sync_outbox
+             SET status = 'pending', updated_at = ?1
+             WHERE status = 'sending'",
+            params![now],
+        )?;
+        let media_requeued = tx.execute(
+            "UPDATE media_cache_queue
+             SET upload_status = 'local_pending', updated_at = ?1
+             WHERE upload_status = 'uploading'",
+            params![now],
+        )?;
+        tx.commit()?;
+        Ok(RecoveredQueues {
+            outbox_requeued,
+            media_requeued,
+        })
+    }
+
+    /// Claims up to `limit` FIFO `pending` outbox entries whose `depends_on_json` entries are all
+    /// resolved (no dependency still in `sync_outbox` and every media dependency `confirmed`),
+    /// transitioning them atomically to `sending` inside `BEGIN IMMEDIATE`.
+    ///
+    /// Note: scans `pending` rows and runs per-dependency lookups inside the transaction; designed
+    /// for typical offline queues (< 1,000 rows). Upgrade path if bursts exceed thousands of rows:
+    /// index `depends_on` edges in a dedicated junction table.
+    pub fn claim_ready_outbox_batch(
+        &mut self,
+        limit: usize,
+    ) -> StorageResult<Vec<ClaimedOutboxOperation>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let now = now_rfc3339_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let candidates = {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id, action, entity_type, entity_id, payload_json,
+                        depends_on_json, status, error_code, error_message, attempts,
+                        created_at, updated_at
+                 FROM sync_outbox
+                 WHERE status = 'pending'
+                 ORDER BY created_at ASC, operation_id ASC",
+            )?;
+            let rows = stmt.query_map([], map_outbox_row)?;
+            let mut collected = Vec::new();
+            for row in rows {
+                collected.push(row??);
+            }
+            collected
+        };
+
+        let mut claimed = Vec::new();
+        for mut record in candidates {
+            if claimed.len() >= limit {
+                break;
+            }
+            if has_unresolved_dependencies(&tx, &record.depends_on)? {
+                continue;
+            }
+
+            let op_str = record.operation_id.to_string();
+            tx.execute(
+                "UPDATE sync_outbox
+                 SET status = 'sending', updated_at = ?2
+                 WHERE operation_id = ?1 AND status = 'pending'",
+                params![op_str, now],
+            )?;
+            let occurred_at = tx
+                .query_row(
+                    "SELECT occurred_at FROM local_intents WHERE operation_id = ?1",
+                    params![op_str],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+                .unwrap_or_else(|| record.created_at.clone());
+
+            record.status = OutboxStatus::Sending;
+            record.updated_at = now.clone();
+            claimed.push(ClaimedOutboxOperation {
+                record,
+                occurred_at,
+            });
+        }
+
+        tx.commit()?;
+        Ok(claimed)
+    }
+
+    /// Returns `sending` outbox rows back to `pending` after transient network/5xx failure,
+    /// preserving `local_intents.active = 1`.
+    pub fn release_sending_outbox_batch(
+        &mut self,
+        operation_ids: &[Uuid],
+        increment_attempts: bool,
+    ) -> StorageResult<usize> {
+        if operation_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let now = now_rfc3339_utc();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let sql = if increment_attempts {
+            "UPDATE sync_outbox
+             SET status = 'pending', attempts = attempts + 1, updated_at = ?2
+             WHERE operation_id = ?1 AND status = 'sending'"
+        } else {
+            "UPDATE sync_outbox
+             SET status = 'pending', updated_at = ?2
+             WHERE operation_id = ?1 AND status = 'sending'"
+        };
+
+        let mut released = 0usize;
+        for op_id in operation_ids {
+            released += tx.execute(sql, params![op_id.to_string(), now])?;
+        }
+        tx.commit()?;
+        Ok(released)
+    }
+
+    /// Reads a single `sync_outbox` record by `operation_id`.
+    pub fn get_outbox_entry(&self, operation_id: Uuid) -> StorageResult<Option<OutboxRecord>> {
+        get_outbox_entry_conn(&self.conn, operation_id)
+    }
+
+    /// Lists all `sync_outbox` `operation_id`s whose `depends_on_json` directly references
+    /// `parent_operation_id`.
+    pub fn list_dependent_outbox_ids(&self, parent_operation_id: Uuid) -> StorageResult<Vec<Uuid>> {
+        list_direct_dependents_conn(&self.conn, parent_operation_id)
+    }
+
+    /// Validates that `operation_id` is in `conflict`/`rejected`, optional `override_payload_json`
+    /// parses cleanly, and any `RecordMovement` delta satisfies current server stock and RBAC.
+    pub fn validate_conflict_retry_preconditions(
+        &self,
+        workspace_id: Uuid,
+        operation_id: Uuid,
+        override_payload_json: Option<&str>,
+    ) -> StorageResult<OutboxRecord> {
+        check_bound_workspace_in_tx(&self.conn, workspace_id)?;
+        let (record, _, _) =
+            validate_retry_state(&self.conn, workspace_id, operation_id, override_payload_json)?;
+        Ok(record)
+    }
+
+    /// Replaces a `conflict`/`rejected` operation with a fresh `replacement_operation_id` (UUIDv7)
+    /// inside `BEGIN IMMEDIATE`, re-activating `local_intents`, re-wiring any child `depends_on_json`
+    /// edges, and deleting the old rejected row so stale `sync_operation_receipts` never replay.
+    pub fn replace_conflict_for_retry(
+        &mut self,
+        workspace_id: Uuid,
+        old_operation_id: Uuid,
+        replacement_operation_id: Uuid,
+        override_payload_json: Option<&str>,
+    ) -> StorageResult<OutboxRecord> {
+        if replacement_operation_id.get_version_num() != 7 {
+            return Err(StorageError::InvalidInput {
+                message: format!(
+                    "replacement operation_id {replacement_operation_id} must be UUIDv7"
+                ),
+            });
+        }
+        if replacement_operation_id == old_operation_id {
+            return Err(StorageError::InvalidInput {
+                message: "conflict retry must issue a fresh replacement operation_id".to_string(),
+            });
+        }
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_bound_workspace_in_tx(&tx, workspace_id)?;
+
+        let (old_record, effective_payload_json, stock_intent) =
+            validate_retry_state(&tx, workspace_id, old_operation_id, override_payload_json)?;
+
+        let existing_intent: Option<(String, String, String, String)> = tx
+            .query_row(
+                "SELECT entity_type, entity_id, intent_kind, delta_json
+                 FROM local_intents
+                 WHERE operation_id = ?1",
+                params![old_operation_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+
+        let now = now_rfc3339_utc();
+        let depends_on_json = serde_json::to_string(&old_record.depends_on)?;
+        let pending_sql = enum_to_sql(&OutboxStatus::Pending)?;
+
+        // Rewire any child outbox rows referencing `old_operation_id` before deleting it.
+        let dependent_rows = load_all_outbox_rows(&tx)?;
+        for mut dep_row in dependent_rows {
+            if dep_row.operation_id == old_operation_id {
+                continue;
+            }
+            let mut changed = false;
+            for dep in &mut dep_row.depends_on {
+                if *dep == old_operation_id {
+                    *dep = replacement_operation_id;
+                    changed = true;
+                }
+            }
+            if changed {
+                let updated_deps = serde_json::to_string(&dep_row.depends_on)?;
+                tx.execute(
+                    "UPDATE sync_outbox SET depends_on_json = ?2, updated_at = ?3 WHERE operation_id = ?1",
+                    params![dep_row.operation_id.to_string(), updated_deps, now],
+                )?;
+            }
+        }
+
+        // Remove old failed operation (`ON DELETE CASCADE` removes old inactive `local_intents`),
+        // then insert the fresh UUIDv7 replacement as `pending` (`attempts = 0`).
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE operation_id = ?1",
+            params![old_operation_id.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_outbox (
+                operation_id, action, entity_type, entity_id, payload_json,
+                depends_on_json, status, error_code, error_message, attempts,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, 0, ?8, ?9)",
+            params![
+                replacement_operation_id.to_string(),
+                old_record.action,
+                old_record.entity_type,
+                old_record.entity_id,
+                effective_payload_json,
+                depends_on_json,
+                pending_sql,
+                now,
+                now,
+            ],
+        )?;
+
+        if let Some(intent) = stock_intent {
+            let delta_json = serde_json::to_string(&intent)?;
+            tx.execute(
+                "INSERT INTO local_intents (
+                    operation_id, entity_type, entity_id, intent_kind, delta_json, active, occurred_at
+                ) VALUES (?1, 'stock_balance', ?2, 'stock_delta', ?3, 1, ?4)",
+                params![
+                    replacement_operation_id.to_string(),
+                    intent.item_id.to_string(),
+                    delta_json,
+                    now
+                ],
+            )?;
+        } else if let Some((entity_type, entity_id, intent_kind, delta_json)) = existing_intent {
+            if intent_kind == "stock_delta" {
+                return Err(StorageError::InvalidInput {
+                    message: format!(
+                        "cannot reactivate stock_delta intent on non-RecordMovement action '{}'",
+                        old_record.action
+                    ),
+                });
+            }
+            tx.execute(
+                "INSERT INTO local_intents (
+                    operation_id, entity_type, entity_id, intent_kind, delta_json, active, occurred_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6)",
+                params![
+                    replacement_operation_id.to_string(),
+                    entity_type,
+                    entity_id,
+                    intent_kind,
+                    delta_json,
+                    now
+                ],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(OutboxRecord {
+            operation_id: replacement_operation_id,
+            action: old_record.action,
+            entity_type: old_record.entity_type,
+            entity_id: old_record.entity_id,
+            payload_json: effective_payload_json,
+            depends_on: old_record.depends_on,
+            status: OutboxStatus::Pending,
+            error_code: None,
+            error_message: None,
+            attempts: 0,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
+    /// Validates whether `operation_id` (`conflict`/`rejected`) can be discarded under `policy`,
+    /// returning all transitive dependent `operation_id`s when `CascadeAtomic` is allowed.
+    pub fn validate_conflict_discard_preconditions(
+        &self,
+        workspace_id: Uuid,
+        operation_id: Uuid,
+        policy: DiscardDependentsPolicy,
+    ) -> StorageResult<Vec<Uuid>> {
+        check_bound_workspace_in_tx(&self.conn, workspace_id)?;
+        compute_discard_targets(&self.conn, operation_id, policy)
+    }
+
+    /// Atomically discards a `conflict`/`rejected` outbox entry (and any transitive dependents if
+    /// `policy == DiscardDependentsPolicy::CascadeAtomic`) inside `BEGIN IMMEDIATE`, leaving all
+    /// accepted `*_view` tables untouched.
+    pub fn discard_conflict_operation(
+        &mut self,
+        workspace_id: Uuid,
+        operation_id: Uuid,
+        policy: DiscardDependentsPolicy,
+    ) -> StorageResult<DiscardedConflictReport> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_bound_workspace_in_tx(&tx, workspace_id)?;
+        let cascaded_operation_ids = compute_discard_targets(&tx, operation_id, policy)?;
+
+        for child_id in &cascaded_operation_ids {
+            tx.execute(
+                "DELETE FROM sync_outbox WHERE operation_id = ?1",
+                params![child_id.to_string()],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM sync_outbox WHERE operation_id = ?1",
+            params![operation_id.to_string()],
+        )?;
+        tx.commit()?;
+
+        Ok(DiscardedConflictReport {
+            operation_id,
+            cascaded_operation_ids,
+        })
+    }
+}
+
+fn validate_and_compute_movement_delta(
+    conn: &Connection,
+    workspace_id: Uuid,
+    payload: &RecordMovementPayload,
+) -> StorageResult<(u32, StockDeltaIntent)> {
+    validate_movement_delta_sign(payload.movement_kind, payload.qty_delta)?;
+
+    if let Some(reason) = &payload.reason
+        && reason.trim().is_empty()
+    {
+        return Err(StorageError::InvalidInput {
+            message: "reason cannot be blank when provided".to_string(),
+        });
+    }
+
+    let perms = load_workspace_permissions(conn, workspace_id)?;
+    check_movement_permission(payload.movement_kind, perms)?;
+
+    let item_kind = ensure_active_item(conn, workspace_id, payload.item_id)?;
+    ensure_active_entity(conn, "locations_view", workspace_id, payload.location_id)?;
+    if let Some(batch_id) = payload.batch_id {
+        validate_batch_target(
+            conn,
+            workspace_id,
+            payload.item_id,
+            item_kind,
+            payload.location_id,
+            batch_id,
+            payload.qty_delta,
+        )?;
+    }
+
+    // Compute from the unclamped sum (`accepted_qty + pending_delta`) so a new +delta
+    // accurately reconciles any temporarily negative pending sum instead of double-counting.
+    let (accepted_qty, pending_delta, _folded_qty) =
+        read_folded_balance_parts(conn, workspace_id, payload.item_id, payload.location_id)?;
+    let current_unclamped = i64::from(accepted_qty).checked_add(pending_delta).ok_or(
+        StorageError::QuantityOverflow {
+            item_id: payload.item_id,
+            location_id: payload.location_id,
+            resulting_qty: i64::MAX,
+        },
+    )?;
+    let resulting = current_unclamped
+        .checked_add(i64::from(payload.qty_delta))
+        .ok_or(StorageError::QuantityOverflow {
+            item_id: payload.item_id,
+            location_id: payload.location_id,
+            resulting_qty: i64::MAX,
+        })?;
+    if resulting < 0 {
+        return Err(StorageError::InsufficientStock {
+            item_id: payload.item_id,
+            location_id: payload.location_id,
+            available_qty: current_unclamped.max(0),
+            requested_delta: payload.qty_delta,
+        });
+    }
+    if resulting > i64::from(MAX_BASE_QTY) {
+        return Err(StorageError::QuantityOverflow {
+            item_id: payload.item_id,
+            location_id: payload.location_id,
+            resulting_qty: resulting,
+        });
+    }
+    let folded_qty_after = u32::try_from(resulting).map_err(|_| StorageError::QuantityOverflow {
+        item_id: payload.item_id,
+        location_id: payload.location_id,
+        resulting_qty: resulting,
+    })?;
+
+    Ok((
+        folded_qty_after,
+        StockDeltaIntent {
+            workspace_id,
+            item_id: payload.item_id,
+            location_id: payload.location_id,
+            movement_kind: payload.movement_kind,
+            capture_method: payload.capture_method,
+            qty_delta: payload.qty_delta,
+            batch_id: payload.batch_id,
+        },
+    ))
+}
+
+fn get_outbox_entry_conn(conn: &Connection, operation_id: Uuid) -> StorageResult<Option<OutboxRecord>> {
+    conn.query_row(
+        "SELECT operation_id, action, entity_type, entity_id, payload_json,
+                depends_on_json, status, error_code, error_message, attempts,
+                created_at, updated_at
+         FROM sync_outbox
+         WHERE operation_id = ?1",
+        params![operation_id.to_string()],
+        map_outbox_row,
+    )
+    .optional()
+    .map_err(StorageError::from)
+    .and_then(|opt| opt.transpose())
+}
+
+fn load_all_outbox_rows(conn: &Connection) -> StorageResult<Vec<OutboxRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT operation_id, action, entity_type, entity_id, payload_json,
+                depends_on_json, status, error_code, error_message, attempts,
+                created_at, updated_at
+         FROM sync_outbox
+         ORDER BY created_at ASC, operation_id ASC",
+    )?;
+    let rows = stmt.query_map([], map_outbox_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row??);
+    }
+    Ok(out)
+}
+
+fn list_direct_dependents_conn(conn: &Connection, parent_operation_id: Uuid) -> StorageResult<Vec<Uuid>> {
+    let rows = load_all_outbox_rows(conn)?;
+    Ok(rows
+        .into_iter()
+        .filter(|row| {
+            row.operation_id != parent_operation_id && row.depends_on.contains(&parent_operation_id)
+        })
+        .map(|row| row.operation_id)
+        .collect())
+}
+
+fn validate_retry_state(
+    conn: &Connection,
+    workspace_id: Uuid,
+    operation_id: Uuid,
+    override_payload_json: Option<&str>,
+) -> StorageResult<(OutboxRecord, String, Option<StockDeltaIntent>)> {
+    let Some(record) = get_outbox_entry_conn(conn, operation_id)? else {
+        return Err(StorageError::NotFound {
+            entity: "sync_outbox",
+            id: operation_id.to_string(),
+        });
+    };
+    if !matches!(record.status, OutboxStatus::Conflict | OutboxStatus::Rejected) {
+        return Err(StorageError::InvalidInput {
+            message: format!(
+                "only conflict/rejected outbox operations can be retried, got {:?} for {operation_id}",
+                record.status
+            ),
+        });
+    }
+
+    let effective_payload_json = if let Some(override_raw) = override_payload_json {
+        serde_json::from_str::<serde_json::Value>(override_raw)?;
+        override_raw.to_string()
+    } else {
+        record.payload_json.clone()
+    };
+
+    let stock_intent = if record.action == "RecordMovement" {
+        let payload: RecordMovementPayload = serde_json::from_str(&effective_payload_json)?;
+        if payload.item_id.to_string() != record.entity_id {
+            return Err(StorageError::InvalidInput {
+                message: format!(
+                    "cannot change RecordMovement item_id from '{}' to '{}' during conflict retry; discard and enqueue a new movement",
+                    record.entity_id, payload.item_id
+                ),
+            });
+        }
+        let (_folded_qty, intent) =
+            validate_and_compute_movement_delta(conn, workspace_id, &payload)?;
+        Some(intent)
+    } else {
+        None
+    };
+
+    Ok((record, effective_payload_json, stock_intent))
+}
+
+fn compute_discard_targets(
+    conn: &Connection,
+    operation_id: Uuid,
+    policy: DiscardDependentsPolicy,
+) -> StorageResult<Vec<Uuid>> {
+    let Some(record) = get_outbox_entry_conn(conn, operation_id)? else {
+        return Err(StorageError::NotFound {
+            entity: "sync_outbox",
+            id: operation_id.to_string(),
+        });
+    };
+    if !matches!(record.status, OutboxStatus::Conflict | OutboxStatus::Rejected) {
+        return Err(StorageError::InvalidInput {
+            message: format!(
+                "only conflict/rejected outbox operations can be discarded, got {:?} for {operation_id}",
+                record.status
+            ),
+        });
+    }
+
+    let all_rows = load_all_outbox_rows(conn)?;
+    let mut visited = HashSet::new();
+    visited.insert(operation_id);
+    let mut queue = VecDeque::new();
+    queue.push_back(operation_id);
+    let mut dependents = Vec::new();
+
+    while let Some(parent) = queue.pop_front() {
+        for row in &all_rows {
+            if row.depends_on.contains(&parent) && visited.insert(row.operation_id) {
+                if row.status == OutboxStatus::Sending {
+                    return Err(StorageError::InvalidInput {
+                        message: format!(
+                            "cannot discard conflict {operation_id} while dependent outbox operation {} is in-flight (sending)",
+                            row.operation_id
+                        ),
+                    });
+                }
+                dependents.push(row.operation_id);
+                queue.push_back(row.operation_id);
+            }
+        }
+    }
+
+    if policy == DiscardDependentsPolicy::BlockIfDependentsExist && !dependents.is_empty() {
+        let ids_joined = dependents
+            .iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(StorageError::InvalidInput {
+            message: format!(
+                "cannot discard conflict {operation_id} while dependent outbox operations reference it: {ids_joined}"
+            ),
+        });
+    }
+
+    Ok(dependents)
+}
+
+fn has_unresolved_dependencies(conn: &Connection, depends_on: &[Uuid]) -> StorageResult<bool> {
+    for dep in depends_on {
+        let dep_str = dep.to_string();
+        let outbox_present: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM sync_outbox WHERE operation_id = ?1",
+                params![dep_str],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if outbox_present.is_some() {
+            return Ok(true);
+        }
+
+        let media_status: Option<String> = conn
+            .query_row(
+                "SELECT upload_status FROM media_cache_queue WHERE media_id = ?1",
+                params![dep_str],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(status_raw) = media_status {
+            let status: MediaUploadStatus =
+                enum_from_sql("media_cache_queue.upload_status", &status_raw)?;
+            if !matches!(
+                status,
+                MediaUploadStatus::Confirmed | MediaUploadStatus::CachedOnly
+            ) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn map_outbox_row(row: &Row<'_>) -> rusqlite::Result<StorageResult<OutboxRecord>> {
@@ -1307,5 +1883,142 @@ mod tests {
             })
             .unwrap_err();
         assert!(matches!(asset_change, StorageError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn conflict_retry_issues_fresh_uuid_rewires_dependents_and_discard_protects_children() {
+        use crate::projector::SyncReceiptResolution;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let ws = Uuid::now_v7();
+        let item = Uuid::now_v7();
+        let loc = Uuid::now_v7();
+        seed_baseline_views(&mut storage, ws, item, loc, WorkspacePermissions::owner_all(), 5);
+
+        let mv = storage
+            .enqueue_stock_movement(EnqueueMovementInput {
+                workspace_id: ws,
+                item_id: item,
+                location_id: loc,
+                movement_kind: MovementKind::UsageOut,
+                capture_method: CaptureMethod::Manual,
+                qty_delta: -2,
+                batch_id: None,
+                reason: None,
+                depends_on: vec![],
+            })
+            .unwrap();
+        let child = storage
+            .enqueue_outbox_operation(EnqueueOutboxInput {
+                action: "CreateIncident".to_string(),
+                entity_type: "incident".to_string(),
+                entity_id: Uuid::now_v7().to_string(),
+                payload_json: "{}".to_string(),
+                depends_on: vec![mv.operation_id],
+                intent: None,
+            })
+            .unwrap();
+
+        storage
+            .apply_sync_receipt(
+                mv.operation_id,
+                SyncReceiptResolution::Conflict {
+                    error_code: ApiErrorCode::InsufficientStock,
+                    error_message: Some("Stock changed remotely".to_string()),
+                },
+            )
+            .unwrap();
+
+        // Retrying with same UUID must fail.
+        assert!(matches!(
+            storage.replace_conflict_for_retry(ws, mv.operation_id, mv.operation_id, None),
+            Err(StorageError::InvalidInput { .. })
+        ));
+
+        // Changing RecordMovement item_id during retry must be rejected.
+        let different_item_payload = serde_json::json!({
+            "itemId": Uuid::now_v7(),
+            "locationId": loc,
+            "movementKind": "usage_out",
+            "captureMethod": "manual",
+            "qtyDelta": -1
+        })
+        .to_string();
+        assert!(matches!(
+            storage.replace_conflict_for_retry(
+                ws,
+                mv.operation_id,
+                Uuid::now_v7(),
+                Some(&different_item_payload),
+            ),
+            Err(StorageError::InvalidInput { .. })
+        ));
+
+        // Discarding with BlockIfDependentsExist must reject without removing parent or child.
+        assert!(matches!(
+            storage.discard_conflict_operation(
+                ws,
+                mv.operation_id,
+                DiscardDependentsPolicy::BlockIfDependentsExist
+            ),
+            Err(StorageError::InvalidInput { .. })
+        ));
+        assert!(storage.get_outbox_entry(mv.operation_id).unwrap().is_some());
+        assert!(storage.get_outbox_entry(child.operation_id).unwrap().is_some());
+
+        // Retrying with a fresh UUIDv7 rewires `child.depends_on` and reactivates local_intents.
+        let replacement_id = Uuid::now_v7();
+        let replaced = storage
+            .replace_conflict_for_retry(ws, mv.operation_id, replacement_id, None)
+            .unwrap();
+        assert_eq!(replaced.operation_id, replacement_id);
+        assert_eq!(replaced.status, OutboxStatus::Pending);
+        assert!(storage.get_outbox_entry(mv.operation_id).unwrap().is_none());
+        assert!(storage.has_local_intent(replacement_id).unwrap());
+
+        let child_after = storage.get_outbox_entry(child.operation_id).unwrap().unwrap();
+        assert_eq!(child_after.depends_on, vec![replacement_id]);
+        assert_eq!(storage.folded_balance_at(ws, item, loc).unwrap().folded_qty, 3);
+
+        // If the retried op conflicts again, `CascadeAtomic` must reject while a child is `sending`,
+        // then succeed once the child returns to `pending`.
+        storage
+            .apply_sync_receipt(
+                replacement_id,
+                SyncReceiptResolution::Conflict {
+                    error_code: ApiErrorCode::InsufficientStock,
+                    error_message: Some("Still insufficient".to_string()),
+                },
+            )
+            .unwrap();
+        storage
+            .conn
+            .execute(
+                "UPDATE sync_outbox SET status = 'sending' WHERE operation_id = ?1",
+                params![child.operation_id.to_string()],
+            )
+            .unwrap();
+        assert!(matches!(
+            storage.discard_conflict_operation(
+                ws,
+                replacement_id,
+                DiscardDependentsPolicy::CascadeAtomic
+            ),
+            Err(StorageError::InvalidInput { .. })
+        ));
+        storage
+            .conn
+            .execute(
+                "UPDATE sync_outbox SET status = 'pending' WHERE operation_id = ?1",
+                params![child.operation_id.to_string()],
+            )
+            .unwrap();
+        let discarded = storage
+            .discard_conflict_operation(ws, replacement_id, DiscardDependentsPolicy::CascadeAtomic)
+            .unwrap();
+        assert_eq!(discarded.operation_id, replacement_id);
+        assert_eq!(discarded.cascaded_operation_ids, vec![child.operation_id]);
+        assert!(storage.get_outbox_entry(replacement_id).unwrap().is_none());
+        assert!(storage.get_outbox_entry(child.operation_id).unwrap().is_none());
     }
 }

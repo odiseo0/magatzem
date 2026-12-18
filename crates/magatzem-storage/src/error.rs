@@ -46,6 +46,8 @@ pub enum StorageError {
     NotFound { entity: &'static str, id: String },
     #[error("invalid input: {message}")]
     InvalidInput { message: String },
+    #[error("workspace mismatch: local storage is bound to {expected}, got {actual}")]
+    WorkspaceMismatch { expected: Uuid, actual: Uuid },
     #[error("corrupted or invalid stored data in {context}: {detail}")]
     InvalidStoredData {
         context: &'static str,

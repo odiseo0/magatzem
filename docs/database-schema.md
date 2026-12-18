@@ -215,3 +215,8 @@ Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al
 4. **`media_cache_queue`**
    * Propósito: almacenar fotos/documentos capturados sin red y cachear descargas desde Garage.
    * Columnas: `media_id TEXT PRIMARY KEY` (UUIDv7), `purpose TEXT NOT NULL`, `local_path TEXT NOT NULL`, `mime_type TEXT NOT NULL`, `byte_size INTEGER NOT NULL`, `sha256 TEXT NOT NULL`, `upload_status TEXT NOT NULL CHECK (upload_status IN ('local_pending', 'uploading', 'confirmed', 'cached_only', 'failed'))`, `last_error TEXT`, `created_at TEXT NOT NULL`, `updated_at TEXT NOT NULL`.
+
+5. **`local_meta`** *(migración `0002_local_meta.sql`)*
+   * Propósito: metadatos técnicos locales estrictamente **no secretos** (`device_id`, `last_sse_event_id`, `bound_workspace_id`).
+   * Columnas: `key TEXT PRIMARY KEY CHECK (key IN ('device_id', 'last_sse_event_id', 'bound_workspace_id'))`, `value TEXT NOT NULL`.
+   * Invariante de seguridad: los tokens JWT (`accessToken`, `refreshToken`) y contraseñas **jamás** se almacenan en SQLite; residen únicamente en el llavero nativo del sistema operativo (`SessionStore`).
