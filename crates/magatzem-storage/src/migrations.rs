@@ -428,4 +428,137 @@ mod tests {
             .unwrap();
         assert_eq!(note.as_deref(), Some("Reemplazado por proveedor"));
     }
+
+    #[test]
+    fn migration_0005_upgrades_v4_preserving_rows_and_resetting_sync_state() {
+        let temp = TempMigrationDb::new("upgrade-v4-to-v5");
+        let ws = Uuid::now_v7().to_string();
+        let loc_id = Uuid::now_v7().to_string();
+        let inc_id = Uuid::now_v7().to_string();
+        let op_id = Uuid::now_v7().to_string();
+
+        // Seed a v4 database with existing locations, incidents, sync_state, and pending outbox.
+        let mut conn = rusqlite::Connection::open(&temp.0).unwrap();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);",
+        )
+        .unwrap();
+        for mig in &MIGRATIONS[..4] {
+            tx.execute_batch(mig.sql).unwrap();
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, '2026-12-20T00:00:00Z')",
+                params![mig.version, mig.name],
+            )
+            .unwrap();
+        }
+        tx.execute(
+            "INSERT INTO locations_view (
+                id, workspace_id, name, code, location_type, location_role,
+                qr_token, status, version, updated_at
+            ) VALUES (?1, ?2, 'Estante A', 'EST-A', 'rack', 'pick_face', 'qr-a', 'active', 1, '2026-12-20T00:00:00Z')",
+            params![loc_id, ws],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO incidents_view (
+                id, workspace_id, incident_type, status, notes, created_at
+            ) VALUES (?1, ?2, 'damaged', 'open', 'Caja golpeada', '2026-12-20T00:00:00Z')",
+            params![inc_id, ws],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO sync_state (workspace_id, last_cursor, last_snapshot_at, last_sync_at)
+             VALUES (?1, 42, '2026-12-20T00:00:00Z', '2026-12-20T00:05:00Z')",
+            params![ws],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO sync_outbox (
+                operation_id, action, entity_type, entity_id, payload_json,
+                depends_on_json, status, attempts, created_at, updated_at
+            ) VALUES (?1, 'RecordMovement', 'stock_balance', ?2, '{}', '[]', 'pending', 0, '2026-12-20T00:05:00Z', '2026-12-20T00:05:00Z')",
+            params![op_id, ws],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        drop(conn);
+
+        // Reopen with Storage::open to trigger migration 0005 under WAL + foreign_keys = ON.
+        let storage = Storage::open(&temp.0).unwrap();
+        assert_eq!(storage.schema_version().unwrap(), 5);
+
+        let preserved_loc: String = storage
+            .conn
+            .query_row(
+                "SELECT name FROM locations_view WHERE id = ?1",
+                params![loc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(preserved_loc, "Estante A");
+
+        for (idx, loc_type) in ["level", "position"].iter().enumerate() {
+            storage
+                .conn
+                .execute(
+                    "INSERT INTO locations_view (
+                        id, workspace_id, parent_id, name, code, location_type, location_role,
+                        qr_token, status, version, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'reserve', ?7, 'active', 1, '2026-12-21T00:00:00Z')",
+                    params![
+                        Uuid::now_v7().to_string(),
+                        ws,
+                        loc_id,
+                        format!("Hijo {loc_type}"),
+                        format!("HIJ-{idx}"),
+                        loc_type,
+                        format!("qr-h-{idx}"),
+                    ],
+                )
+                .unwrap();
+        }
+
+        storage
+            .conn
+            .execute(
+                "UPDATE incidents_view SET resolution_note = 'Verificado en almacén' WHERE id = ?1",
+                params![inc_id],
+            )
+            .unwrap();
+        let (inc_notes, res_note): (Option<String>, Option<String>) = storage
+            .conn
+            .query_row(
+                "SELECT notes, resolution_note FROM incidents_view WHERE id = ?1",
+                params![inc_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(inc_notes.as_deref(), Some("Caja golpeada"));
+        assert_eq!(res_note.as_deref(), Some("Verificado en almacén"));
+
+        let cat_exists: i64 = storage
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'categories_view'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cat_exists, 1);
+
+        let sync_state_count: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_state", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sync_state_count, 0);
+
+        let outbox_count: i64 = storage
+            .conn
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox_count, 1);
+    }
 }

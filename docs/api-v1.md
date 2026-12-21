@@ -69,7 +69,10 @@ Todas las respuestas `4xx` / `5xx` devuelven:
 
 | Método y Ruta | Permiso / Scope | Propósito |
 | :--- | :--- | :--- |
-| `GET /v1/auth/config` | Público | Parámetros públicos OIDC de goauthentik (`{ provider: "authentik", issuerUrl, audience, clientId }`) para el flujo OAuth 2.0 Authorization Code + PKCE (`S256`). |
+| `GET /v1/auth/config` | Público | Parámetros públicos de autenticación (`{ provider: "authentik", issuerUrl, audience, clientId, nativeLoginEnabled }`) para login nativo y flujo OAuth 2.0 Authorization Code + PKCE (`S256`). |
+| `POST /v1/auth/login` | Público *(sin `X-Workspace-Id`)* | Autentica con credenciales (`identifier`, `password`, `deviceId?`) y devuelve par de tokens (`AuthTokenPair`). |
+| `POST /v1/auth/refresh` | Público *(sin `X-Workspace-Id`)* | Rota un `refreshToken` opaco y devuelve un nuevo `AuthTokenPair`. |
+| `POST /v1/auth/logout` | Público *(sin `X-Workspace-Id`)* | Revoca idempotentemente un `refreshToken` opaco (`204 No Content`). |
 | `GET /v1/auth/me` | Autenticado *(sin `X-Workspace-Id`)* | Perfil del usuario autenticado (con aprovisionamiento JIT en `magatzem.users`) y listado de sus workspaces activos (`workspaces[]`). |
 | `GET /v1/workspaces/current` | Autenticado *(exige `X-Workspace-Id`)* | Contexto del workspace activo (`workspaceId`, `name`, `timeZone`, `defaultCurrency`, `status`, `role` en `owner \| member \| integration`, y `permissions`). |
 | `GET /v1/workspace/members` | `owner` | Lista miembros y permisos vigentes. |
@@ -120,8 +123,9 @@ Respuesta `201 Created`:
 | :--- | :--- | :--- |
 | `GET /v1/locations` | `inventory_read` | Lista ubicaciones (con filtro `parentId`, `locationType`, `status`, o vista en árbol). |
 | `GET /v1/locations/lookup` | `inventory_read` | Resuelve una ubicación por `?qrToken=...` o `?rfidEpc=...`. |
-| `POST /v1/locations` | `inventory_manage` | Crea ubicación (`warehouse \| zone \| aisle \| rack \| bin`) y genera `qrToken`. |
+| `POST /v1/locations` | `inventory_manage` | Crea ubicación (`warehouse \| zone \| aisle \| rack \| level \| position \| bin`) y genera `qrToken`. |
 | `PATCH /v1/locations/{locationId}` | `inventory_manage` | Edita jerarquía, rol (`pick_face`, `reserve`, etc.), coordenadas o estado con `expectedVersion`. |
+| `GET /v1/categories` / `POST /v1/categories` / `PATCH /v1/categories/{categoryId}` | `read` / `manage` | Gestión de categorías configurables por workspace (`X-Workspace-Id` requerido). |
 | `GET /v1/suppliers` / `POST /v1/suppliers` / `PATCH /v1/suppliers/{supplierId}` | `read` / `manage` | Gestión de proveedores habituales y `avgLeadTimeDays`. |
 | `GET /v1/items` | `inventory_read` | Búsqueda y filtrado por texto/SKU/código de barras, `itemKind`, `category`, `locationId`, `alertStatus`. |
 | `GET /v1/items/lookup` | `inventory_read` | Búsqueda instantánea por `?barcode=...` o `?qrToken=...` (incluyendo códigos de `item_uoms`). |
@@ -238,10 +242,10 @@ Respuesta `200 OK`:
 
 | Método y Ruta | Permiso | Propósito |
 | :--- | :--- | :--- |
-| `GET /v1/sync/snapshot` | `inventory_read` | Descarga consistencia inicial `REPEATABLE READ` con `cursor`, `generatedAt` (RFC 3339 UTC), `workspace`, `locations`, `suppliers`, `items`, `itemUoms`, `stockBalances` y `batches`. |
+| `GET /v1/sync/snapshot` | `inventory_read` | Descarga consistencia inicial `REPEATABLE READ` con `cursor`, `generatedAt` (RFC 3339 UTC), `workspace`, `locations`, `categories`, `suppliers`, `items`, `itemUoms`, `stockBalances` y `batches`. |
 | `GET /v1/sync/changes?cursor={seq}&limit=500` | `inventory_read` | Descarga deltas incrementales (`{ cursor, nextCursor, hasMore, changes }`) desde `seq`; el cliente avanza `last_cursor` hasta `nextCursor`. |
 | `POST /v1/sync/operations` | según acción | Procesa lote ordenado de operaciones offline (`operationId`, `action`, `payload`) devolviendo recibo individual (`SyncOperationReceipt`: `operationId`, `status`, `cursor` en `applied`, y `errorCode` + `message` [+ `details` opcional] en `conflict \| rejected`). |
-| `GET /v1/sync/stream` | `inventory_read` | Canal SSE que notifica disponibilidad de nuevos cambios sin enviar payloads sensibles por el stream (degrada con seguridad ante `404`). |
+| `GET /v1/sync/stream` | `inventory_read` | Canal SSE que notifica disponibilidad de nuevos cambios sin enviar payloads sensibles por el stream; emite `event: revoked` (`{"reason":"token_expired"}` dispara refresco + reconexión, `{"code":"FORBIDDEN_PERMISSION"}` pausa por permisos) y degrada con seguridad ante `404`. |
 | `POST /v1/sync/conflicts/{operationId}/resolve` | `inventory_manage` *(solo humano)* | Registra resolución auditada (`ResolveSyncConflictRequest { resolution: "retry" | "discard", note?, replacementOperationId? }`) y devuelve `ResolveSyncConflictResult`. |
 
 > **Nota de contrato v1 (Fase 2 vendoreada):** `contracts/api-v1/` ya incluye la exportación completa Fase 1 + Fase 2 de `magatzem-api` (`/v1/media/*`, `/v1/alerts/summary`, `/v1/templates/*`, `/v1/cycle-counts*`, `/v1/incidents*`, `/v1/restock*`, `/v1/rfid*`, `/v1/analytics/*`, `/v1/sync/stream`, `/v1/sync/conflicts/{operationId}/resolve` y las `19` acciones offline batch-supported).

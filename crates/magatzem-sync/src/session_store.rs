@@ -234,11 +234,11 @@ fn save_to_backend(
 }
 
 fn clear_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncResult<()> {
-    let known_chunks = match backend.get(account)? {
-        CredentialRead::Found(prev) => serde_json::from_str::<ChunkManifest>(&prev)
+    let known_chunks = match backend.get(account) {
+        Ok(CredentialRead::Found(prev)) => serde_json::from_str::<ChunkManifest>(&prev)
             .map(|m| m.chunks.min(MAX_KEYRING_CHUNKS))
             .unwrap_or(0),
-        CredentialRead::NotFound => 0,
+        Ok(CredentialRead::NotFound) | Err(_) => 0,
     };
 
     backend.delete(account)?;
@@ -249,9 +249,9 @@ fn clear_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncRes
         if i < scan_floor {
             backend.delete(&key)?;
         } else {
-            match backend.get(&key)? {
-                CredentialRead::Found(_) => backend.delete(&key)?,
-                CredentialRead::NotFound => break,
+            match backend.get(&key) {
+                Ok(CredentialRead::Found(_)) => backend.delete(&key)?,
+                Ok(CredentialRead::NotFound) | Err(_) => break,
             }
         }
     }
@@ -759,5 +759,45 @@ mod tests {
         save_to_backend(&backend, account, &session).unwrap();
         assert_eq!(backend.keys(), vec![account.to_string()]);
         assert_eq!(load_from_backend(&backend, account).unwrap(), Some(session));
+    }
+
+    #[test]
+    fn clear_from_backend_deletes_primary_and_chunks_even_when_primary_get_errors() {
+        struct FailPrimaryGetBackend {
+            inner: FakeWindowsKeyringBackend,
+            fail_key: String,
+        }
+
+        impl CredentialBackend for FailPrimaryGetBackend {
+            fn get(&self, account: &str) -> SyncResult<CredentialRead> {
+                if account == self.fail_key {
+                    return Err(SyncError::SessionStore {
+                        message: "corrupted primary entry".to_string(),
+                    });
+                }
+                self.inner.get(account)
+            }
+
+            fn set(&self, account: &str, secret: &str) -> SyncResult<()> {
+                self.inner.set(account, secret)
+            }
+
+            fn delete(&self, account: &str) -> SyncResult<()> {
+                self.inner.delete(account)
+            }
+        }
+
+        let inner = FakeWindowsKeyringBackend::new();
+        let account = DEFAULT_KEYRING_ACCOUNT;
+        inner.set_raw_unvalidated(account, "\x00corrupt");
+        inner.set_raw_unvalidated(&chunk_account(account, 0), "chunk0");
+        inner.set_raw_unvalidated(&chunk_account(account, 2), "chunk2");
+        let backend = FailPrimaryGetBackend {
+            inner,
+            fail_key: account.to_string(),
+        };
+
+        clear_from_backend(&backend, account).unwrap();
+        assert!(backend.inner.keys().is_empty());
     }
 }

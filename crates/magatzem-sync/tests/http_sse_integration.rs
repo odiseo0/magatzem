@@ -1014,7 +1014,9 @@ fn sse_client_handles_reconnect_last_event_id_401_fallback_and_fast_stop() {
             .iter()
             .all(Option::is_none)
     );
-    assert!(sse_401_events.lock().unwrap().contains(&SseEvent::SessionExpired));
+    assert!(sse_401_events.lock().unwrap().iter().any(|ev| {
+        matches!(ev, SseEvent::SessionExpired { reason } if !reason.trim().is_empty())
+    }));
     assert!(store_sse_401.load().unwrap().is_none());
 }
 
@@ -1377,21 +1379,27 @@ fn native_login_refresh_and_logout_flow_preserves_session_on_503() {
             }
             ("POST", "/v1/auth/refresh") => {
                 let body: AuthRefreshRequestDto = serde_json::from_slice(&req.body).unwrap();
-                assert_eq!(body.refresh_token, "nat-rt-1");
                 match rm_srv.load(Ordering::SeqCst) {
-                    1 => write_json_response(
-                        &mut stream,
-                        503,
-                        "Service Unavailable",
-                        r#"{"error":{"code":"INTERNAL_ERROR","message":"db unavailable"}}"#,
-                    ),
-                    2 => write_json_response(
-                        &mut stream,
-                        401,
-                        "Unauthorized",
-                        r#"{"error":{"code":"UNAUTHORIZED","message":"revoked"}}"#,
-                    ),
+                    1 => {
+                        assert_eq!(body.refresh_token, "nat-rt-1");
+                        write_json_response(
+                            &mut stream,
+                            503,
+                            "Service Unavailable",
+                            r#"{"error":{"code":"INTERNAL_ERROR","message":"db unavailable"}}"#,
+                        );
+                    }
+                    2 => {
+                        assert_eq!(body.refresh_token, "nat-rt-2");
+                        write_json_response(
+                            &mut stream,
+                            401,
+                            "Unauthorized",
+                            r#"{"error":{"code":"UNAUTHORIZED","message":"revoked"}}"#,
+                        );
+                    }
                     _ => {
+                        assert_eq!(body.refresh_token, "nat-rt-1");
                         let pair = AuthTokenPairDto {
                             token_type: "Bearer".to_string(),
                             access_token: "nat-at-2".to_string(),
@@ -1446,11 +1454,156 @@ fn native_login_refresh_and_logout_flow_preserves_session_on_503() {
     assert_eq!(refreshed.refresh_token.as_deref(), Some("nat-rt-2"));
     assert_eq!(refreshed.auth_mode, SessionAuthMode::Native);
 
-    // logout() posts the native refresh token remotely and clears local store.
+    // 401 during refresh must clear the stored session and return SessionExpired.
+    refresh_mode.store(2, Ordering::SeqCst);
+    let err_401 = auth.refresh_after_unauthorized("nat-at-2", &http);
+    assert!(matches!(err_401, Err(SyncError::SessionExpired { .. })));
+    assert!(store.load().unwrap().is_none());
+
+    // Re-seed native session to verify logout() clears local store even when server is unreachable.
+    let dead_http = ApiHttpClient::new(
+        ApiClientConfig::new("http://127.0.0.1:1", dev_id).unwrap(),
+        Arc::clone(&auth),
+    );
+    let stored_again = StoredSession::from_native_token_pair(
+        http.login_with_credentials("op@magatzem.local", "pw-secret-1")
+            .unwrap(),
+        Some(ws_id),
+    );
+    auth.store_session(stored_again).unwrap();
+    dead_http.logout().unwrap();
+    assert!(store.load().unwrap().is_none());
+
+    // Re-seed and verify logout() against live server posts rotated refresh token and clears local store.
+    let pair_for_logout = http
+        .login_with_credentials("op@magatzem.local", "pw-secret-1")
+        .unwrap();
+    auth.store_session(StoredSession::from_native_token_pair(
+        pair_for_logout,
+        Some(ws_id),
+    ))
+    .unwrap();
     http.logout().unwrap();
     assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(seen_logout_rt.lock().unwrap().as_deref(), Some("nat-rt-2"));
+    assert_eq!(seen_logout_rt.lock().unwrap().as_deref(), Some("nat-rt-1"));
     assert!(store.load().unwrap().is_none());
+}
+
+#[test]
+fn http_client_maps_forbidden_permission_mfa_required_reason() {
+    let dev_id = Uuid::now_v7();
+    let server = MockServer::spawn(|req, mut stream| {
+        if req.method == "POST" && req.target == "/v1/auth/login" {
+            write_json_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                r#"{"error":{"code":"FORBIDDEN_PERMISSION","message":"MFA required","details":{"reason":"mfa_required"},"requestId":"req_mfa"}}"#,
+            );
+        } else {
+            write_json_response(&mut stream, 404, "Not Found", "{}");
+        }
+    });
+    let auth = Arc::new(AuthManager::new(Arc::new(InMemorySessionStore::new())));
+    let http = ApiHttpClient::new(ApiClientConfig::new(&server.base_url, dev_id).unwrap(), auth);
+    let err = http
+        .login_with_credentials("op@magatzem.local", "pw-secret-1")
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        SyncError::ForbiddenPermission {
+            code: ApiErrorCode::ForbiddenPermission,
+            reason: Some(ref r),
+            request_id: Some(ref rid),
+            ..
+        } if r == "mfa_required" && rid == "req_mfa"
+    ));
+}
+
+#[test]
+fn sse_repeated_token_revoked_applies_backoff_instead_of_spin_loop() {
+    let ws_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+    let dev_id = Uuid::now_v7();
+    let sse_calls = Arc::new(AtomicUsize::new(0));
+    let sc_srv = Arc::clone(&sse_calls);
+    let stop = StopSignal::new();
+
+    let profile = UserProfileDto {
+        user_id,
+        email: "op@magatzem.local".to_string(),
+        full_name: "Operador Loop".to_string(),
+        status: "active".to_string(),
+        workspaces: vec![],
+    };
+
+    let server = MockServer::spawn(move |req, mut stream| match (req.method.as_str(), req.target.as_str()) {
+        ("POST", "/v1/auth/refresh") => {
+            let pair = AuthTokenPairDto {
+                token_type: "Bearer".to_string(),
+                access_token: "loop-at-next".to_string(),
+                refresh_token: "loop-rt-1".to_string(),
+                expires_at: "2099-01-01T01:00:00Z".to_string(),
+                expires_in: 900,
+                user: profile.clone(),
+            };
+            write_json_response(&mut stream, 200, "OK", &serde_json::to_string(&pair).unwrap());
+        }
+        ("GET", "/v1/sync/stream") => {
+            sc_srv.fetch_add(1, Ordering::SeqCst);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: revoked\ndata: {\"reason\":\"token_expired\"}\n\n";
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+        _ => write_json_response(&mut stream, 404, "Not Found", "{}"),
+    });
+
+    let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
+        auth_mode: SessionAuthMode::Native,
+        access_token: "loop-at-1".to_string(),
+        refresh_token: Some("loop-rt-1".to_string()),
+        expires_at: None,
+        workspace_id: Some(ws_id),
+        user_email: None,
+        user_full_name: None,
+        issuer_url: None,
+        token_endpoint: None,
+        client_id: None,
+    }));
+    let http = ApiHttpClient::new(
+        ApiClientConfig::new(&server.base_url, dev_id).unwrap(),
+        Arc::new(AuthManager::new(store)),
+    );
+    let sse = SseClient::new(
+        http,
+        SseConfig {
+            connect_timeout: Duration::from_secs(2),
+            response_header_timeout: Duration::from_secs(2),
+            read_poll_interval: Duration::from_millis(100),
+            max_stream_duration: Duration::from_secs(5),
+            backoff: BackoffPolicy {
+                initial: Duration::from_millis(20),
+                max: Duration::from_millis(80),
+                multiplier: 2,
+            },
+        },
+    );
+
+    let mut events = Vec::new();
+    let exit = sse
+        .run(ws_id, None, &stop, |ev| {
+            if matches!(&ev, SseEvent::Disconnected { message, .. } if message.contains("repeatedly"))
+            {
+                stop.stop();
+            }
+            events.push(ev);
+        })
+        .unwrap();
+    assert_eq!(exit, SseExitReason::Stopped);
+    assert!(sse_calls.load(Ordering::SeqCst) >= 2);
+    assert!(events.iter().any(|ev| {
+        matches!(ev, SseEvent::Disconnected { message, .. } if message.contains("repeatedly"))
+    }));
 }
 
 #[test]

@@ -163,7 +163,10 @@ pub struct AnalyticsLoadedPayload {
 #[derive(Clone, PartialEq, Eq)]
 pub enum SyncUiEvent {
     DashboardRefreshed(Box<DashboardData>),
-    AuthRequired { message: Option<String> },
+    AuthRequired {
+        message: Option<String>,
+        native_login_enabled: bool,
+    },
     OpenAuthUrl { authorize_url: String },
     AuthWaitingBrowser,
     WorkspaceSelectionRequired { workspaces: Vec<WorkspaceOptionViewModel> },
@@ -186,9 +189,14 @@ impl fmt::Debug for SyncUiEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DashboardRefreshed(_) => f.debug_tuple("DashboardRefreshed").field(&"..").finish(),
-            Self::AuthRequired { message } => {
-                f.debug_struct("AuthRequired").field("message", message).finish()
-            }
+            Self::AuthRequired {
+                message,
+                native_login_enabled,
+            } => f
+                .debug_struct("AuthRequired")
+                .field("message", message)
+                .field("native_login_enabled", native_login_enabled)
+                .finish(),
             Self::OpenAuthUrl { .. } => f
                 .debug_struct("OpenAuthUrl")
                 .field("authorize_url", &"[REDACTED]")
@@ -261,6 +269,7 @@ struct WorkerControlState {
     completed_login: Option<SyncResult<StoredSession>>,
     sse_unsupported: bool,
     sse_session_expired: bool,
+    sse_session_expired_reason: Option<String>,
     sse_permission_revoked: bool,
 }
 
@@ -536,6 +545,8 @@ struct WorkerRuntime {
     authenticated: bool,
     permission_revoked: bool,
     auth_prompted: bool,
+    native_login_enabled: bool,
+    auth_config_checked: bool,
     awaiting_workspace_choice: bool,
     workspace_id: Option<Uuid>,
     active_sse: Option<ActiveSseThread>,
@@ -548,6 +559,7 @@ enum NextWorkerEvent {
     PollDue,
     SseStatus {
         session_expired: bool,
+        session_expired_reason: Option<String>,
         permission_revoked: bool,
     },
     Exit,
@@ -575,6 +587,8 @@ fn run_worker_loop(
         authenticated: false,
         permission_revoked: false,
         auth_prompted: false,
+        native_login_enabled: true,
+        auth_config_checked: false,
         awaiting_workspace_choice: false,
         workspace_id: initial_ws,
         active_sse: None,
@@ -597,10 +611,13 @@ fn run_worker_loop(
             NextWorkerEvent::Exit => break,
             NextWorkerEvent::SseStatus {
                 session_expired,
+                session_expired_reason,
                 permission_revoked,
             } => {
                 if session_expired {
-                    log_session_expired("sse_stream", None);
+                    let err_detail = session_expired_reason
+                        .map(|message| SyncError::SessionExpired { message });
+                    log_session_expired("sse_stream", err_detail.as_ref());
                     runtime.authenticated = false;
                     runtime.stop_sse_thread();
                     runtime.emit_auth_required(Some(
@@ -736,11 +753,13 @@ impl WorkerRuntime {
             }
             if guard.sse_session_expired || guard.sse_permission_revoked {
                 let session_expired = guard.sse_session_expired;
+                let session_expired_reason = guard.sse_session_expired_reason.take();
                 let permission_revoked = guard.sse_permission_revoked;
                 guard.sse_session_expired = false;
                 guard.sse_permission_revoked = false;
                 return NextWorkerEvent::SseStatus {
                     session_expired,
+                    session_expired_reason,
                     permission_revoked,
                 };
             }
@@ -1400,12 +1419,24 @@ impl WorkerRuntime {
             .try_send(SyncUiEvent::DashboardRefreshed(Box::new(data)));
     }
 
+    fn refresh_auth_config_once(&mut self) {
+        if self.auth_config_checked {
+            return;
+        }
+        if let Ok(cfg) = self.engine.http_client().fetch_auth_config() {
+            self.native_login_enabled = cfg.native_login_enabled;
+            self.auth_config_checked = true;
+        }
+    }
+
     fn emit_auth_required(&mut self, message: Option<String>) {
         if !self.auth_prompted || message.is_some() {
+            self.refresh_auth_config_once();
             self.auth_prompted = true;
-            let _ = self
-                .event_tx
-                .try_send(SyncUiEvent::AuthRequired { message });
+            let _ = self.event_tx.try_send(SyncUiEvent::AuthRequired {
+                message,
+                native_login_enabled: self.native_login_enabled,
+            });
         }
     }
 
@@ -1506,9 +1537,10 @@ impl WorkerRuntime {
                                 cv.notify_all();
                             }
                         }
-                        SseEvent::SessionExpired => {
+                        SseEvent::SessionExpired { reason } => {
                             if let Ok(mut guard) = lock.lock() {
                                 guard.sse_session_expired = true;
+                                guard.sse_session_expired_reason = Some(reason);
                                 cv.notify_all();
                             }
                         }
@@ -1619,6 +1651,13 @@ pub fn format_sync_error_es(err: &SyncError) -> String {
         SyncError::NoActiveWorkspaces => {
             "Tu usuario no tiene ningún almacén activo asignado en Magatzem.".to_string()
         }
+        SyncError::ForbiddenPermission {
+            reason: Some(reason),
+            ..
+        } if reason == "mfa_required" => {
+            "Tu cuenta requiere verificación en dos pasos (MFA). Usa «Continuar en navegador (SSO)»."
+                .to_string()
+        }
         SyncError::ForbiddenPermission { .. } => {
             "No tienes permiso en el servidor para completar esta acción.".to_string()
         }
@@ -1636,6 +1675,10 @@ pub fn format_sync_error_es(err: &SyncError) -> String {
             code: Some(ApiErrorCode::Unauthorized),
             ..
         } => "Credenciales inválidas o sesión expirada.".to_string(),
+        SyncError::Api { status: 503, .. } => {
+            "Servidor temporalmente no disponible (503). Inténtalo nuevamente o continúa vía navegador (SSO)."
+                .to_string()
+        }
         SyncError::Api {
             code: Some(ApiErrorCode::InternalError),
             message,
@@ -1646,10 +1689,6 @@ pub fn format_sync_error_es(err: &SyncError) -> String {
             message,
             ..
         } => format!("Recurso no encontrado en el servidor (404): {message}"),
-        SyncError::Api { status: 503, .. } => {
-            "Servidor temporalmente no disponible (503). Inténtalo nuevamente en unos momentos."
-                .to_string()
-        }
         SyncError::Api { message, .. } => format!("El servidor rechazó la operación: {message}"),
         SyncError::Transport { .. } => {
             "Sin conexión con el servidor. Inténtalo nuevamente cuando vuelva la red.".to_string()
@@ -2601,5 +2640,29 @@ mod tests {
         assert!(dbg.contains("operador@magatzem.local"));
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("UltraSecretPassword!42"));
+    }
+
+    #[test]
+    fn format_sync_error_handles_503_internal_error_and_mfa_required() {
+        let err_503 = SyncError::Api {
+            status: 503,
+            code: Some(ApiErrorCode::InternalError),
+            message: "Native authentication is not enabled on this server.".to_string(),
+            details: None,
+            request_id: None,
+        };
+        let msg_503 = format_sync_error_es(&err_503);
+        assert!(msg_503.contains("503"));
+        assert!(!msg_503.contains("Native authentication"));
+
+        let err_mfa = SyncError::ForbiddenPermission {
+            code: ApiErrorCode::ForbiddenPermission,
+            message: "MFA required".to_string(),
+            reason: Some("mfa_required".to_string()),
+            request_id: None,
+        };
+        let msg_mfa = format_sync_error_es(&err_mfa);
+        assert!(msg_mfa.contains("MFA"));
+        assert!(msg_mfa.contains("SSO"));
     }
 }

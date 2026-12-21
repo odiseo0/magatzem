@@ -789,9 +789,24 @@ async fn native_login_form_masks_password_validates_blank_and_submits_without_br
     cx.run_until_parked();
     assert!(submitted.lock().unwrap().is_empty());
 
-    // Type password into the masked input.
-    let pw_bounds = cx.debug_bounds("auth-password-input").unwrap();
-    cx.simulate_click(pw_bounds.center(), Modifiers::none());
+    // Return focus to identifier and advance via real Tab keystroke into password field.
+    cx.simulate_click(id_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "tab".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
     cx.run_until_parked();
     for ch in "S3cr3t!".chars() {
         let s = ch.to_string();
@@ -840,8 +855,49 @@ async fn native_login_form_masks_password_validates_blank_and_submits_without_br
         assert!(dash.auth_submitting());
     });
 
-    // Hiding the prompt wipes password input from memory immediately.
-    view.update(&mut cx, |dash, cx| dash.hide_auth_prompt(cx));
+    // Workspace selector wipes password and selecting a workspace does NOT show browser-waiting UI.
+    let ws_choice = test_id(77);
+    view.update(&mut cx, |dash, cx| {
+        dash.show_workspace_selector(
+            vec![WorkspaceOptionViewModel {
+                workspace_id: ws_choice,
+                name: "Almacén Norte".to_string(),
+                role_label: "Propietario".to_string(),
+            }],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, cx| {
+        assert_eq!(dash.auth_password_len(cx), 0);
+        assert!(!dash.auth_submitting());
+    });
+    let choice_sel: &'static str = Box::leak(format!("ws-choice-{ws_choice}").into_boxed_str());
+    let choice_bounds = cx.debug_bounds(choice_sel).unwrap();
+    cx.simulate_click(choice_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, _| {
+        assert!(!dash.auth_waiting_browser());
+        assert!(dash.auth_selecting_workspace());
+    });
+    assert!(cx.debug_bounds("auth-cancel-btn").is_none());
+
+    // Disabling native login hides credential inputs/submit button and keeps SSO button primary.
+    view.update(&mut cx, |dash, cx| {
+        dash.set_native_login_enabled(false, cx);
+        dash.show_auth_prompt(Some("Inicia sesión con SSO".into()), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("auth-identifier-input").is_none());
+    assert!(cx.debug_bounds("auth-password-input").is_none());
+    assert!(cx.debug_bounds("auth-login-submit-btn").is_none());
+    assert!(cx.debug_bounds("auth-start-btn").is_some());
+
+    // Starting SSO clears any retained password; hiding prompt restores clean state.
+    view.update(&mut cx, |dash, cx| {
+        dash.set_native_login_enabled(true, cx);
+        dash.hide_auth_prompt(cx);
+    });
     cx.run_until_parked();
     view.read_with(&cx, |dash, cx| {
         assert_eq!(dash.auth_password_len(cx), 0);

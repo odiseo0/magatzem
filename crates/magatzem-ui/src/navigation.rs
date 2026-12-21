@@ -186,10 +186,12 @@ pub fn render_sidebar<V: Render>(
     open_incidents: usize,
     pending_review_total: usize,
     collapsed: bool,
+    show_logout: bool,
     cx: &mut Context<V>,
     on_select: impl Fn(&mut V, AppSection, &mut Window, &mut Context<V>) + Clone + 'static,
     on_toggle_theme: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
     on_toggle_collapse: impl Fn(&mut V, &mut Window, &mut Context<V>) + Clone + 'static,
+    on_logout: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
 ) -> impl IntoElement {
     let p: WarehousePalette = active_palette(cx);
     let sections = visible_sections(role, permissions, pending_review_total);
@@ -464,6 +466,33 @@ pub fn render_sidebar<V: Render>(
                         .child(icon(theme_icon, 16.0, p.text_primary))
                         .when(!collapsed, |row| row.child(theme_label)),
                 )
+                .when(show_logout, |footer| {
+                    footer.child(
+                        div()
+                            .id("sidebar-logout-btn")
+                            .debug_selector(|| "sidebar-logout-btn".to_string())
+                            .min_h(px(QUICK_ACTION_MIN_PX))
+                            .px_2p5()
+                            .rounded_sm()
+                            .bg(p.sidebar_bg)
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(16.0))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p.text_secondary)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(p.elevated_bg).text_color(p.text_primary))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_logout(this, window, cx);
+                            }))
+                            .child(icon(IconName::ArrowLeft, 16.0, p.text_secondary))
+                            .when(!collapsed, |row| row.child("Cerrar sesión")),
+                    )
+                })
                 .child(
                     div()
                         .id("sidebar-collapse-toggle")

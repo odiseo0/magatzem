@@ -1074,8 +1074,13 @@ impl DesktopRootView {
                     }
                 }
             }
-            SyncUiEvent::AuthRequired { message } => {
+            SyncUiEvent::AuthRequired {
+                message,
+                native_login_enabled,
+            } => {
+                self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
+                    view.set_native_login_enabled(native_login_enabled, cx);
                     view.show_auth_prompt(message.map(Into::into), cx);
                 });
             }
@@ -1083,11 +1088,13 @@ impl DesktopRootView {
                 (self.url_opener)(&authorize_url, cx);
             }
             SyncUiEvent::AuthWaitingBrowser => {
+                self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.set_auth_waiting_browser(true, cx);
                 });
             }
             SyncUiEvent::WorkspaceSelectionRequired { workspaces } => {
+                self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.show_workspace_selector(workspaces, cx);
                 });
@@ -1098,6 +1105,7 @@ impl DesktopRootView {
                 });
             }
             SyncUiEvent::AuthError(msg) => {
+                self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.set_auth_error(Some(msg.into()), cx);
                 });
@@ -2226,6 +2234,7 @@ impl Render for DesktopRootView {
                         open_incidents,
                         pending_review,
                         self.sidebar_collapsed,
+                        self.sync_worker.is_some() && !self.dashboard.read(cx).auth_prompt_visible(),
                         cx,
                         |root, sec, window, cx| root.open_section(sec, window, cx),
                         |_root, _window, cx| {
@@ -2233,6 +2242,9 @@ impl Render for DesktopRootView {
                         },
                         |root, _window, cx| {
                             root.toggle_sidebar(cx);
+                        },
+                        |root, _window, cx| {
+                            root.dispatch_logout(cx);
                         },
                     ))
                     .child(div().flex_1().min_w_0().min_h_0().child(body)),

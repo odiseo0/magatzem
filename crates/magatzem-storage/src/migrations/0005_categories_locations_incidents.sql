@@ -62,3 +62,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_loc_ws_rfid_epc
     WHERE rfid_epc IS NOT NULL;
 
 ALTER TABLE incidents_view ADD COLUMN resolution_note TEXT;
+
+-- Backend migration 0010 backfills categories without emitting sync_change_log rows;
+-- reset sync_state so upgraded v4 clients pull a clean REPEATABLE READ snapshot on
+-- next online sync while preserving sync_outbox, local_intents, and offline *_view data.
+DELETE FROM sync_state;

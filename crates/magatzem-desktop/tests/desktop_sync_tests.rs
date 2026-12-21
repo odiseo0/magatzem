@@ -1319,7 +1319,16 @@ async fn native_login_refresh_sse_revoked_and_logout_without_browser_e2e(
                         continue;
                     }
 
-                    let (status, json) = if req.method == "POST" && req.path == "/v1/auth/login" {
+                    let (status, json) = if req.method == "GET" && req.path == "/v1/auth/config" {
+                        let cfg = AuthPublicConfigDto {
+                            provider: "authentik".to_string(),
+                            issuer_url: format!("http://{addr}/application/o/magatzem/"),
+                            audience: "magatzem-desktop".to_string(),
+                            client_id: Some("magatzem-desktop".to_string()),
+                            native_login_enabled: true,
+                        };
+                        ("200 OK", serde_json::to_string(&cfg).unwrap())
+                    } else if req.method == "POST" && req.path == "/v1/auth/login" {
                         lc_srv.fetch_add(1, Ordering::SeqCst);
                         let body: AuthLoginRequestDto = serde_json::from_slice(&req.body).unwrap();
                         assert_eq!(body.identifier, "operador@magatzem.local");
@@ -1595,20 +1604,37 @@ async fn native_login_refresh_sse_revoked_and_logout_without_browser_e2e(
         "nat-e2e-at-2"
     );
 
-    // Logout must call POST /v1/auth/logout with rotated refresh token and clear session.
-    root.update(&mut cx, |r, cx| {
-        r.dispatch_logout(cx);
+    // Switch to Catalog first to verify logout & AuthRequired return to Dashboard with visible login panel.
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(magatzem_ui::AppSection::Catalog, window, cx);
     });
+    cx.run_until_parked();
+    assert_eq!(
+        root.read_with(&cx, |r, _| r.active_section()),
+        magatzem_ui::AppSection::Catalog
+    );
+
+    // Click the real sidebar logout button -> POST /v1/auth/logout -> clears session -> shows login panel.
+    let logout_bounds = cx.debug_bounds("sidebar-logout-btn").unwrap();
+    assert!(logout_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    cx.simulate_click(logout_bounds.center(), Modifiers::none());
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
         cx.run_until_parked();
-        if logout_calls.load(Ordering::SeqCst) >= 1 && session_store.load().unwrap().is_none() {
+        let done = logout_calls.load(Ordering::SeqCst) >= 1
+            && session_store.load().unwrap().is_none()
+            && root.read_with(&cx, |r, cx| {
+                r.active_section() == magatzem_ui::AppSection::Dashboard
+                    && r.dashboard().read(cx).auth_prompt_visible()
+            });
+        if done {
             break;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
     assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
     assert!(session_store.load().unwrap().is_none());
+    assert!(cx.debug_bounds("auth-panel").is_some());
     assert!(opened_urls.lock().unwrap().is_empty());
 
     stop.store(true, Ordering::SeqCst);

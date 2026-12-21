@@ -7,7 +7,7 @@ use chrono::{Duration, Utc};
 use magatzem_core::ApiErrorCode;
 use uuid::Uuid;
 
-use crate::contracts::OidcTokenResponse;
+use crate::contracts::{AuthTokenPairDto, OidcTokenResponse};
 use crate::error::{SyncError, SyncResult};
 use crate::session_store::{SessionAuthMode, SessionStore, StoredSession};
 
@@ -24,17 +24,81 @@ pub enum TokenRefreshTarget<'a> {
 }
 
 /// Parameters passed to [`TokenRefresher::refresh_tokens`] for Native API or OIDC token refresh.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// Implements a manual [`fmt::Debug`] so raw refresh tokens are never leaked in logs or panics.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct TokenRefreshRequest<'a> {
     pub target: TokenRefreshTarget<'a>,
     pub refresh_token: &'a str,
 }
 
-/// Abstracts the OIDC `token_endpoint` refresh transport call so [`AuthManager`] can be tested
-/// deterministically without live sockets while preserving single-flight concurrency rules.
+impl fmt::Debug for TokenRefreshRequest<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenRefreshRequest")
+            .field("target", &self.target)
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Normalized token pair returned by either native API or OIDC refresh flows without losing
+/// server-provided `expires_at` or refreshed user profile metadata.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RefreshedTokens {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+    pub expires_in: Option<i64>,
+    pub expires_at: Option<String>,
+    pub user_email: Option<String>,
+    pub user_full_name: Option<String>,
+}
+
+impl fmt::Debug for RefreshedTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RefreshedTokens")
+            .field("access_token", &"[REDACTED]")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("expires_at", &self.expires_at)
+            .field("user_email", &self.user_email)
+            .finish()
+    }
+}
+
+impl From<OidcTokenResponse> for RefreshedTokens {
+    fn from(tokens: OidcTokenResponse) -> Self {
+        Self {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+            expires_in: tokens.expires_in,
+            expires_at: None,
+            user_email: None,
+            user_full_name: None,
+        }
+    }
+}
+
+impl From<AuthTokenPairDto> for RefreshedTokens {
+    fn from(pair: AuthTokenPairDto) -> Self {
+        Self {
+            access_token: pair.access_token,
+            refresh_token: Some(pair.refresh_token),
+            expires_in: Some(pair.expires_in),
+            expires_at: Some(pair.expires_at),
+            user_email: Some(pair.user.email),
+            user_full_name: Some(pair.user.full_name),
+        }
+    }
+}
+
+/// Abstracts the refresh transport call so [`AuthManager`] can be tested deterministically
+/// without live sockets while preserving single-flight concurrency rules.
 pub trait TokenRefresher: Send + Sync {
-    /// Exchanges a `refresh_token` at `token_endpoint` for a fresh OIDC token response.
-    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse>;
+    /// Exchanges a `refresh_token` for fresh access/refresh tokens.
+    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<RefreshedTokens>;
 }
 
 #[derive(Clone)]
@@ -53,6 +117,7 @@ enum RefreshFailureSnapshot {
     ForbiddenPermission {
         code: ApiErrorCode,
         message: String,
+        reason: Option<String>,
         request_id: Option<String>,
     },
     Api {
@@ -85,10 +150,12 @@ impl RefreshFailureSnapshot {
             SyncError::ForbiddenPermission {
                 code,
                 message,
+                reason,
                 request_id,
             } => Self::ForbiddenPermission {
                 code: *code,
                 message: message.clone(),
+                reason: reason.clone(),
                 request_id: request_id.clone(),
             },
             SyncError::Api {
@@ -130,10 +197,12 @@ impl RefreshFailureSnapshot {
             Self::ForbiddenPermission {
                 code,
                 message,
+                reason,
                 request_id,
             } => SyncError::ForbiddenPermission {
                 code: *code,
                 message: message.clone(),
+                reason: reason.clone(),
                 request_id: request_id.clone(),
             },
             Self::Api {
@@ -544,7 +613,7 @@ impl AuthManager {
                         self.record_transient_failure(
                             my_gen,
                             SyncError::InvalidInput {
-                                message: "OIDC refresh returned an empty access_token".to_string(),
+                                message: "token refresh returned an empty access_token".to_string(),
                             },
                         )
                     } else {
@@ -553,17 +622,30 @@ impl AuthManager {
                             .filter(|r| !r.trim().is_empty())
                             .or_else(|| Some(rt.to_string()));
                         let next_expires = tokens
-                            .expires_in
-                            .filter(|secs| *secs > 0)
-                            .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
+                            .expires_at
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| {
+                                tokens
+                                    .expires_in
+                                    .filter(|secs| *secs > 0)
+                                    .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339())
+                            });
+                        let next_email = tokens
+                            .user_email
+                            .filter(|s| !s.trim().is_empty())
+                            .or(current.user_email);
+                        let next_full_name = tokens
+                            .user_full_name
+                            .filter(|s| !s.trim().is_empty())
+                            .or(current.user_full_name);
                         let next = StoredSession {
                             auth_mode: current.auth_mode,
                             access_token: tokens.access_token,
                             refresh_token: next_rt,
                             expires_at: next_expires,
                             workspace_id: current.workspace_id,
-                            user_email: current.user_email,
-                            user_full_name: current.user_full_name,
+                            user_email: next_email,
+                            user_full_name: next_full_name,
                             issuer_url: current.issuer_url,
                             token_endpoint: current.token_endpoint,
                             client_id: current.client_id,
@@ -695,7 +777,7 @@ mod tests {
 
     impl<F> StubRefresher<F>
     where
-        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> + Send + Sync,
+        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<RefreshedTokens> + Send + Sync,
     {
         fn new(handler: F) -> Self {
             Self {
@@ -707,9 +789,9 @@ mod tests {
 
     impl<F> TokenRefresher for StubRefresher<F>
     where
-        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> + Send + Sync,
+        F: Fn(TokenRefreshRequest<'_>) -> SyncResult<RefreshedTokens> + Send + Sync,
     {
-        fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
+        fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<RefreshedTokens> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             (self.handler)(req)
         }
@@ -730,15 +812,19 @@ mod tests {
         }
     }
 
-    fn sample_token_resp(access: &str, refresh: Option<&str>, expires_in: Option<i64>) -> OidcTokenResponse {
-        OidcTokenResponse {
+    fn sample_token_resp(
+        access: &str,
+        refresh: Option<&str>,
+        expires_in: Option<i64>,
+    ) -> RefreshedTokens {
+        RefreshedTokens::from(OidcTokenResponse {
             access_token: access.to_string(),
             token_type: Some("Bearer".to_string()),
             expires_in,
             refresh_token: refresh.map(str::to_string),
             id_token: None,
             scope: None,
-        }
+        })
     }
 
     #[test]
@@ -972,5 +1058,47 @@ mod tests {
                 .is_auth_failure()
         );
         assert!(store.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn token_refresh_request_redacts_token_and_preserves_native_metadata() {
+        let req = TokenRefreshRequest {
+            target: TokenRefreshTarget::NativeApi,
+            refresh_token: "super-secret-rt-999",
+        };
+        assert!(!format!("{req:?}").contains("super-secret-rt-999"));
+        assert!(format!("{req:?}").contains("[REDACTED]"));
+
+        let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
+            auth_mode: SessionAuthMode::Native,
+            access_token: "old-at".to_string(),
+            refresh_token: Some("old-rt".to_string()),
+            expires_at: Some((Utc::now() + Duration::seconds(5)).to_rfc3339()),
+            workspace_id: None,
+            user_email: Some("old@magatzem.local".to_string()),
+            user_full_name: Some("Old Name".to_string()),
+            issuer_url: None,
+            token_endpoint: None,
+            client_id: None,
+        }));
+        let manager = AuthManager::with_leeway(store, Duration::seconds(30));
+        let refresher = StubRefresher::new(|_| {
+            Ok(RefreshedTokens {
+                access_token: "new-at".to_string(),
+                refresh_token: Some("new-rt".to_string()),
+                expires_in: Some(900),
+                expires_at: Some("2099-06-01T12:00:00Z".to_string()),
+                user_email: Some("new@magatzem.local".to_string()),
+                user_full_name: Some("New Name".to_string()),
+            })
+        });
+        let dbg_tokens = format!("{:?}", refresher.refresh_tokens(req).unwrap());
+        assert!(!dbg_tokens.contains("new-at"));
+        assert!(!dbg_tokens.contains("new-rt"));
+
+        let updated = manager.valid_access_token(&refresher).unwrap();
+        assert_eq!(updated.expires_at.as_deref(), Some("2099-06-01T12:00:00Z"));
+        assert_eq!(updated.user_email.as_deref(), Some("new@magatzem.local"));
+        assert_eq!(updated.user_full_name.as_deref(), Some("New Name"));
     }
 }

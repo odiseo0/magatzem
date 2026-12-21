@@ -19,19 +19,20 @@ use serde::de::DeserializeOwned;
 use url::Url;
 use uuid::Uuid;
 
-use crate::auth::{AuthManager, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher};
+use crate::auth::{
+    AuthManager, RefreshedTokens, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher,
+};
 use crate::contracts::{
     AbcClassificationDto, ApiErrorEnvelope, AuthLoginRequestDto, AuthLogoutRequestDto,
     AuthPublicConfigDto, AuthRefreshRequestDto, AuthTokenPairDto, ConfirmMediaResponse,
     CreateIntegrationTokenRequestDto, CreatedIntegrationTokenDto, HEADER_AUTHORIZATION,
     HEADER_DEVICE_ID, HEADER_IDEMPOTENCY_KEY, HEADER_WORKSPACE_ID,
-    IntegrationTokenListResponseDto, MemberListResponseDto, OidcTokenResponse,
-    PresignDownloadResponse, PresignUploadRequest, PresignUploadResponse,
-    ReplenishmentRecommendationsDto, ResolveEscalatedConflictRequest,
-    ResolveEscalatedConflictResponse, RfidTagDto, SyncChangesResponse, SyncOperationEnvelope,
-    SyncOperationsRequest, SyncOperationsResponse, SyncSnapshotResponse,
-    UpdateMemberPermissionsRequestDto, UserProfileDto, WeeklyKpisDto, WorkspaceCurrentDto,
-    WorkspaceMemberDto,
+    IntegrationTokenListResponseDto, MemberListResponseDto, PresignDownloadResponse,
+    PresignUploadRequest, PresignUploadResponse, ReplenishmentRecommendationsDto,
+    ResolveEscalatedConflictRequest, ResolveEscalatedConflictResponse, RfidTagDto,
+    SyncChangesResponse, SyncOperationEnvelope, SyncOperationsRequest, SyncOperationsResponse,
+    SyncSnapshotResponse, UpdateMemberPermissionsRequestDto, UserProfileDto, WeeklyKpisDto,
+    WorkspaceCurrentDto, WorkspaceMemberDto,
 };
 use crate::error::{SyncError, SyncResult};
 use crate::oidc::refresh_oidc_token;
@@ -340,25 +341,40 @@ impl ApiHttpClient {
         Ok(pair)
     }
 
-    /// Best-effort remote revocation for native sessions (`POST /v1/auth/logout`) followed by
-    /// clearing the local stored session via [`AuthManager`].
+    /// Clears the local stored session immediately via [`AuthManager`], then sends a
+    /// best-effort short-timeout remote revocation (`POST /v1/auth/logout`) for native sessions.
     pub fn logout(&self) -> SyncResult<()> {
-        if let Ok(Some(session)) = self.auth.load_session()
-            && session.auth_mode == SessionAuthMode::Native
-            && let Some(rt) = session.refresh_token.filter(|r| !r.trim().is_empty())
+        let remote_rt = self.auth.load_session().ok().flatten().and_then(|session| {
+            (session.auth_mode == SessionAuthMode::Native)
+                .then_some(session.refresh_token)
+                .flatten()
+                .filter(|r| !r.trim().is_empty())
+        });
+
+        let clear_res = self.auth.clear_session();
+
+        if let Some(rt) = remote_rt
             && let Ok(url) = self.config.endpoint_url("/v1/auth/logout")
             && let Ok(bytes) = serde_json::to_vec(&AuthLogoutRequestDto {
                 refresh_token: Some(rt),
             })
         {
-            let _ = self
-                .agent
+            let short_timeout = Duration::from_secs(3);
+            let agent = build_native_tls_agent(
+                self.config.base_url.scheme() == "https",
+                self.config.connect_timeout.min(short_timeout),
+                Some(short_timeout),
+                None,
+                None,
+                None,
+            );
+            let _ = agent
                 .post(&url)
                 .header(HEADER_DEVICE_ID, &self.config.device_id.to_string())
                 .header("Content-Type", "application/json")
                 .send(bytes.as_slice());
         }
-        self.auth.clear_session()
+        clear_res
     }
 
     /// Queries `GET /v1/workspaces/current` (always sends `X-Workspace-Id`).
@@ -853,29 +869,21 @@ fn apply_protected_headers<B>(
 }
 
 impl TokenRefresher for ApiHttpClient {
-    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
+    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<RefreshedTokens> {
         match req.target {
             TokenRefreshTarget::NativeApi => {
-                let pair = self.refresh_native_session(req.refresh_token)?;
-                Ok(OidcTokenResponse {
-                    access_token: pair.access_token,
-                    token_type: Some(pair.token_type),
-                    expires_in: Some(pair.expires_in),
-                    refresh_token: Some(pair.refresh_token),
-                    id_token: None,
-                    scope: None,
-                })
+                Ok(RefreshedTokens::from(self.refresh_native_session(req.refresh_token)?))
             }
             TokenRefreshTarget::Oidc {
                 token_endpoint,
                 client_id,
-            } => refresh_oidc_token(
+            } => Ok(RefreshedTokens::from(refresh_oidc_token(
                 token_endpoint,
                 client_id,
                 req.refresh_token,
                 self.config.connect_timeout,
                 self.config.request_timeout,
-            ),
+            )?)),
         }
     }
 }
@@ -920,9 +928,17 @@ pub(crate) fn map_ureq_error(err: ureq::Error) -> SyncError {
 pub(crate) fn map_http_error(status: u16, body: &str) -> SyncError {
     if let Ok(env) = serde_json::from_str::<ApiErrorEnvelope>(body) {
         if status == 403 && env.error.code == ApiErrorCode::ForbiddenPermission {
+            let reason = env
+                .error
+                .details
+                .as_ref()
+                .and_then(|d| d.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
             return SyncError::ForbiddenPermission {
                 code: env.error.code,
                 message: env.error.message,
+                reason,
                 request_id: env.error.request_id,
             };
         }

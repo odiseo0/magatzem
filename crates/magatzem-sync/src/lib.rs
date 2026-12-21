@@ -12,7 +12,9 @@ pub mod reconcile;
 pub mod session_store;
 pub mod sse;
 
-pub use auth::{AuthManager, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher};
+pub use auth::{
+    AuthManager, RefreshedTokens, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher,
+};
 pub use oidc::{
     LoopbackCallbackListener, OidcFlowConfig, PkceChallenge, PreparedOidcLogin, build_authorize_url,
     discover_oidc, exchange_authorization_code, pkce_s256_challenge, refresh_oidc_token,

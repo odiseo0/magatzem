@@ -403,16 +403,24 @@ fn assert_required_and_properties(
     required_fields: &[&'static str],
     required_properties: &[&'static str],
 ) -> Result<(), ContractDriftError> {
-    let required: HashSet<&str> = def
-        .get("required")
-        .and_then(Value::as_array)
-        .ok_or(ContractDriftError::SchemaMismatch {
-            schema,
-            detail: "missing required array",
-        })?
-        .iter()
-        .filter_map(Value::as_str)
-        .collect();
+    let required: HashSet<&str> = match def.get("required") {
+        Some(val) => val
+            .as_array()
+            .ok_or(ContractDriftError::SchemaMismatch {
+                schema,
+                detail: "required must be an array",
+            })?
+            .iter()
+            .filter_map(Value::as_str)
+            .collect(),
+        None if required_fields.is_empty() => HashSet::new(),
+        None => {
+            return Err(ContractDriftError::SchemaMismatch {
+                schema,
+                detail: "missing required array",
+            });
+        }
+    };
     for field in required_fields {
         if !required.contains(field) {
             return Err(ContractDriftError::SchemaMismatch {
@@ -521,20 +529,7 @@ fn validate_schemas_doc(
     checked_schemas += 1;
 
     let auth_logout_req = schema_def(defs, "AuthLogoutRequest")?;
-    assert_required_and_properties(auth_logout_req, "AuthLogoutRequest", &[], &["refreshToken"])
-        .or_else(|_| {
-            if auth_logout_req
-                .pointer("/properties/refreshToken")
-                .is_some()
-            {
-                Ok(())
-            } else {
-                Err(ContractDriftError::SchemaMismatch {
-                    schema: "AuthLogoutRequest",
-                    detail: "missing refreshToken property",
-                })
-            }
-        })?;
+    assert_required_and_properties(auth_logout_req, "AuthLogoutRequest", &[], &["refreshToken"])?;
     checked_schemas += 1;
 
     let auth_token_pair = schema_def(defs, "AuthTokenPair")?;

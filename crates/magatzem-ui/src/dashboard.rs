@@ -268,7 +268,9 @@ pub struct DailyDashboardView {
     focus_target: FocusTarget,
     auth_prompt_visible: bool,
     auth_waiting_browser: bool,
+    auth_selecting_workspace: bool,
     auth_submitting: bool,
+    native_login_enabled: bool,
     auth_error: Option<SharedString>,
     workspace_choices: Vec<WorkspaceOptionViewModel>,
     reconciling_ids: HashSet<Uuid>,
@@ -411,7 +413,9 @@ impl DailyDashboardView {
             focus_target: FocusTarget::Search,
             auth_prompt_visible: false,
             auth_waiting_browser: false,
+            auth_selecting_workspace: false,
             auth_submitting: false,
+            native_login_enabled: true,
             auth_error: None,
             workspace_choices: Vec::new(),
             reconciling_ids: HashSet::new(),
@@ -533,11 +537,36 @@ impl DailyDashboardView {
         }
     }
 
+    /// Configures whether the server enables inline native username/password sign-in.
+    pub fn set_native_login_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.native_login_enabled != enabled {
+            self.native_login_enabled = enabled;
+            if !enabled {
+                self.auth_password_input
+                    .update(cx, |input, cx| input.set_value("", None, cx));
+            }
+            cx.notify();
+        }
+    }
+
+    /// Returns whether inline native login is enabled for this server.
+    #[must_use]
+    pub const fn native_login_enabled(&self) -> bool {
+        self.native_login_enabled
+    }
+
+    /// Returns whether the panel is currently loading a newly selected workspace.
+    #[must_use]
+    pub const fn auth_selecting_workspace(&self) -> bool {
+        self.auth_selecting_workspace
+    }
+
     /// Shows the sign-in panel (with optional Spanish reason/message).
     pub fn show_auth_prompt(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
+        self.auth_selecting_workspace = false;
         self.auth_submitting = false;
         self.auth_error = normalize_feedback_message(message);
         self.workspace_choices.clear();
@@ -551,6 +580,7 @@ impl DailyDashboardView {
     pub fn hide_auth_prompt(&mut self, cx: &mut Context<Self>) {
         self.auth_prompt_visible = false;
         self.auth_waiting_browser = false;
+        self.auth_selecting_workspace = false;
         self.auth_submitting = false;
         self.auth_error = None;
         self.workspace_choices.clear();
@@ -567,10 +597,13 @@ impl DailyDashboardView {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = waiting;
+        self.auth_selecting_workspace = false;
         self.auth_submitting = false;
         if waiting {
             self.auth_error = None;
             self.workspace_choices.clear();
+            self.auth_password_input
+                .update(cx, |input, cx| input.set_value("", None, cx));
         }
         self.focus_target = FocusTarget::AuthPanel;
         self.pending_search_focus = false;
@@ -587,9 +620,12 @@ impl DailyDashboardView {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
+        self.auth_selecting_workspace = false;
         self.auth_submitting = false;
         self.auth_error = None;
         self.workspace_choices = choices;
+        self.auth_password_input
+            .update(cx, |input, cx| input.set_value("", None, cx));
         self.focus_target = FocusTarget::AuthPanel;
         self.pending_search_focus = false;
         self.pending_auth_focus = true;
@@ -600,6 +636,7 @@ impl DailyDashboardView {
     pub fn set_auth_error(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
+        self.auth_selecting_workspace = false;
         self.auth_submitting = false;
         self.auth_error = normalize_feedback_message(message);
         self.focus_target = FocusTarget::AuthPanel;
@@ -664,7 +701,12 @@ impl DailyDashboardView {
 
     /// Validates and submits the inline native login credentials.
     pub fn trigger_native_login(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.auth_submitting || self.auth_waiting_browser || !self.workspace_choices.is_empty() {
+        if !self.native_login_enabled
+            || self.auth_submitting
+            || self.auth_waiting_browser
+            || self.auth_selecting_workspace
+            || !self.workspace_choices.is_empty()
+        {
             return false;
         }
         let identifier = self.auth_identifier_input.read(cx).value().trim().to_string();
@@ -683,15 +725,17 @@ impl DailyDashboardView {
             cx.notify();
             return false;
         }
-        self.auth_submitting = true;
         self.auth_error = None;
         self.focus_target = FocusTarget::AuthPanel;
-        cx.notify();
-
         if let Some(handler) = self.on_native_login.clone() {
+            self.auth_submitting = true;
+            cx.notify();
             handler(NativeLoginRequest { identifier, password }, window, cx);
+            true
+        } else {
+            cx.notify();
+            false
         }
-        true
     }
 
     /// Returns active workspace choices awaiting operator selection.
@@ -702,12 +746,15 @@ impl DailyDashboardView {
 
     /// Triggers initiating the goauthentik browser sign-in flow.
     pub fn trigger_start_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.auth_waiting_browser {
+        if self.auth_waiting_browser || self.auth_selecting_workspace || self.auth_submitting {
             return false;
         }
         self.auth_waiting_browser = true;
+        self.auth_selecting_workspace = false;
         self.auth_error = None;
         self.workspace_choices.clear();
+        self.auth_password_input
+            .update(cx, |input, cx| input.set_value("", None, cx));
         self.focus_target = FocusTarget::AuthPanel;
         cx.notify();
 
@@ -746,7 +793,8 @@ impl DailyDashboardView {
             return false;
         }
         self.workspace_choices.clear();
-        self.auth_waiting_browser = true;
+        self.auth_waiting_browser = false;
+        self.auth_selecting_workspace = true;
         self.auth_error = None;
         cx.notify();
 
@@ -1129,33 +1177,43 @@ impl DailyDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.key.eq_ignore_ascii_case("tab")
+        let showing_native_form = self.native_login_enabled
             && !self.auth_waiting_browser
-            && self.workspace_choices.is_empty()
-        {
+            && !self.auth_selecting_workspace
+            && self.workspace_choices.is_empty();
+
+        if event.keystroke.key.eq_ignore_ascii_case("tab") && showing_native_form {
             let id_focused = self.auth_identifier_input.read(cx).is_focused(window);
-            let next = if event.keystroke.modifiers.shift {
-                if id_focused {
-                    self.auth_password_input.focus_handle(cx)
-                } else {
-                    self.auth_identifier_input.focus_handle(cx)
-                }
-            } else if id_focused {
-                self.auth_password_input.focus_handle(cx)
+            let pw_focused = self.auth_password_input.read(cx).is_focused(window);
+            let next = if !event.keystroke.modifiers.shift && id_focused {
+                Some(self.auth_password_input.focus_handle(cx))
+            } else if event.keystroke.modifiers.shift && pw_focused {
+                Some(self.auth_identifier_input.focus_handle(cx))
             } else {
-                self.auth_identifier_input.focus_handle(cx)
+                None
             };
-            window.focus(&next, cx);
-            cx.stop_propagation();
-            cx.notify();
-            return;
+            if let Some(fh) = next {
+                window.focus(&fh, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("enter") {
             let input_focused = self.auth_identifier_input.read(cx).is_focused(window)
                 || self.auth_password_input.read(cx).is_focused(window);
-            if !input_focused && !self.auth_waiting_browser && self.workspace_choices.is_empty() {
-                self.trigger_start_auth(window, cx);
+            if !input_focused
+                && !self.auth_waiting_browser
+                && !self.auth_selecting_workspace
+                && !self.auth_submitting
+                && self.workspace_choices.is_empty()
+            {
+                if self.native_login_enabled {
+                    self.trigger_native_login(window, cx);
+                } else {
+                    self.trigger_start_auth(window, cx);
+                }
             }
             return;
         }
@@ -1173,10 +1231,14 @@ impl DailyDashboardView {
     fn render_auth_panel(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
         let hint = if !self.workspace_choices.is_empty() {
             "Elige el almacén a sincronizar"
+        } else if self.auth_selecting_workspace {
+            "Preparando el almacén seleccionado"
         } else if self.auth_waiting_browser {
             "Completa el acceso en tu navegador"
-        } else {
+        } else if self.native_login_enabled {
             "Ingresa con tus credenciales o continúa vía navegador (SSO)"
+        } else {
+            "Autenticación vía navegador (SSO)"
         };
 
         let mut body = div().flex().flex_col().gap_3();
@@ -1221,6 +1283,13 @@ impl DailyDashboardView {
                         .child("Selecciona un almacén activo:"),
                 )
                 .child(choices_row);
+        } else if self.auth_selecting_workspace {
+            body = body.child(render_status_badge(
+                p,
+                StatusTone::Neutral,
+                IconName::Clock,
+                "Cargando almacén seleccionado…",
+            ));
         } else if self.auth_waiting_browser {
             body = body.child(
                 div()
@@ -1248,6 +1317,22 @@ impl DailyDashboardView {
                             this.trigger_cancel_auth(window, cx);
                         }),
                     )),
+            );
+        } else if !self.native_login_enabled {
+            body = body.child(
+                div().flex().items_center().gap_2().child(render_button(
+                    p,
+                    "auth-start-btn",
+                    Some("auth-start-btn".to_string()),
+                    "Continuar en navegador (SSO)",
+                    Some(IconName::Key),
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.trigger_start_auth(window, cx);
+                    }),
+                )),
             );
         } else {
             let submit_label = if self.auth_submitting {
@@ -1848,6 +1933,12 @@ impl Focusable for DailyDashboardView {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         if self.focus_target() == FocusTarget::Search {
             self.search_input.focus_handle(cx)
+        } else if self.native_login_enabled
+            && !self.auth_waiting_browser
+            && !self.auth_selecting_workspace
+            && self.workspace_choices.is_empty()
+        {
+            self.auth_identifier_input.focus_handle(cx)
         } else {
             self.focus_handle.clone()
         }
@@ -1863,7 +1954,9 @@ impl Render for DailyDashboardView {
         } else if self.pending_auth_focus {
             self.pending_auth_focus = false;
             let show_native_form = self.auth_prompt_visible
+                && self.native_login_enabled
                 && !self.auth_waiting_browser
+                && !self.auth_selecting_workspace
                 && self.workspace_choices.is_empty();
             let fh = if show_native_form {
                 if self.auth_password_input.read(cx).is_focused(window) {

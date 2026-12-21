@@ -261,6 +261,7 @@ fn ensure_manage_permission(refresh: &crate::engine::ServerRefreshOutcome) -> Sy
             code: ApiErrorCode::ForbiddenPermission,
             message: "ResolveEscalatedSyncConflict requires inventory_manage permission"
                 .to_string(),
+            reason: None,
             request_id: None,
         });
     }

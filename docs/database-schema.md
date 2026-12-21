@@ -191,7 +191,8 @@ Todas las mutaciones locales ejecutan `BEGIN IMMEDIATE ... COMMIT` garantizando 
 ### 4.1 Tablas Proyectadas Aceptadas (`*_view`)
 Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al aplicar snapshot y deltas:
 * `workspace_context_view` (`workspace_id`, `name`, `time_zone`, `default_currency`, `role` con `CHECK (role IN ('owner', 'member', 'integration'))` tras migración `0003_workspace_role_integration.sql`, `permissions_json`)
-* `locations_view`
+* `locations_view` *(tras migración `0005_categories_locations_incidents.sql`, `location_type` incluye `'level'` y `'position'`)*
+* `categories_view` *(añadida en migración `0005_categories_locations_incidents.sql`; la migración reinicia `sync_state` para forzar snapshot inicial con backfill del backend sin perder `sync_outbox` ni `local_intents`)*
 * `suppliers_view`
 * `items_view`
 * `item_uoms_view`
@@ -201,7 +202,7 @@ Escritas exclusivamente por el proyector de sincronización (`magatzem-sync`) al
 * `movements_view` *(ventana reciente + caché paginada; índice único `uq_mov_ws_op_sub` ampliado con `COALESCE(batch_id, '')` y `COALESCE(rfid_tag_id, '')` tras migración `0004_movements_view_op_index.sql`)*
 * `restock_orders_view` y `restock_order_items_view`
 * `cycle_counts_view`
-* `incidents_view`
+* `incidents_view` *(incluye columna opcional `resolution_note` tras migración `0005_categories_locations_incidents.sql`)*
 
 ### 4.2 Tablas de Estado Local, Outbox y Medios (`magatzem`)
 

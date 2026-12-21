@@ -40,6 +40,7 @@ pub enum SyncError {
     ForbiddenPermission {
         code: ApiErrorCode,
         message: String,
+        reason: Option<String>,
         request_id: Option<String>,
     },
 

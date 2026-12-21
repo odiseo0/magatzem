@@ -357,7 +357,7 @@ pub enum SseEvent {
     /// Server rejected authorization (`403 FORBIDDEN_PERMISSION`); worker should surface and pause.
     PermissionRevoked,
     /// Session cannot be refreshed (`401` after refresh); user re-login is required.
-    SessionExpired,
+    SessionExpired { reason: String },
     /// Stream disconnected transiently and will sleep `retry_in` before reconnecting.
     Disconnected { message: String, retry_in: Duration },
 }
@@ -376,7 +376,7 @@ enum StreamConnectOutcome {
         resp: ureq::http::Response<ureq::Body>,
         access_token: String,
     },
-    Terminal(SseExitReason),
+    Terminal(SseExitReason, Option<String>),
     RetryableError(String),
 }
 
@@ -445,6 +445,7 @@ impl SseClient {
         let mut last_event_id = initial_last_event_id.filter(|id| !id.is_empty());
         let mut server_retry: Option<Duration> = None;
         let mut attempt: u32 = 0;
+        let mut consecutive_token_revoked: u32 = 0;
         let mut has_connected_before = false;
 
         loop {
@@ -459,8 +460,8 @@ impl SseClient {
                 last_event_id.as_deref(),
             ) {
                 StreamConnectOutcome::Open { resp, access_token } => (resp, access_token),
-                StreamConnectOutcome::Terminal(reason) => {
-                    emit_terminal_event(reason, &mut on_event);
+                StreamConnectOutcome::Terminal(reason, detail) => {
+                    emit_terminal_event(reason, detail, &mut on_event);
                     return Ok(reason);
                 }
                 StreamConnectOutcome::RetryableError(msg) => {
@@ -479,7 +480,11 @@ impl SseClient {
 
             let status = resp.status().as_u16();
             if let Some(terminal) = terminal_reason_for_status(status) {
-                emit_terminal_event(terminal, &mut on_event);
+                emit_terminal_event(
+                    terminal,
+                    Some(format!("SSE returned HTTP {status}")),
+                    &mut on_event,
+                );
                 return Ok(terminal);
             }
 
@@ -515,27 +520,49 @@ impl SseClient {
                 resp,
                 &mut last_event_id,
                 &mut server_retry,
+                &mut consecutive_token_revoked,
                 stop,
                 &mut on_event,
             ) {
                 StreamPumpOutcome::Stopped => return Ok(SseExitReason::Stopped),
-                StreamPumpOutcome::Recycle => continue,
+                StreamPumpOutcome::Recycle => {
+                    consecutive_token_revoked = 0;
+                    continue;
+                }
                 StreamPumpOutcome::PermissionRevoked => {
-                    emit_terminal_event(SseExitReason::PermissionRevoked, &mut on_event);
+                    emit_terminal_event(SseExitReason::PermissionRevoked, None, &mut on_event);
                     return Ok(SseExitReason::PermissionRevoked);
                 }
                 StreamPumpOutcome::TokenRevoked => {
+                    consecutive_token_revoked = consecutive_token_revoked.saturating_add(1);
                     match self
                         .http_client
                         .auth()
                         .refresh_after_unauthorized(&active_access_token, &self.http_client)
                     {
                         Ok(_) => {
-                            attempt = 0;
-                            continue;
+                            if consecutive_token_revoked == 1 {
+                                attempt = 0;
+                                continue;
+                            }
+                            if self.wait_reconnect(
+                                format!(
+                                    "SSE token revoked repeatedly ({consecutive_token_revoked}x)"
+                                ),
+                                &mut attempt,
+                                server_retry,
+                                stop,
+                                &mut on_event,
+                            ) {
+                                return Ok(SseExitReason::Stopped);
+                            }
                         }
                         Err(err) if err.is_auth_failure() => {
-                            emit_terminal_event(SseExitReason::SessionExpired, &mut on_event);
+                            emit_terminal_event(
+                                SseExitReason::SessionExpired,
+                                Some(err.to_string()),
+                                &mut on_event,
+                            );
                             return Ok(SseExitReason::SessionExpired);
                         }
                         Err(err) => {
@@ -552,6 +579,7 @@ impl SseClient {
                     }
                 }
                 StreamPumpOutcome::Disconnected(msg) => {
+                    consecutive_token_revoked = 0;
                     if self.wait_reconnect(msg, &mut attempt, server_retry, stop, &mut on_event) {
                         return Ok(SseExitReason::Stopped);
                     }
@@ -571,7 +599,10 @@ impl SseClient {
         let session = match auth.valid_access_token(&self.http_client) {
             Ok(s) => s,
             Err(err) if err.is_auth_failure() => {
-                return StreamConnectOutcome::Terminal(SseExitReason::SessionExpired);
+                return StreamConnectOutcome::Terminal(
+                    SseExitReason::SessionExpired,
+                    Some(err.to_string()),
+                );
             }
             Err(err) => return StreamConnectOutcome::RetryableError(err.to_string()),
         };
@@ -598,7 +629,10 @@ impl SseClient {
         {
             Ok(s) => s,
             Err(err) if err.is_auth_failure() => {
-                return StreamConnectOutcome::Terminal(SseExitReason::SessionExpired);
+                return StreamConnectOutcome::Terminal(
+                    SseExitReason::SessionExpired,
+                    Some(err.to_string()),
+                );
             }
             Err(err) => return StreamConnectOutcome::RetryableError(err.to_string()),
         };
@@ -612,7 +646,10 @@ impl SseClient {
         ) {
             Ok(resp) if resp.status().as_u16() == 401 => {
                 let _ = auth.clear_session_if_access_token(&refreshed.access_token);
-                StreamConnectOutcome::Terminal(SseExitReason::SessionExpired)
+                StreamConnectOutcome::Terminal(
+                    SseExitReason::SessionExpired,
+                    Some("SSE returned HTTP 401 after token refresh".to_string()),
+                )
             }
             Ok(resp) => StreamConnectOutcome::Open {
                 resp,
@@ -682,10 +719,16 @@ fn terminal_reason_for_status(status: u16) -> Option<SseExitReason> {
     }
 }
 
-fn emit_terminal_event<F: FnMut(SseEvent)>(reason: SseExitReason, on_event: &mut F) {
+fn emit_terminal_event<F: FnMut(SseEvent)>(
+    reason: SseExitReason,
+    detail: Option<String>,
+    on_event: &mut F,
+) {
     match reason {
         SseExitReason::Stopped => {}
-        SseExitReason::SessionExpired => on_event(SseEvent::SessionExpired),
+        SseExitReason::SessionExpired => on_event(SseEvent::SessionExpired {
+            reason: detail.unwrap_or_else(|| "session expired".to_string()),
+        }),
         SseExitReason::PermissionRevoked => on_event(SseEvent::PermissionRevoked),
         SseExitReason::UnsupportedFallback { status } => {
             on_event(SseEvent::UnsupportedFallback { status });
@@ -697,6 +740,7 @@ fn pump_sse_body<F: FnMut(SseEvent)>(
     resp: ureq::http::Response<ureq::Body>,
     last_event_id: &mut Option<String>,
     server_retry: &mut Option<Duration>,
+    consecutive_token_revoked: &mut u32,
     stop: &StopSignal,
     on_event: &mut F,
 ) -> StreamPumpOutcome {
@@ -733,6 +777,7 @@ fn pump_sse_body<F: FnMut(SseEvent)>(
                                     StreamPumpOutcome::TokenRevoked
                                 };
                             }
+                            *consecutive_token_revoked = 0;
                             on_event(SseEvent::ChangeAvailable(frame));
                         }
                     }
