@@ -12,15 +12,250 @@ use std::sync::Mutex;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::contracts::OidcTokenResponse;
+use crate::contracts::{OidcTokenResponse};
 use crate::error::{SyncError, SyncResult};
 
 /// Default OS keyring service identifier for desktop sessions.
 pub const DEFAULT_KEYRING_SERVICE: &str = "magatzem.desktop.session";
 /// Default OS keyring account identifier for desktop sessions.
 pub const DEFAULT_KEYRING_ACCOUNT: &str = "default";
+
+const MAX_CHUNK_UTF16_UNITS: usize = 1000;
+const MAX_CHUNK_UTF8_BYTES: usize = 2000;
+const MAX_KEYRING_CHUNKS: usize = 32;
+const CHUNK_MANIFEST_VERSION: u8 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ChunkManifest {
+    #[serde(rename = "__magatzemChunked")]
+    version: u8,
+    chunks: usize,
+    sha256: String,
+}
+
+fn chunk_account(base_account: &str, index: usize) -> String {
+    format!("{base_account}.chunk.{index}")
+}
+
+fn sha256_hex(input: &str) -> String {
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+fn split_into_chunks(input: &str) -> Vec<&str> {
+    if input.is_empty() {
+        return vec![""];
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut utf16_units = 0;
+    let mut utf8_bytes = 0;
+
+    for (idx, ch) in input.char_indices() {
+        let ch_utf16 = ch.len_utf16();
+        let ch_utf8 = ch.len_utf8();
+        if idx > start
+            && (utf16_units + ch_utf16 > MAX_CHUNK_UTF16_UNITS
+                || utf8_bytes + ch_utf8 > MAX_CHUNK_UTF8_BYTES)
+        {
+            chunks.push(&input[start..idx]);
+            start = idx;
+            utf16_units = 0;
+            utf8_bytes = 0;
+        }
+        utf16_units += ch_utf16;
+        utf8_bytes += ch_utf8;
+    }
+    if start < input.len() {
+        chunks.push(&input[start..]);
+    }
+    chunks
+}
+
+enum CredentialRead {
+    Found(String),
+    NotFound,
+}
+
+trait CredentialBackend {
+    fn get(&self, account: &str) -> SyncResult<CredentialRead>;
+    fn set(&self, account: &str, value: &str) -> SyncResult<()>;
+    fn delete(&self, account: &str) -> SyncResult<()>;
+}
+
+struct OsKeyringBackend<'a> {
+    service: &'a str,
+}
+
+impl OsKeyringBackend<'_> {
+    fn entry(&self, account: &str) -> SyncResult<keyring::Entry> {
+        keyring::Entry::new(self.service, account).map_err(|err| SyncError::SessionStore {
+            message: format!("failed to initialize keyring entry: {err}"),
+        })
+    }
+}
+
+impl CredentialBackend for OsKeyringBackend<'_> {
+    fn get(&self, account: &str) -> SyncResult<CredentialRead> {
+        let entry = self.entry(account)?;
+        match entry.get_password() {
+            Ok(raw) => Ok(CredentialRead::Found(raw)),
+            Err(keyring::Error::NoEntry) => Ok(CredentialRead::NotFound),
+            Err(err) => Err(SyncError::SessionStore {
+                message: format!("failed to read session from keyring: {err}"),
+            }),
+        }
+    }
+
+    fn set(&self, account: &str, value: &str) -> SyncResult<()> {
+        let entry = self.entry(account)?;
+        entry
+            .set_password(value)
+            .map_err(|err| SyncError::SessionStore {
+                message: format!("failed to store session in keyring: {err}"),
+            })
+    }
+
+    fn delete(&self, account: &str) -> SyncResult<()> {
+        let entry = self.entry(account)?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(err) => Err(SyncError::SessionStore {
+                message: format!("failed to delete session from keyring: {err}"),
+            }),
+        }
+    }
+}
+
+fn load_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncResult<Option<StoredSession>> {
+    let raw = match backend.get(account)? {
+        CredentialRead::Found(raw) => raw,
+        CredentialRead::NotFound => return Ok(None),
+    };
+
+    if let Ok(manifest) = serde_json::from_str::<ChunkManifest>(&raw) {
+        if manifest.version != CHUNK_MANIFEST_VERSION
+            || !(1..=MAX_KEYRING_CHUNKS).contains(&manifest.chunks)
+        {
+            return Err(SyncError::SessionStore {
+                message: format!(
+                    "invalid chunked session manifest (version={}, chunks={})",
+                    manifest.version, manifest.chunks
+                ),
+            });
+        }
+        let mut full_json = String::new();
+        for i in 0..manifest.chunks {
+            let chunk_key = chunk_account(account, i);
+            match backend.get(&chunk_key)? {
+                CredentialRead::Found(part) => full_json.push_str(&part),
+                CredentialRead::NotFound => {
+                    return Err(SyncError::SessionStore {
+                        message: format!("missing keyring session chunk {i} of {}", manifest.chunks),
+                    });
+                }
+            }
+        }
+        if sha256_hex(&full_json) != manifest.sha256 {
+            return Err(SyncError::SessionStore {
+                message: "chunked keyring session checksum mismatch".to_string(),
+            });
+        }
+        let session: StoredSession =
+            serde_json::from_str(&full_json).map_err(|err| SyncError::SessionStore {
+                message: format!("failed to decode chunked session from keyring: {err}"),
+            })?;
+        return Ok(Some(session));
+    }
+
+    let session: StoredSession =
+        serde_json::from_str(&raw).map_err(|err| SyncError::SessionStore {
+            message: format!("failed to decode session from keyring: {err}"),
+        })?;
+    Ok(Some(session))
+}
+
+fn save_to_backend(
+    backend: &dyn CredentialBackend,
+    account: &str,
+    session: &StoredSession,
+) -> SyncResult<()> {
+    let encoded = serde_json::to_string(session).map_err(|err| SyncError::Serialization {
+        message: format!("failed to encode session for keyring: {err}"),
+    })?;
+
+    let prev_chunks = match backend.get(account)? {
+        CredentialRead::Found(prev) => serde_json::from_str::<ChunkManifest>(&prev)
+            .map(|m| m.chunks.min(MAX_KEYRING_CHUNKS))
+            .unwrap_or(0),
+        CredentialRead::NotFound => 0,
+    };
+
+    let chunks = split_into_chunks(&encoded);
+    if chunks.len() == 1 {
+        backend.set(account, chunks[0])?;
+        for i in 0..prev_chunks {
+            backend.delete(&chunk_account(account, i))?;
+        }
+        return Ok(());
+    }
+
+    if chunks.len() > MAX_KEYRING_CHUNKS {
+        return Err(SyncError::SessionStore {
+            message: format!(
+                "serialized session requires {} keyring chunks, exceeding limit of {}",
+                chunks.len(),
+                MAX_KEYRING_CHUNKS
+            ),
+        });
+    }
+
+    for (i, chunk) in chunks.iter().enumerate() {
+        backend.set(&chunk_account(account, i), chunk)?;
+    }
+
+    let manifest = ChunkManifest {
+        version: CHUNK_MANIFEST_VERSION,
+        chunks: chunks.len(),
+        sha256: sha256_hex(&encoded),
+    };
+    let manifest_json =
+        serde_json::to_string(&manifest).map_err(|err| SyncError::Serialization {
+            message: format!("failed to encode session manifest for keyring: {err}"),
+        })?;
+    backend.set(account, &manifest_json)?;
+
+    for i in chunks.len()..prev_chunks {
+        backend.delete(&chunk_account(account, i))?;
+    }
+    Ok(())
+}
+
+fn clear_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncResult<()> {
+    let known_chunks = match backend.get(account)? {
+        CredentialRead::Found(prev) => serde_json::from_str::<ChunkManifest>(&prev)
+            .map(|m| m.chunks.min(MAX_KEYRING_CHUNKS))
+            .unwrap_or(0),
+        CredentialRead::NotFound => 0,
+    };
+
+    backend.delete(account)?;
+
+    for i in 0..MAX_KEYRING_CHUNKS {
+        let key = chunk_account(account, i);
+        if i < known_chunks {
+            backend.delete(&key)?;
+        } else {
+            match backend.get(&key)? {
+                CredentialRead::Found(_) => backend.delete(&key)?,
+                CredentialRead::NotFound => break,
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Authenticated OIDC/JWT session held in memory and persisted exclusively via [`SessionStore`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,12 +456,6 @@ impl KeyringSessionStore {
             lock: Mutex::new(()),
         }
     }
-
-    fn entry(&self) -> SyncResult<keyring::Entry> {
-        keyring::Entry::new(&self.service, &self.account).map_err(|err| SyncError::SessionStore {
-            message: format!("failed to initialize keyring entry: {err}"),
-        })
-    }
 }
 
 impl SessionStore for KeyringSessionStore {
@@ -234,54 +463,91 @@ impl SessionStore for KeyringSessionStore {
         let _guard = self.lock.lock().map_err(|_| SyncError::SessionStore {
             message: "keyring session store mutex poisoned".to_string(),
         })?;
-        let entry = self.entry()?;
-        match entry.get_password() {
-            Ok(raw_json) => {
-                let session: StoredSession =
-                    serde_json::from_str(&raw_json).map_err(|err| SyncError::SessionStore {
-                        message: format!("failed to decode session from keyring: {err}"),
-                    })?;
-                Ok(Some(session))
-            }
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(SyncError::SessionStore {
-                message: format!("failed to read session from keyring: {err}"),
-            }),
-        }
+        let backend = OsKeyringBackend {
+            service: &self.service,
+        };
+        load_from_backend(&backend, &self.account)
     }
 
     fn save(&self, session: &StoredSession) -> SyncResult<()> {
         let _guard = self.lock.lock().map_err(|_| SyncError::SessionStore {
             message: "keyring session store mutex poisoned".to_string(),
         })?;
-        let encoded = serde_json::to_string(session).map_err(|err| SyncError::Serialization {
-            message: format!("failed to encode session for keyring: {err}"),
-        })?;
-        let entry = self.entry()?;
-        entry
-            .set_password(&encoded)
-            .map_err(|err| SyncError::SessionStore {
-                message: format!("failed to store session in keyring: {err}"),
-            })
+        let backend = OsKeyringBackend {
+            service: &self.service,
+        };
+        save_to_backend(&backend, &self.account, session)
     }
 
     fn clear(&self) -> SyncResult<()> {
         let _guard = self.lock.lock().map_err(|_| SyncError::SessionStore {
             message: "keyring session store mutex poisoned".to_string(),
         })?;
-        let entry = self.entry()?;
-        match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(SyncError::SessionStore {
-                message: format!("failed to delete session from keyring: {err}"),
-            }),
-        }
+        let backend = OsKeyringBackend {
+            service: &self.service,
+        };
+        clear_from_backend(&backend, &self.account)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
+
+    struct FakeWindowsKeyringBackend {
+        entries: Mutex<HashMap<String, String>>,
+    }
+
+    impl FakeWindowsKeyringBackend {
+        fn new() -> Self {
+            Self {
+                entries: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn keys(&self) -> Vec<String> {
+            let mut keys: Vec<String> = self.entries.lock().unwrap().keys().cloned().collect();
+            keys.sort();
+            keys
+        }
+
+        fn set_raw_unvalidated(&self, account: &str, value: &str) {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), value.to_string());
+        }
+    }
+
+    impl CredentialBackend for FakeWindowsKeyringBackend {
+        fn get(&self, account: &str) -> SyncResult<CredentialRead> {
+            Ok(match self.entries.lock().unwrap().get(account) {
+                Some(v) => CredentialRead::Found(v.clone()),
+                None => CredentialRead::NotFound,
+            })
+        }
+
+        fn set(&self, account: &str, value: &str) -> SyncResult<()> {
+            let utf16_bytes = value.encode_utf16().count() * 2;
+            if utf16_bytes > 2560 {
+                return Err(SyncError::SessionStore {
+                    message: "failed to store session in keyring: Attribute 'password encoded as UTF-16' is longer than platform limit of 2560 chars".to_string(),
+                });
+            }
+            self.entries
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), value.to_string());
+            Ok(())
+        }
+
+        fn delete(&self, account: &str) -> SyncResult<()> {
+            self.entries.lock().unwrap().remove(account);
+            Ok(())
+        }
+    }
 
     #[test]
     fn stored_session_and_stores_redact_tokens_in_debug_and_roundtrip() {
@@ -328,5 +594,91 @@ mod tests {
             ..session
         };
         assert!(invalid_exp.is_access_token_expiring_within(now, Duration::seconds(10)));
+    }
+
+    #[test]
+    fn chunked_keyring_roundtrip_respects_windows_utf16_limit_and_cleans_stale_chunks() {
+        let backend = FakeWindowsKeyringBackend::new();
+        let account = DEFAULT_KEYRING_ACCOUNT;
+
+        let small = StoredSession {
+            access_token: "short_access".to_string(),
+            refresh_token: Some("short_refresh".to_string()),
+            expires_at: Some("2026-12-19T12:00:00Z".to_string()),
+            workspace_id: None,
+            user_email: Some("pedro@magatzem.local".to_string()),
+            user_full_name: Some("Pedro".to_string()),
+            issuer_url: Some("https://auth.example.com/application/o/magatzem/".to_string()),
+            token_endpoint: Some("https://auth.example.com/application/o/token/".to_string()),
+            client_id: Some("client-1".to_string()),
+        };
+
+        // 1. Small session stores in a single entry with no chunk keys.
+        save_to_backend(&backend, account, &small).unwrap();
+        assert_eq!(backend.keys(), vec![account.to_string()]);
+        assert_eq!(load_from_backend(&backend, account).unwrap(), Some(small.clone()));
+
+        // 2. Large Authentik-like session (~5 KB + multi-byte Unicode/emoji) chunks safely under 2560 bytes.
+        let large = StoredSession {
+            access_token: "eyJ".to_string() + &"a".repeat(2400),
+            refresh_token: Some("rt_".to_string() + &"b".repeat(2200)),
+            user_full_name: Some("Pedro 📦 Magatzem — Almacén Central 🚀".repeat(4)),
+            ..small.clone()
+        };
+        save_to_backend(&backend, account, &large).unwrap();
+        assert!(backend.keys().len() > 3);
+        assert_eq!(load_from_backend(&backend, account).unwrap(), Some(large.clone()));
+
+        // 3. Overwrite with a smaller multi-chunk session: stale tail chunks are deleted.
+        let medium = StoredSession {
+            access_token: "eyJ".to_string() + &"c".repeat(1400),
+            refresh_token: Some("rt_short".to_string()),
+            ..small.clone()
+        };
+        let prev_count = backend.keys().len();
+        save_to_backend(&backend, account, &medium).unwrap();
+        assert!(backend.keys().len() < prev_count);
+        assert_eq!(load_from_backend(&backend, account).unwrap(), Some(medium));
+
+        // 4. Overwrite with small session: all chunk keys are removed.
+        save_to_backend(&backend, account, &small).unwrap();
+        assert_eq!(backend.keys(), vec![account.to_string()]);
+        assert_eq!(load_from_backend(&backend, account).unwrap(), Some(small));
+
+        // 5. Clear removes primary entry and any chunks.
+        save_to_backend(&backend, account, &large).unwrap();
+        clear_from_backend(&backend, account).unwrap();
+        assert!(backend.keys().is_empty());
+        assert_eq!(load_from_backend(&backend, account).unwrap(), None);
+    }
+
+    #[test]
+    fn chunked_keyring_detects_corruption_and_missing_chunks() {
+        let backend = FakeWindowsKeyringBackend::new();
+        let account = DEFAULT_KEYRING_ACCOUNT;
+        let large = StoredSession {
+            access_token: "x".repeat(2600),
+            refresh_token: Some("y".repeat(600)),
+            expires_at: None,
+            workspace_id: None,
+            user_email: Some("a@b.c".to_string()),
+            user_full_name: None,
+            issuer_url: None,
+            token_endpoint: None,
+            client_id: None,
+        };
+
+        save_to_backend(&backend, account, &large).unwrap();
+
+        // Corrupt chunk 0 -> SHA-256 mismatch.
+        backend.set_raw_unvalidated(&chunk_account(account, 0), "corrupted");
+        let err = load_from_backend(&backend, account).unwrap_err();
+        assert!(matches!(err, SyncError::SessionStore { .. }));
+
+        // Delete chunk 1 -> missing chunk error.
+        save_to_backend(&backend, account, &large).unwrap();
+        backend.delete(&chunk_account(account, 1)).unwrap();
+        let err = load_from_backend(&backend, account).unwrap_err();
+        assert!(matches!(err, SyncError::SessionStore { .. }));
     }
 }
