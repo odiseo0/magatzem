@@ -60,17 +60,17 @@ Phase 5 (Reposición, Recepción, Paginación, Analítica, Admin):
 ## Task List
 
 ### Phase 1: Fundación GPUI (`F04`, `F06`, `F07`, `F10`, `F11`, `F12`, `F16`, `F22`, `F28`)
-- [ ] T01: Componente `TextInput` con `EntityInputHandler` (caret parpadeante, flechas, selección, IME/tildes, máscara contraseña)
-- [ ] T02: Migrar las 8 vistas a `TextInput` (eliminando `handle_key_down` duplicados) y añadir texto seleccionable en fichas/tablas
-- [ ] T03: Capa global de Modales cubriendo sidebar (`F04`) y sistema global de Toasts flotantes (`F16`, `F28`)
-- [ ] T04: Componentes reutilizables `SearchableCombobox` (`F10`) y `TablePagination` (`F22`)
-- [ ] C01: Checkpoint Phase 1 (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets`)
+- [x] T01: Componente `TextInput` con `EntityInputHandler` (caret parpadeante, flechas, selección, IME/tildes, máscara contraseña)
+- [x] T02: Migrar las 8 vistas a `TextInput` (eliminando `handle_key_down` duplicados) y añadir texto seleccionable en fichas/tablas
+- [x] T03: Capa global de Modales cubriendo sidebar (`F04`) y sistema global de Toasts flotantes (`F16`, `F28`)
+- [x] T04: Componentes reutilizables `SearchableCombobox` (`F10`) y `TablePagination` (`F22`)
+- [x] C01: Checkpoint Phase 1 (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets`)
 
 ### Phase 2: Contratos, SQLite y Login Nativo (`F01`, `F02`)
-- [ ] T05: Vendoring `contracts/api-v1/`, migración SQLite `0005` (`categories_view`, `level`/`position`, `resolution_note`) y projector
-- [ ] T06: Cliente `magatzem-sync` para `/v1/auth/{login,refresh,logout}`, `event: revoked` en SSE y limpieza de keyring segura
-- [ ] T07: Pantalla de Login nativo integrada en `magatzem-desktop` / `magatzem-ui` sin navegador externo
-- [ ] C02: Checkpoint Phase 2 (`cargo test -p magatzem-storage -p magatzem-sync -p magatzem-ui --locked`)
+- [x] T05: Vendoring `contracts/api-v1/`, migración SQLite `0005` (`categories_view`, `level`/`position`, `resolution_note`) y projector
+- [x] T06: Cliente `magatzem-sync` para `/v1/auth/{login,refresh,logout}`, `event: revoked` en SSE y limpieza de keyring segura
+- [x] T07: Pantalla de Login nativo integrada en `magatzem-desktop` / `magatzem-ui` sin navegador externo
+- [x] C02: Checkpoint Phase 2 (`cargo test -p magatzem-storage -p magatzem-sync -p magatzem-ui --locked`) — *verificado en pruebas automatizadas; pendiente revisión del usuario*
 
 ### Phase 3: Caducables, Traslados, Ficha e Incidencias (`F03`, `F13`, `F18`, `F20`, `F29`, `F30`, `F31`)
 - [ ] T08: Acción `+ Lote` en Tablero para caducables (`F03`) y modal de lote *in-place* en Conteo Rápido (`F18`)

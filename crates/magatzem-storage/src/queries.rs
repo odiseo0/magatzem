@@ -26,9 +26,9 @@ use crate::outbox::{
     StockDeltaIntent, read_folded_balance_parts, stock_intent_location_deltas,
 };
 use crate::projector::{
-    EntityStatus, IncidentProjection, IncidentStatus, ItemProjection, ItemUomProjection,
-    LocationProjection, RestockOrderItemProjection, RestockOrderProjection, RfidTagProjection,
-    SupplierProjection,
+    CategoryProjection, EntityStatus, IncidentProjection, IncidentStatus, ItemProjection,
+    ItemUomProjection, LocationProjection, RestockOrderItemProjection, RestockOrderProjection,
+    RfidTagProjection, SupplierProjection,
 };
 
 /// Folded stock balance combining accepted `stock_balances_view` and active `local_intents`.
@@ -2168,7 +2168,7 @@ fn load_folded_incidents(
     let mut stmt = conn.prepare(
         "SELECT id, incident_type, item_id, location_id, restock_order_id, batch_id,
                 scan_session_id, unknown_epc, photo_media_id, notes, status,
-                actor_user_id, resolved_by_user_id, created_at, resolved_at
+                actor_user_id, resolved_by_user_id, created_at, resolved_at, resolution_note
          FROM incidents_view
          WHERE workspace_id = ?1",
     )?;
@@ -2189,6 +2189,7 @@ fn load_folded_incidents(
             r.get::<_, Option<String>>(12)?,
             r.get::<_, String>(13)?,
             r.get::<_, Option<String>>(14)?,
+            r.get::<_, Option<String>>(15)?,
         ))
     })?;
     for r in rows {
@@ -2208,6 +2209,7 @@ fn load_folded_incidents(
                 unknown_epc: row.7,
                 photo_media_id: row.8.as_deref().map(|s| parse_uuid("incidents_view.photo_media_id", s)).transpose()?,
                 notes: row.9,
+                resolution_note: row.15,
                 status: enum_from_sql("incidents_view.status", &row.10)?,
                 actor_user_id: row.11.as_deref().map(|s| parse_uuid("incidents_view.actor_user_id", s)).transpose()?,
                 resolved_by_user_id: row.12.as_deref().map(|s| parse_uuid("incidents_view.resolved_by_user_id", s)).transpose()?,
@@ -2234,6 +2236,9 @@ fn load_folded_incidents(
             if let Some(note) = res.notes {
                 inc.notes = Some(note);
             }
+            if let Some(resolution_note) = res.resolution_note {
+                inc.resolution_note = Some(resolution_note);
+            }
         }
     }
 
@@ -2247,6 +2252,52 @@ fn load_folded_incidents(
             .then_with(|| b.id.cmp(&a.id))
     });
     Ok(out)
+}
+
+impl Storage {
+    /// Lists projected workspace categories from `categories_view` ordered by normalized name.
+    pub fn list_categories(
+        &self,
+        workspace_id: Uuid,
+        include_inactive: bool,
+    ) -> StorageResult<Vec<CategoryProjection>> {
+        let sql = if include_inactive {
+            "SELECT id, name, status, version, created_at, updated_at
+             FROM categories_view
+             WHERE workspace_id = ?1
+             ORDER BY lower(trim(name)) ASC, id ASC"
+        } else {
+            "SELECT id, name, status, version, created_at, updated_at
+             FROM categories_view
+             WHERE workspace_id = ?1 AND status = 'active'
+             ORDER BY lower(trim(name)) ASC, id ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map(params![workspace_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let row = r?;
+            out.push(CategoryProjection {
+                id: parse_uuid("categories_view.id", &row.0)?,
+                workspace_id,
+                name: row.1,
+                status: enum_from_sql("categories_view.status", &row.2)?,
+                version: row.3,
+                created_at: row.4,
+                updated_at: row.5,
+            });
+        }
+        Ok(out)
+    }
 }
 
 fn count_rows<P: rusqlite::Params>(

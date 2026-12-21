@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
     AssetStatus, BatchStatus, CaptureMethod, ExpiryBand, ItemKind, MovementKind, RfidTagStatus,
@@ -13,11 +14,12 @@ use uuid::Uuid;
 
 use crate::catalog_view::CatalogItemVm;
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
-    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
-    render_filter_chip, render_kpi_tile, render_modal, render_page_header, render_section_panel,
+    ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn, TextInput,
+    ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_button,
+    render_copyable_text, render_empty_state, render_feedback_banner, render_filter_chip,
+    render_kpi_tile, render_modal, render_page_header, render_section_panel,
     render_section_panel_flush, render_status_badge, render_table_columns_header,
-    render_table_scroll_wrap, render_tech_tag, render_text_field, table_min_width_px,
+    render_table_scroll_wrap, render_tech_tag, table_min_width_px,
 };
 use crate::dashboard::unit_label_es;
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
@@ -196,6 +198,7 @@ pub struct ItemDetailView {
     focus_handle: FocusHandle,
     data: Option<ItemDetailData>,
     active_modal: Option<ItemDetailModal>,
+    host_renders_modals: bool,
     focus_field: ItemDetailFocusField,
     transfer_src_loc: Option<Uuid>,
     transfer_dst_loc: Option<Uuid>,
@@ -207,8 +210,17 @@ pub struct ItemDetailView {
     intake_qty: String,
     intake_reason: String,
     quarantine_reason: String,
+    transfer_qty_input: Entity<TextInput>,
+    transfer_reason_input: Entity<TextInput>,
+    intake_batch_code_input: Entity<TextInput>,
+    intake_expires_at_input: Entity<TextInput>,
+    intake_qty_input: Entity<TextInput>,
+    intake_reason_input: Entity<TextInput>,
+    quarantine_reason_input: Entity<TextInput>,
+    pending_focus: bool,
     pending_submit: Option<PendingItemDetailSubmit>,
     feedback: Option<SharedString>,
+    on_toast: Option<ToastSink>,
     on_transfer: Option<TransferOutHandler>,
     on_batch_intake: Option<BatchIntakeHandler>,
     on_quarantine_batch: Option<QuarantineBatchHandler>,
@@ -220,10 +232,113 @@ pub struct ItemDetailView {
 impl ItemDetailView {
     #[must_use]
     pub fn new(data: Option<ItemDetailData>, cx: &mut Context<Self>) -> Self {
+        let make_input = |id: &'static str,
+                          label: &'static str,
+                          placeholder: &'static str,
+                          initial: &'static str,
+                          filter: InputFilter,
+                          max_len: Option<usize>,
+                          sync: fn(&mut ItemDetailView, &App),
+                          cx: &mut Context<Self>| {
+            let weak = cx.weak_entity();
+            cx.new(|cx| {
+                let mut inp = TextInput::new(id, placeholder, cx)
+                    .with_debug_selector(id)
+                    .with_label(label)
+                    .with_filter(filter)
+                    .with_initial_value(initial)
+                    .on_change(move |_text, _window, cx| {
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                sync(this, cx);
+                                cx.notify();
+                            });
+                        });
+                    });
+                if let Some(m) = max_len {
+                    inp = inp.with_max_len(m);
+                }
+                inp
+            })
+        };
+
+        let transfer_qty_input = make_input(
+            "transfer-field-qty",
+            "Cantidad traslado *",
+            "1",
+            "1",
+            InputFilter::Integer,
+            None,
+            |v, cx| v.transfer_qty = v.transfer_qty_input.read(cx).value().to_string(),
+            cx,
+        );
+        let transfer_reason_input = make_input(
+            "transfer-field-reason",
+            "Motivo (opcional)",
+            "Reposición estantería",
+            "",
+            InputFilter::Any,
+            None,
+            |v, cx| v.transfer_reason = v.transfer_reason_input.read(cx).value().to_string(),
+            cx,
+        );
+        let intake_batch_code_input = make_input(
+            "intake-field-batch-code",
+            "Código lote *",
+            "LOT-2026-01",
+            "",
+            InputFilter::Any,
+            None,
+            |v, cx| v.intake_batch_code = v.intake_batch_code_input.read(cx).value().to_string(),
+            cx,
+        );
+        let intake_expires_at_input = make_input(
+            "intake-field-expires-at",
+            "Caducidad (AAAA-MM-DD) *",
+            "2027-06-30",
+            "",
+            InputFilter::DateIso,
+            Some(10),
+            |v, cx| v.intake_expires_at = v.intake_expires_at_input.read(cx).value().to_string(),
+            cx,
+        );
+        let intake_qty_input = make_input(
+            "intake-field-qty",
+            "Cantidad *",
+            "1",
+            "1",
+            InputFilter::Integer,
+            None,
+            |v, cx| v.intake_qty = v.intake_qty_input.read(cx).value().to_string(),
+            cx,
+        );
+        let intake_reason_input = make_input(
+            "intake-field-reason",
+            "Motivo (opcional)",
+            "Recepción o ajuste de inventario",
+            "",
+            InputFilter::Any,
+            None,
+            |v, cx| v.intake_reason = v.intake_reason_input.read(cx).value().to_string(),
+            cx,
+        );
+        let quarantine_reason_input = make_input(
+            "batch-quarantine-reason",
+            "Motivo para cuarentena *",
+            "Ej. Envase dañado o sospecha de contaminación",
+            "",
+            InputFilter::Any,
+            None,
+            |v, cx| v.quarantine_reason = v.quarantine_reason_input.read(cx).value().to_string(),
+            cx,
+        );
+
         let mut view = Self {
             focus_handle: cx.focus_handle(),
             data: None,
             active_modal: None,
+            host_renders_modals: false,
             focus_field: ItemDetailFocusField::None,
             transfer_src_loc: None,
             transfer_dst_loc: None,
@@ -235,8 +350,17 @@ impl ItemDetailView {
             intake_qty: "1".to_string(),
             intake_reason: String::new(),
             quarantine_reason: String::new(),
+            transfer_qty_input,
+            transfer_reason_input,
+            intake_batch_code_input,
+            intake_expires_at_input,
+            intake_qty_input,
+            intake_reason_input,
+            quarantine_reason_input,
+            pending_focus: false,
             pending_submit: None,
             feedback: None,
+            on_toast: None,
             on_transfer: None,
             on_batch_intake: None,
             on_quarantine_batch: None,
@@ -245,9 +369,45 @@ impl ItemDetailView {
             on_fetch_photo: None,
         };
         if let Some(d) = data {
-            view.set_data_internal(d);
+            view.set_data_internal(d, cx);
         }
         view
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
+    }
+
+    /// Renders the currently open modal wrapped in a full-viewport overlay container for host-level mounting.
+    pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let active_modal = self.active_modal?;
+        let data = self.data.as_ref()?;
+        let p = active_palette(cx);
+        let modal_el = match active_modal {
+            ItemDetailModal::Transfer => self.render_transfer_modal(p, data, cx).into_any_element(),
+            ItemDetailModal::BatchIntake => {
+                self.render_batch_intake_modal(p, data, cx).into_any_element()
+            }
+            ItemDetailModal::Quarantine { batch_id, version } => {
+                self.render_quarantine_modal(p, batch_id, version, cx).into_any_element()
+            }
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(modal_el)
+                .into_any_element(),
+        )
     }
 
     #[must_use]
@@ -287,7 +447,7 @@ impl ItemDetailView {
     }
 
     pub fn replace_data(&mut self, data: ItemDetailData, cx: &mut Context<Self>) {
-        self.set_data_internal(data);
+        self.set_data_internal(data, cx);
         cx.notify();
     }
 
@@ -299,9 +459,13 @@ impl ItemDetailView {
         cx: &mut Context<Self>,
     ) {
         self.intake_loc = Some(location_id);
-        self.intake_qty = suggested_qty.max(1).to_string();
+        let qty = suggested_qty.max(1).to_string();
+        self.intake_qty = qty.clone();
+        self.intake_qty_input
+            .update(cx, |i, cx| i.set_value(qty, None, cx));
         self.active_modal = Some(ItemDetailModal::BatchIntake);
         self.focus_field = ItemDetailFocusField::BatchCode;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -323,6 +487,7 @@ impl ItemDetailView {
         }
         self.active_modal = Some(ItemDetailModal::Transfer);
         self.focus_field = ItemDetailFocusField::TransferQty;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -330,6 +495,7 @@ impl ItemDetailView {
     pub fn open_batch_intake_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = Some(ItemDetailModal::BatchIntake);
         self.focus_field = ItemDetailFocusField::BatchCode;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -341,33 +507,53 @@ impl ItemDetailView {
         cx: &mut Context<Self>,
     ) {
         self.quarantine_reason.clear();
+        self.quarantine_reason_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
         self.active_modal = Some(ItemDetailModal::Quarantine { batch_id, version });
         self.focus_field = ItemDetailFocusField::QuarantineReason;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
 
-    fn reset_transfer_draft(&mut self) {
+    fn reset_transfer_draft(&mut self, cx: &mut Context<Self>) {
         self.transfer_qty = "1".to_string();
         self.transfer_reason.clear();
+        self.transfer_qty_input
+            .update(cx, |i, cx| i.set_value("1", None, cx));
+        self.transfer_reason_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
     }
 
-    fn reset_batch_intake_draft(&mut self) {
+    fn reset_batch_intake_draft(&mut self, cx: &mut Context<Self>) {
         self.intake_batch_code.clear();
         self.intake_expires_at.clear();
         self.intake_qty = "1".to_string();
         self.intake_reason.clear();
+        self.intake_batch_code_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
+        self.intake_expires_at_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
+        self.intake_qty_input
+            .update(cx, |i, cx| i.set_value("1", None, cx));
+        self.intake_reason_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
         match self.active_modal {
-            Some(ItemDetailModal::Transfer) => self.reset_transfer_draft(),
-            Some(ItemDetailModal::BatchIntake) => self.reset_batch_intake_draft(),
-            Some(ItemDetailModal::Quarantine { .. }) => self.quarantine_reason.clear(),
+            Some(ItemDetailModal::Transfer) => self.reset_transfer_draft(cx),
+            Some(ItemDetailModal::BatchIntake) => self.reset_batch_intake_draft(cx),
+            Some(ItemDetailModal::Quarantine { .. }) => {
+                self.quarantine_reason.clear();
+                self.quarantine_reason_input
+                    .update(cx, |i, cx| i.set_value("", None, cx));
+            }
             None => {}
         }
         self.active_modal = None;
         self.focus_field = ItemDetailFocusField::None;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -389,10 +575,15 @@ impl ItemDetailView {
                 } => {
                     self.transfer_src_loc = src;
                     self.transfer_dst_loc = dst;
-                    self.transfer_qty = qty;
-                    self.transfer_reason = reason;
+                    self.transfer_qty = qty.clone();
+                    self.transfer_reason = reason.clone();
+                    self.transfer_qty_input
+                        .update(cx, |i, cx| i.set_value(qty, None, cx));
+                    self.transfer_reason_input
+                        .update(cx, |i, cx| i.set_value(reason, None, cx));
                     self.active_modal = Some(ItemDetailModal::Transfer);
                     self.focus_field = ItemDetailFocusField::TransferQty;
+                    self.pending_focus = true;
                 }
                 PendingItemDetailSubmit::BatchIntake {
                     loc,
@@ -402,26 +593,37 @@ impl ItemDetailView {
                     reason,
                 } => {
                     self.intake_loc = loc;
-                    self.intake_batch_code = code;
-                    self.intake_expires_at = expires_at;
-                    self.intake_qty = qty;
-                    self.intake_reason = reason;
+                    self.intake_batch_code = code.clone();
+                    self.intake_expires_at = expires_at.clone();
+                    self.intake_qty = qty.clone();
+                    self.intake_reason = reason.clone();
+                    self.intake_batch_code_input
+                        .update(cx, |i, cx| i.set_value(code, None, cx));
+                    self.intake_expires_at_input
+                        .update(cx, |i, cx| i.set_value(expires_at, None, cx));
+                    self.intake_qty_input
+                        .update(cx, |i, cx| i.set_value(qty, None, cx));
+                    self.intake_reason_input
+                        .update(cx, |i, cx| i.set_value(reason, None, cx));
                     self.active_modal = Some(ItemDetailModal::BatchIntake);
                     self.focus_field = ItemDetailFocusField::BatchCode;
+                    self.pending_focus = true;
                 }
                 PendingItemDetailSubmit::Quarantine {
                     batch_id,
                     version,
                     reason,
                 } => {
-                    self.quarantine_reason = reason;
+                    self.quarantine_reason = reason.clone();
+                    self.quarantine_reason_input
+                        .update(cx, |i, cx| i.set_value(reason, None, cx));
                     self.active_modal = Some(ItemDetailModal::Quarantine { batch_id, version });
                     self.focus_field = ItemDetailFocusField::QuarantineReason;
+                    self.pending_focus = true;
                 }
             }
         }
-        self.feedback = Some(error);
-        cx.notify();
+        self.set_feedback(Some(error), cx);
     }
 
     pub fn set_cached_photo_path(
@@ -439,7 +641,18 @@ impl ItemDetailView {
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if self.active_modal.is_none()
+            && let Some(msg) = normalized
+        {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -455,6 +668,7 @@ impl ItemDetailView {
 
     pub fn set_focus_field(&mut self, field: ItemDetailFocusField, cx: &mut Context<Self>) {
         self.focus_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
@@ -534,57 +748,72 @@ impl ItemDetailView {
     }
 
     pub fn submit_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(ref data) = self.data else {
+        let Some((item_id, can_use)) = self
+            .data
+            .as_ref()
+            .map(|d| (d.item.id, d.permissions.can_use()))
+        else {
             return false;
         };
-        if !data.permissions.can_use() {
-            self.feedback = Some("Sin permiso 'inventory_use' para registrar traslados.".into());
-            cx.notify();
+        if !can_use {
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para registrar traslados.".into()),
+                cx,
+            );
             return false;
         }
         let Some(src) = self.transfer_src_loc else {
-            self.feedback = Some("Selecciona una ubicación de origen.".into());
-            cx.notify();
+            self.set_feedback(Some("Selecciona una ubicación de origen.".into()), cx);
             return false;
         };
         let Some(dst) = self.transfer_dst_loc else {
-            self.feedback = Some("Selecciona una ubicación de destino.".into());
-            cx.notify();
+            self.set_feedback(Some("Selecciona una ubicación de destino.".into()), cx);
             return false;
         };
         if src == dst {
-            self.feedback = Some("Origen y destino deben ser ubicaciones distintas.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Origen y destino deben ser ubicaciones distintas.".into()),
+                cx,
+            );
             return false;
         }
-        let Ok(qty) = self.transfer_qty.trim().parse::<u32>() else {
-            self.feedback = Some("Cantidad a trasladar debe ser un entero positivo.".into());
-            cx.notify();
+        let qty_raw = self.transfer_qty_input.read(cx).value().to_string();
+        let reason_raw = self.transfer_reason_input.read(cx).value().to_string();
+        self.transfer_qty = qty_raw.clone();
+        self.transfer_reason = reason_raw.clone();
+        let Ok(qty) = qty_raw.trim().parse::<u32>() else {
+            self.set_feedback(
+                Some("Cantidad a trasladar debe ser un entero positivo.".into()),
+                cx,
+            );
             return false;
         };
         if qty == 0 {
-            self.feedback = Some("Cantidad a trasladar debe ser mayor que 0.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Cantidad a trasladar debe ser mayor que 0.".into()),
+                cx,
+            );
             return false;
         }
 
         let req = TransferOutRequest {
-            item_id: data.item.id,
+            item_id,
             source_location_id: src,
             target_location_id: dst,
             qty,
-            reason: non_empty(&self.transfer_reason),
+            reason: non_empty(&reason_raw),
         };
         self.pending_submit = Some(PendingItemDetailSubmit::Transfer {
             src: self.transfer_src_loc,
             dst: self.transfer_dst_loc,
-            qty: self.transfer_qty.clone(),
-            reason: self.transfer_reason.clone(),
+            qty: qty_raw,
+            reason: reason_raw,
         });
         self.feedback = None;
-        self.reset_transfer_draft();
+        self.reset_transfer_draft(cx);
         self.active_modal = None;
         self.focus_field = ItemDetailFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_transfer.clone() {
@@ -594,65 +823,89 @@ impl ItemDetailView {
     }
 
     pub fn submit_batch_intake(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(ref data) = self.data else {
+        let Some((item_id, can_use, item_kind)) = self
+            .data
+            .as_ref()
+            .map(|d| (d.item.id, d.permissions.can_use(), d.item.item_kind))
+        else {
             return false;
         };
-        if !data.permissions.can_use() {
-            self.feedback = Some("Sin permiso 'inventory_use' para ingresar lotes.".into());
-            cx.notify();
+        if !can_use {
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para ingresar lotes.".into()),
+                cx,
+            );
             return false;
         }
-        if data.item.item_kind != ItemKind::ExpirableConsumable {
-            self.feedback =
-                Some("El ingreso con lote aplica únicamente a consumibles caducables.".into());
-            cx.notify();
+        if item_kind != ItemKind::ExpirableConsumable {
+            self.set_feedback(
+                Some("El ingreso con lote aplica únicamente a consumibles caducables.".into()),
+                cx,
+            );
             return false;
         }
         let Some(location_id) = self.intake_loc else {
-            self.feedback = Some("Selecciona la ubicación de destino del lote.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Selecciona la ubicación de destino del lote.".into()),
+                cx,
+            );
             return false;
         };
-        let batch_code = self.intake_batch_code.trim().to_string();
-        let expires_at = self.intake_expires_at.trim().to_string();
+        let code_raw = self.intake_batch_code_input.read(cx).value().to_string();
+        let exp_raw = self.intake_expires_at_input.read(cx).value().to_string();
+        let qty_raw = self.intake_qty_input.read(cx).value().to_string();
+        let reason_raw = self.intake_reason_input.read(cx).value().to_string();
+        self.intake_batch_code = code_raw.clone();
+        self.intake_expires_at = exp_raw.clone();
+        self.intake_qty = qty_raw.clone();
+        self.intake_reason = reason_raw.clone();
+        let batch_code = code_raw.trim().to_string();
+        let expires_at = exp_raw.trim().to_string();
         if batch_code.is_empty() || !is_valid_iso_date(&expires_at) {
-            self.feedback = Some(
-                "Ingresa código de lote no vacío y fecha de caducidad válida (AAAA-MM-DD)."
-                    .into(),
+            self.set_feedback(
+                Some(
+                    "Ingresa código de lote no vacío y fecha de caducidad válida (AAAA-MM-DD)."
+                        .into(),
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
-        let Ok(qty) = self.intake_qty.trim().parse::<u32>() else {
-            self.feedback = Some("La cantidad del lote debe ser un entero positivo.".into());
-            cx.notify();
+        let Ok(qty) = qty_raw.trim().parse::<u32>() else {
+            self.set_feedback(
+                Some("La cantidad del lote debe ser un entero positivo.".into()),
+                cx,
+            );
             return false;
         };
         if qty == 0 {
-            self.feedback = Some("La cantidad del lote debe ser mayor que 0.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("La cantidad del lote debe ser mayor que 0.".into()),
+                cx,
+            );
             return false;
         }
 
         let req = BatchIntakeRequest {
-            item_id: data.item.id,
+            item_id,
             location_id,
             qty,
             batch_code,
             expires_at,
-            reason: non_empty(&self.intake_reason),
+            reason: non_empty(&reason_raw),
         };
         self.pending_submit = Some(PendingItemDetailSubmit::BatchIntake {
             loc: self.intake_loc,
-            code: self.intake_batch_code.clone(),
-            expires_at: self.intake_expires_at.clone(),
-            qty: self.intake_qty.clone(),
-            reason: self.intake_reason.clone(),
+            code: code_raw,
+            expires_at: exp_raw,
+            qty: qty_raw,
+            reason: reason_raw,
         });
         self.feedback = None;
-        self.reset_batch_intake_draft();
+        self.reset_batch_intake_draft(cx);
         self.active_modal = None;
         self.focus_field = ItemDetailFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_batch_intake.clone() {
@@ -668,24 +921,32 @@ impl ItemDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(ref data) = self.data else {
+        let Some((item_id, can_manage)) = self
+            .data
+            .as_ref()
+            .map(|d| (d.item.id, d.permissions.can_manage()))
+        else {
             return false;
         };
-        if !data.permissions.can_manage() {
-            self.feedback =
-                Some("Sin permiso 'inventory_manage' para poner lotes en cuarentena.".into());
-            cx.notify();
+        if !can_manage {
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para poner lotes en cuarentena.".into()),
+                cx,
+            );
             return false;
         }
-        let reason = self.quarantine_reason.trim().to_string();
+        let reason_raw = self.quarantine_reason_input.read(cx).value().to_string();
+        self.quarantine_reason = reason_raw.clone();
+        let reason = reason_raw.trim().to_string();
         if reason.is_empty() {
-            self.feedback =
-                Some("El motivo de cuarentena es obligatorio antes de confirmar.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El motivo de cuarentena es obligatorio antes de confirmar.".into()),
+                cx,
+            );
             return false;
         }
         let req = QuarantineBatchRequest {
-            item_id: data.item.id,
+            item_id,
             batch_id,
             expected_version,
             reason,
@@ -693,12 +954,15 @@ impl ItemDetailView {
         self.pending_submit = Some(PendingItemDetailSubmit::Quarantine {
             batch_id,
             version: expected_version,
-            reason: self.quarantine_reason.clone(),
+            reason: reason_raw,
         });
         self.feedback = None;
         self.quarantine_reason.clear();
+        self.quarantine_reason_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
         self.active_modal = None;
         self.focus_field = ItemDetailFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_quarantine_batch.clone() {
@@ -718,9 +982,10 @@ impl ItemDetailView {
             return false;
         };
         if !data.permissions.can_manage() {
-            self.feedback =
-                Some("Sin permiso 'inventory_manage' para liberar lotes de cuarentena.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para liberar lotes de cuarentena.".into()),
+                cx,
+            );
             return false;
         }
         let req = ReleaseBatchRequest {
@@ -736,16 +1001,19 @@ impl ItemDetailView {
         true
     }
 
-    fn set_data_internal(&mut self, data: ItemDetailData) {
+    fn set_data_internal(&mut self, data: ItemDetailData, cx: &mut Context<Self>) {
         let item_changed = self.data.as_ref().map(|d| d.item.id) != Some(data.item.id);
         if item_changed {
             self.active_modal = None;
             self.focus_field = ItemDetailFocusField::None;
+            self.pending_focus = false;
             self.feedback = None;
             self.pending_submit = None;
-            self.reset_transfer_draft();
-            self.reset_batch_intake_draft();
+            self.reset_transfer_draft(cx);
+            self.reset_batch_intake_draft(cx);
             self.quarantine_reason.clear();
+            self.quarantine_reason_input
+                .update(cx, |i, cx| i.set_value("", None, cx));
             self.transfer_src_loc = None;
             self.transfer_dst_loc = None;
             self.intake_loc = None;
@@ -784,16 +1052,36 @@ impl ItemDetailView {
         self.data = Some(data);
     }
 
-    fn active_field_mut(&mut self) -> Option<&mut String> {
-        match self.focus_field {
-            ItemDetailFocusField::None => None,
-            ItemDetailFocusField::TransferQty => Some(&mut self.transfer_qty),
-            ItemDetailFocusField::TransferReason => Some(&mut self.transfer_reason),
-            ItemDetailFocusField::BatchCode => Some(&mut self.intake_batch_code),
-            ItemDetailFocusField::BatchExpiresAt => Some(&mut self.intake_expires_at),
-            ItemDetailFocusField::BatchQty => Some(&mut self.intake_qty),
-            ItemDetailFocusField::BatchReason => Some(&mut self.intake_reason),
-            ItemDetailFocusField::QuarantineReason => Some(&mut self.quarantine_reason),
+    fn focus_handle_for_field(&self, field: ItemDetailFocusField, cx: &App) -> FocusHandle {
+        match field {
+            ItemDetailFocusField::TransferQty => self.transfer_qty_input.focus_handle(cx),
+            ItemDetailFocusField::TransferReason => self.transfer_reason_input.focus_handle(cx),
+            ItemDetailFocusField::BatchCode => self.intake_batch_code_input.focus_handle(cx),
+            ItemDetailFocusField::BatchExpiresAt => self.intake_expires_at_input.focus_handle(cx),
+            ItemDetailFocusField::BatchQty => self.intake_qty_input.focus_handle(cx),
+            ItemDetailFocusField::BatchReason => self.intake_reason_input.focus_handle(cx),
+            ItemDetailFocusField::QuarantineReason => self.quarantine_reason_input.focus_handle(cx),
+            ItemDetailFocusField::None => self.focus_handle.clone(),
+        }
+    }
+
+    fn focused_field_from_window(&self, window: &Window, cx: &App) -> ItemDetailFocusField {
+        if self.transfer_qty_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::TransferQty
+        } else if self.transfer_reason_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::TransferReason
+        } else if self.intake_batch_code_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::BatchCode
+        } else if self.intake_expires_at_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::BatchExpiresAt
+        } else if self.intake_qty_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::BatchQty
+        } else if self.intake_reason_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::BatchReason
+        } else if self.quarantine_reason_input.read(cx).is_focused(window) {
+            ItemDetailFocusField::QuarantineReason
+        } else {
+            self.focus_field
         }
     }
 
@@ -808,16 +1096,19 @@ impl ItemDetailView {
                 self.close_modal(cx);
             } else {
                 self.focus_field = ItemDetailFocusField::None;
+                self.pending_focus = true;
                 cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("tab")
             && let Some(modal) = self.active_modal
         {
             let rev = event.keystroke.modifiers.shift;
+            let current = self.focused_field_from_window(window, cx);
             self.focus_field = match modal {
-                ItemDetailModal::Transfer => match self.focus_field {
+                ItemDetailModal::Transfer => match current {
                     ItemDetailFocusField::TransferQty => ItemDetailFocusField::TransferReason,
                     ItemDetailFocusField::TransferReason => ItemDetailFocusField::TransferQty,
                     _ => ItemDetailFocusField::TransferQty,
@@ -829,7 +1120,7 @@ impl ItemDetailView {
                         ItemDetailFocusField::BatchQty,
                         ItemDetailFocusField::BatchReason,
                     ];
-                    let pos = order.iter().position(|f| *f == self.focus_field);
+                    let pos = order.iter().position(|f| *f == current);
                     match pos {
                         Some(i) => {
                             let next = if rev {
@@ -844,104 +1135,28 @@ impl ItemDetailView {
                 }
                 ItemDetailModal::Quarantine { .. } => ItemDetailFocusField::QuarantineReason,
             };
+            let fh = self.focus_handle_for_field(self.focus_field, cx);
+            window.focus(&fh, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        if self.focus_field == ItemDetailFocusField::None {
-            return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if let Some(buf) = self.active_field_mut()
-                && buf.pop().is_some()
-            {
-                cx.notify();
-            }
-            return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("enter") {
-            match self.focus_field {
-                ItemDetailFocusField::TransferQty | ItemDetailFocusField::TransferReason => {
+        if event.keystroke.key.eq_ignore_ascii_case("enter")
+            && let Some(modal) = self.active_modal
+        {
+            match modal {
+                ItemDetailModal::Transfer => {
                     self.submit_transfer(window, cx);
                 }
-                ItemDetailFocusField::BatchCode
-                | ItemDetailFocusField::BatchExpiresAt
-                | ItemDetailFocusField::BatchQty
-                | ItemDetailFocusField::BatchReason => {
+                ItemDetailModal::BatchIntake => {
                     self.submit_batch_intake(window, cx);
                 }
-                ItemDetailFocusField::QuarantineReason => {
-                    if let Some(ItemDetailModal::Quarantine { batch_id, version }) =
-                        self.active_modal
-                    {
-                        self.trigger_quarantine(batch_id, version, window, cx);
-                    }
+                ItemDetailModal::Quarantine { batch_id, version } => {
+                    self.trigger_quarantine(batch_id, version, window, cx);
                 }
-                ItemDetailFocusField::None => {}
             }
-            return;
+            cx.stop_propagation();
         }
-        let field = self.focus_field;
-        let char_allowed = |c: char| -> bool {
-            match field {
-                ItemDetailFocusField::TransferQty | ItemDetailFocusField::BatchQty => {
-                    c.is_ascii_digit()
-                }
-                ItemDetailFocusField::BatchExpiresAt => c.is_ascii_digit() || c == '-',
-                _ => true,
-            }
-        };
-        if is_paste_shortcut(event) {
-            if let Some(pasted) = read_clipboard_sanitized(cx, char_allowed)
-                && let Some(buf) = self.active_field_mut()
-            {
-                buf.push_str(&pasted);
-                cx.notify();
-            }
-            return;
-        }
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| !c.is_control() && char_allowed(c))
-            && let Some(buf) = self.active_field_mut()
-        {
-            buf.push_str(text);
-            cx.notify();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_input(
-        &self,
-        p: WarehousePalette,
-        id: &'static str,
-        label: &'static str,
-        value: &str,
-        placeholder: &'static str,
-        target: ItemDetailFocusField,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.focus_field == target;
-        render_text_field(
-            p,
-            id,
-            Some(id.to_string()),
-            label,
-            value,
-            placeholder,
-            active,
-            None,
-            cx.listener(move |this, _, window, cx| {
-                this.set_focus_field(target, cx);
-                this.focus_handle.focus(window, cx);
-            }),
-        )
     }
 
     fn render_overview_panel(
@@ -978,12 +1193,37 @@ impl ItemDetailView {
             .child(spec_cell(
                 p,
                 "SKU",
-                render_tech_tag(p, data.item.sku.as_deref().unwrap_or("Sin SKU")).into_any_element(),
+                match data.item.sku.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(sku) => render_copyable_text(
+                        p,
+                        "detail-sku",
+                        sku.to_string(),
+                        cx.listener(|this, val: &str, _, cx| {
+                            this.set_feedback(Some(format!("SKU copiado: {val}").into()), cx);
+                        }),
+                    )
+                    .into_any_element(),
+                    None => render_tech_tag(p, "Sin SKU").into_any_element(),
+                },
             ))
             .child(spec_cell(
                 p,
                 "CÓDIGO BARRAS",
-                spec_text(p, data.item.barcode.as_deref().unwrap_or("—")).into_any_element(),
+                match data.item.barcode.as_deref().filter(|s| !s.trim().is_empty()) {
+                    Some(barcode) => render_copyable_text(
+                        p,
+                        "detail-barcode",
+                        barcode.to_string(),
+                        cx.listener(|this, val: &str, _, cx| {
+                            this.set_feedback(
+                                Some(format!("Código de barras copiado: {val}").into()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element(),
+                    None => spec_text(p, "—").into_any_element(),
+                },
             ))
             .child(spec_cell(
                 p,
@@ -1017,11 +1257,27 @@ impl ItemDetailView {
                     spec_text(p, date).into_any_element(),
                 ));
             }
-            if let Some(notes) = data.item.maintenance_notes.as_deref() {
+            if let Some(notes) = data
+                .item
+                .maintenance_notes
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
                 specs_grid = specs_grid.child(spec_cell(
                     p,
                     "NOTAS MANTENIMIENTO",
-                    spec_text(p, notes).into_any_element(),
+                    render_copyable_text(
+                        p,
+                        "detail-maintenance-notes",
+                        notes.to_string(),
+                        cx.listener(|this, _, _, cx| {
+                            this.set_feedback(
+                                Some("Notas de mantenimiento copiadas.".into()),
+                                cx,
+                            );
+                        }),
+                    )
+                    .into_any_element(),
                 ));
             }
         }
@@ -1189,24 +1445,13 @@ impl ItemDetailView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().w(px(160.0)).child(self.render_input(
-                        p,
-                        "transfer-field-qty",
-                        "Cantidad traslado *",
-                        &self.transfer_qty,
-                        "1",
-                        ItemDetailFocusField::TransferQty,
-                        cx,
-                    )))
-                    .child(div().flex_1().min_w(px(220.0)).child(self.render_input(
-                        p,
-                        "transfer-field-reason",
-                        "Motivo (opcional)",
-                        &self.transfer_reason,
-                        "Reposición estantería",
-                        ItemDetailFocusField::TransferReason,
-                        cx,
-                    ))),
+                    .child(div().w(px(160.0)).child(self.transfer_qty_input.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .child(self.transfer_reason_input.clone()),
+                    ),
             )
             .into_any_element();
 
@@ -1292,43 +1537,20 @@ impl ItemDetailView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(180.0)).child(self.render_input(
-                        p,
-                        "intake-field-batch-code",
-                        "Código lote *",
-                        &self.intake_batch_code,
-                        "LOT-2026-01",
-                        ItemDetailFocusField::BatchCode,
-                        cx,
-                    )))
-                    .child(div().w(px(210.0)).child(self.render_input(
-                        p,
-                        "intake-field-expires-at",
-                        "Caducidad (AAAA-MM-DD) *",
-                        &self.intake_expires_at,
-                        "2027-06-30",
-                        ItemDetailFocusField::BatchExpiresAt,
-                        cx,
-                    )))
-                    .child(div().w(px(130.0)).child(self.render_input(
-                        p,
-                        "intake-field-qty",
-                        "Cantidad *",
-                        &self.intake_qty,
-                        "1",
-                        ItemDetailFocusField::BatchQty,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .child(self.intake_batch_code_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(210.0))
+                            .child(self.intake_expires_at_input.clone()),
+                    )
+                    .child(div().w(px(130.0)).child(self.intake_qty_input.clone())),
             )
-            .child(self.render_input(
-                p,
-                "intake-field-reason",
-                "Motivo (opcional)",
-                &self.intake_reason,
-                "Recepción o ajuste de inventario",
-                ItemDetailFocusField::BatchReason,
-                cx,
-            ))
+            .child(self.intake_reason_input.clone())
             .into_any_element();
 
         let footer = div()
@@ -1392,15 +1614,7 @@ impl ItemDetailView {
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
-            .child(self.render_input(
-                p,
-                "batch-quarantine-reason",
-                "Motivo para cuarentena *",
-                &self.quarantine_reason,
-                "Ej. Envase dañado o sospecha de contaminación",
-                ItemDetailFocusField::QuarantineReason,
-                cx,
-            ))
+            .child(self.quarantine_reason_input.clone())
             .into_any_element();
 
         let footer = div()
@@ -1458,7 +1672,16 @@ impl Focusable for ItemDetailView {
 }
 
 impl Render for ItemDetailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = if self.active_modal.is_some() {
+                self.focus_handle_for_field(self.focus_field, cx)
+            } else {
+                self.focus_handle.clone()
+            };
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let Some(data) = self.data.as_ref() else {
             return div()
@@ -1990,19 +2213,23 @@ impl Render for ItemDetailView {
             .into_any_element()
         });
 
-        let modal = match self.active_modal {
-            Some(ItemDetailModal::Transfer) => {
-                Some(self.render_transfer_modal(p, data, cx).into_any_element())
+        let modal = if self.host_renders_modals {
+            None
+        } else {
+            match self.active_modal {
+                Some(ItemDetailModal::Transfer) => {
+                    Some(self.render_transfer_modal(p, data, cx).into_any_element())
+                }
+                Some(ItemDetailModal::BatchIntake) => Some(
+                    self.render_batch_intake_modal(p, data, cx)
+                        .into_any_element(),
+                ),
+                Some(ItemDetailModal::Quarantine { batch_id, version }) => Some(
+                    self.render_quarantine_modal(p, batch_id, version, cx)
+                        .into_any_element(),
+                ),
+                None => None,
             }
-            Some(ItemDetailModal::BatchIntake) => Some(
-                self.render_batch_intake_modal(p, data, cx)
-                    .into_any_element(),
-            ),
-            Some(ItemDetailModal::Quarantine { batch_id, version }) => Some(
-                self.render_quarantine_modal(p, batch_id, version, cx)
-                    .into_any_element(),
-            ),
-            None => None,
         };
 
         div()
@@ -2030,7 +2257,7 @@ impl Render for ItemDetailView {
                         Some(header_actions.into_any_element()),
                     ))
                     .child(kpi_strip)
-                    .when(self.active_modal.is_none(), |el| {
+                    .when(self.active_modal.is_none() && self.on_toast.is_none(), |el| {
                         el.when_some(self.feedback.clone(), |el2, msg| {
                             el2.child(render_feedback_banner(p, None, msg))
                         })

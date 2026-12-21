@@ -30,6 +30,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0004_movements_view_op_index",
         sql: include_str!("migrations/0004_movements_view_op_index.sql"),
     },
+    Migration {
+        version: 5,
+        name: "0005_categories_locations_incidents",
+        sql: include_str!("migrations/0005_categories_locations_incidents.sql"),
+    },
 ];
 
 /// Applies pending SQLite migrations idempotently inside a single `BEGIN IMMEDIATE` transaction
@@ -110,13 +115,14 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_count, 4);
+        assert_eq!(version_count, 5);
 
         let expected_tables = [
             "schema_migrations",
             "local_meta",
             "workspace_context_view",
             "locations_view",
+            "categories_view",
             "suppliers_view",
             "items_view",
             "item_uoms_view",
@@ -331,7 +337,7 @@ mod tests {
         drop(conn);
 
         let mut storage = Storage::open(&temp.0).unwrap();
-        assert_eq!(storage.schema_version().unwrap(), 4);
+        assert_eq!(storage.schema_version().unwrap(), MIGRATIONS.len() as i64);
         apply_migrations(&mut storage.conn).unwrap();
 
         let index_sql: String = storage
@@ -353,5 +359,73 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM movements_view", [], |row| row.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn migration_0005_adds_categories_level_position_and_resolution_note() {
+        let storage = Storage::open_in_memory().unwrap();
+        let conn = &storage.conn;
+        let ws = Uuid::now_v7().to_string();
+
+        // Expanded location_type CHECK accepts 'level' and 'position', still rejects invalid values.
+        for (idx, loc_type) in ["level", "position"].iter().enumerate() {
+            conn.execute(
+                "INSERT INTO locations_view (
+                    id, workspace_id, name, code, location_type, location_role,
+                    qr_token, status, version, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, 'reserve', ?6, 'active', 1, '2026-12-21T00:00:00.000000Z')",
+                params![
+                    Uuid::now_v7().to_string(),
+                    ws,
+                    format!("Ubicación {loc_type}"),
+                    format!("LOC-{idx}"),
+                    loc_type,
+                    format!("qr-{idx}"),
+                ],
+            )
+            .unwrap();
+        }
+        let invalid_loc = conn.execute(
+            "INSERT INTO locations_view (
+                id, workspace_id, name, code, location_type, location_role,
+                qr_token, status, version, updated_at
+            ) VALUES (?1, ?2, 'Inválida', 'LOC-BAD', 'drawer', 'reserve', 'qr-bad', 'active', 1, '2026-12-21T00:00:00.000000Z')",
+            params![Uuid::now_v7().to_string(), ws],
+        );
+        assert!(invalid_loc.is_err());
+
+        // categories_view enforces case-insensitive uniqueness per workspace.
+        conn.execute(
+            "INSERT INTO categories_view (
+                id, workspace_id, name, status, version, created_at, updated_at
+            ) VALUES (?1, ?2, 'Guantes', 'active', 1, '2026-12-21T00:00:00.000000Z', '2026-12-21T00:00:00.000000Z')",
+            params![Uuid::now_v7().to_string(), ws],
+        )
+        .unwrap();
+        let dup_cat = conn.execute(
+            "INSERT INTO categories_view (
+                id, workspace_id, name, status, version, created_at, updated_at
+            ) VALUES (?1, ?2, '  guantes  ', 'active', 1, '2026-12-21T00:00:00.000000Z', '2026-12-21T00:00:00.000000Z')",
+            params![Uuid::now_v7().to_string(), ws],
+        );
+        assert!(dup_cat.is_err());
+
+        // incidents_view accepts and preserves resolution_note.
+        let inc_id = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO incidents_view (
+                id, workspace_id, incident_type, status, resolution_note, created_at
+            ) VALUES (?1, ?2, 'damaged', 'resolved', 'Reemplazado por proveedor', '2026-12-21T00:00:00.000000Z')",
+            params![inc_id, ws],
+        )
+        .unwrap();
+        let note: Option<String> = conn
+            .query_row(
+                "SELECT resolution_note FROM incidents_view WHERE id = ?1",
+                params![inc_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(note.as_deref(), Some("Reemplazado por proveedor"));
     }
 }

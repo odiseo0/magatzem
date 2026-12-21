@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClipboardItem, Context, ElementId, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
     PermissionGrant, RfidTagStatus, RfidTagType, RfidTargetType, WorkspacePermissions,
@@ -14,12 +14,12 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn,
-    is_paste_shortcut, read_clipboard_sanitized, render_banner, render_button, render_empty_state,
-    render_feedback_banner, render_filter_chip, render_page_header, render_section_panel,
-    render_segmented_tab, render_status_badge, render_table_columns_header,
-    render_table_scroll_wrap, render_table_shell, render_tech_tag, render_text_field,
-    table_min_width_px,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, TextInput,
+    ToastSink, ToastTone, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_banner, render_button, render_copyable_text, render_empty_state, render_feedback_banner,
+    render_filter_chip, render_page_header, render_section_panel, render_segmented_tab,
+    render_status_badge, render_table_columns_header, render_table_scroll_wrap, render_table_shell,
+    render_tech_tag, table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -179,11 +179,13 @@ pub struct WorkspaceAdminView {
     focused_field: AdminFocusField,
     feedback: Option<SharedString>,
     token_name_text: String,
+    token_name_input: Entity<TextInput>,
     token_scopes: Vec<String>,
     created_token: Option<CreatedIntegrationTokenVm>,
     editing_tag_id: Option<Uuid>,
     editing_tag_version: Option<i64>,
     rfid_epc_text: String,
+    rfid_epc_input: Entity<TextInput>,
     rfid_tid_text: String,
     rfid_tag_type: RfidTagType,
     rfid_target_type: RfidTargetType,
@@ -191,7 +193,10 @@ pub struct WorkspaceAdminView {
     rfid_location_idx: usize,
     rfid_status: RfidTagStatus,
     rfid_lookup_text: String,
+    rfid_lookup_input: Entity<TextInput>,
+    pending_focus: bool,
     on_load_members: Option<LoadAdminOnlineHandler>,
+    on_toast: Option<ToastSink>,
     on_update_member_perms: Option<UpdateMemberPermsHandler>,
     on_load_tokens: Option<LoadAdminOnlineHandler>,
     on_create_token: Option<CreateTokenHandler>,
@@ -202,6 +207,66 @@ pub struct WorkspaceAdminView {
 
 impl WorkspaceAdminView {
     pub fn new(data: WorkspaceAdminData, cx: &mut Context<Self>) -> Self {
+        let weak_tok = cx.weak_entity();
+        let token_name_input = cx.new(|cx| {
+            TextInput::new("admin-token-name-input", "Ej. Arco UHF Muelle", cx)
+                .with_debug_selector("admin-token-name-input")
+                .with_label("Nombre del token")
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_tok.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.token_name_text =
+                                this.token_name_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
+        let weak_epc = cx.weak_entity();
+        let rfid_epc_input = cx.new(|cx| {
+            TextInput::new("admin-rfid-epc-input", "EPC (ej. E280117000000201)", cx)
+                .with_debug_selector("admin-rfid-epc-input")
+                .with_label("Código EPC")
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_epc.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.rfid_epc_text =
+                                this.rfid_epc_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
+        let weak_lookup = cx.weak_entity();
+        let weak_lookup_submit = cx.weak_entity();
+        let rfid_lookup_input = cx.new(|cx| {
+            TextInput::new("admin-epc-lookup-input", "Ej. E280117000000201", cx)
+                .with_debug_selector("admin-epc-lookup-input")
+                .with_label("Consultar EPC en servidor")
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_lookup.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.rfid_lookup_text =
+                                this.rfid_lookup_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+                .on_submit(move |_text, window, cx| {
+                    let weak = weak_lookup_submit.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.trigger_lookup_epc(None, window, cx);
+                        });
+                    });
+                })
+        });
+
         Self {
             focus_handle: cx.focus_handle(),
             data,
@@ -209,11 +274,13 @@ impl WorkspaceAdminView {
             focused_field: AdminFocusField::None,
             feedback: None,
             token_name_text: String::new(),
+            token_name_input,
             token_scopes: vec!["rfid:ingest".to_string()],
             created_token: None,
             editing_tag_id: None,
             editing_tag_version: None,
             rfid_epc_text: String::new(),
+            rfid_epc_input,
             rfid_tid_text: String::new(),
             rfid_tag_type: RfidTagType::Uhf,
             rfid_target_type: RfidTargetType::ItemUnit,
@@ -221,7 +288,10 @@ impl WorkspaceAdminView {
             rfid_location_idx: 0,
             rfid_status: RfidTagStatus::Active,
             rfid_lookup_text: String::new(),
+            rfid_lookup_input,
+            pending_focus: false,
             on_load_members: None,
+            on_toast: None,
             on_update_member_perms: None,
             on_load_tokens: None,
             on_create_token: None,
@@ -229,6 +299,12 @@ impl WorkspaceAdminView {
             on_save_rfid_tag: None,
             on_lookup_epc: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
     }
 
     #[must_use]
@@ -300,11 +376,14 @@ impl WorkspaceAdminView {
         }
         self.active_tab = tab;
         self.focused_field = AdminFocusField::None;
+        self.pending_focus = true;
+        self.data.online_error = None;
         cx.notify();
     }
 
     pub fn focus_field(&mut self, field: AdminFocusField, cx: &mut Context<Self>) {
         self.focused_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
@@ -333,6 +412,7 @@ impl WorkspaceAdminView {
             self.data.members.clear();
             self.data.tokens.clear();
             self.created_token = None;
+            self.data.online_error = None;
         }
         cx.notify();
     }
@@ -365,6 +445,8 @@ impl WorkspaceAdminView {
         }
         self.created_token = Some(token);
         self.token_name_text.clear();
+        self.token_name_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
         self.data.online_error = None;
         cx.notify();
     }
@@ -377,16 +459,29 @@ impl WorkspaceAdminView {
     pub fn copy_created_token(&mut self, cx: &mut Context<Self>) {
         if let Some(tok) = &self.created_token {
             cx.write_to_clipboard(ClipboardItem::new_string(tok.token.clone()));
-            self.feedback = Some(
-                "Token copiado al portapapeles. Guárdalo ahora: no volverá a mostrarse."
-                    .into(),
+            self.set_feedback(
+                Some(
+                    "Token copiado al portapapeles. Guárdalo ahora: no volverá a mostrarse."
+                        .into(),
+                ),
+                cx,
             );
-            cx.notify();
         }
     }
 
     pub fn set_online_error(&mut self, msg: Option<String>, cx: &mut Context<Self>) {
-        self.data.online_error = msg;
+        let normalized = msg.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.data.online_error = normalized.clone();
+        if let Some(err) = normalized {
+            emit_toast_deferred(self.on_toast.as_ref(), ToastTone::Error, &err, cx);
+        }
         cx.notify();
     }
 
@@ -400,7 +495,16 @@ impl WorkspaceAdminView {
     }
 
     pub fn set_feedback(&mut self, feedback: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = feedback;
+        let normalized = normalize_feedback_message(feedback);
+        self.feedback = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -410,7 +514,9 @@ impl WorkspaceAdminView {
         scopes: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.token_name_text = name;
+        self.token_name_text = name.clone();
+        self.token_name_input
+            .update(cx, |i, cx| i.set_value(name, None, cx));
         self.token_scopes = scopes;
         cx.notify();
     }
@@ -423,7 +529,9 @@ impl WorkspaceAdminView {
         target_type: RfidTargetType,
         cx: &mut Context<Self>,
     ) {
-        self.rfid_epc_text = epc;
+        self.rfid_epc_text = epc.clone();
+        self.rfid_epc_input
+            .update(cx, |i, cx| i.set_value(epc, None, cx));
         self.rfid_tid_text = tid.unwrap_or_default();
         self.rfid_tag_type = tag_type;
         self.rfid_target_type = target_type;
@@ -436,7 +544,9 @@ impl WorkspaceAdminView {
         };
         self.editing_tag_id = Some(tag.id);
         self.editing_tag_version = Some(tag.version);
-        self.rfid_epc_text = tag.epc;
+        self.rfid_epc_text = tag.epc.clone();
+        self.rfid_epc_input
+            .update(cx, |i, cx| i.set_value(tag.epc, None, cx));
         self.rfid_tid_text = tag.tid.unwrap_or_default();
         self.rfid_tag_type = tag.tag_type;
         self.rfid_target_type = tag.target_type;
@@ -458,6 +568,8 @@ impl WorkspaceAdminView {
         self.editing_tag_id = None;
         self.editing_tag_version = None;
         self.rfid_epc_text.clear();
+        self.rfid_epc_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
         self.rfid_tid_text.clear();
         self.rfid_status = RfidTagStatus::Active;
         cx.notify();
@@ -505,15 +617,15 @@ impl WorkspaceAdminView {
         if !self.require_owner_online("crear tokens de integración", cx) {
             return;
         }
-        let name = self.token_name_text.trim().to_string();
+        let name_raw = self.token_name_input.read(cx).value().to_string();
+        self.token_name_text = name_raw.clone();
+        let name = name_raw.trim().to_string();
         if name.is_empty() {
-            self.feedback = Some("Ingresa un nombre para el token de integración.".into());
-            cx.notify();
+            self.set_feedback(Some("Ingresa un nombre para el token de integración.".into()), cx);
             return;
         }
         if self.token_scopes.is_empty() {
-            self.feedback = Some("Selecciona al menos un scope para el token.".into());
-            cx.notify();
+            self.set_feedback(Some("Selecciona al menos un scope para el token.".into()), cx);
             return;
         }
         if let Some(cb) = &self.on_create_token {
@@ -544,15 +656,17 @@ impl WorkspaceAdminView {
 
     pub fn trigger_save_rfid_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.data.permissions.can_manage() {
-            self.feedback =
-                Some("Requiere permiso inventory_manage para registrar o editar RFID.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Requiere permiso inventory_manage para registrar o editar RFID.".into()),
+                cx,
+            );
             return;
         }
-        let epc = self.rfid_epc_text.trim().to_string();
+        let epc_raw = self.rfid_epc_input.read(cx).value().to_string();
+        self.rfid_epc_text = epc_raw.clone();
+        let epc = epc_raw.trim().to_string();
         if epc.is_empty() {
-            self.feedback = Some("Ingresa el código EPC de la etiqueta RFID.".into());
-            cx.notify();
+            self.set_feedback(Some("Ingresa el código EPC de la etiqueta RFID.".into()), cx);
             return;
         }
         let tid = {
@@ -603,15 +717,22 @@ impl WorkspaceAdminView {
         cx: &mut Context<Self>,
     ) {
         if !self.data.is_online {
-            self.feedback =
-                Some("Sin conexión: la búsqueda por EPC en el servidor es solo online.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin conexión: la búsqueda por EPC en el servidor es solo online.".into()),
+                cx,
+            );
             return;
         }
-        let epc = epc_override.unwrap_or_else(|| self.rfid_lookup_text.trim().to_string());
+        let epc = epc_override.unwrap_or_else(|| {
+            let raw = self.rfid_lookup_input.read(cx).value().to_string();
+            self.rfid_lookup_text = raw.clone();
+            raw.trim().to_string()
+        });
         if epc.is_empty() {
-            self.feedback = Some("Ingresa un código EPC para buscar en el servidor.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Ingresa un código EPC para buscar en el servidor.".into()),
+                cx,
+            );
             return;
         }
         if let Some(cb) = &self.on_lookup_epc {
@@ -626,21 +747,19 @@ impl WorkspaceAdminView {
 
     fn require_owner_online(&mut self, action_es: &str, cx: &mut Context<Self>) -> bool {
         if !self.is_owner() {
-            self.feedback = Some(
-                format!(
-                    "Solo el propietario (Owner) del almacén puede {action_es}."
-                )
-                .into(),
+            self.set_feedback(
+                Some(
+                    format!("Solo el propietario (Owner) del almacén puede {action_es}.").into(),
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
         if !self.data.is_online {
-            self.feedback = Some(
-                format!("Sin conexión: se requiere red para {action_es}.")
-                    .into(),
+            self.set_feedback(
+                Some(format!("Sin conexión: se requiere red para {action_es}.").into()),
+                cx,
             );
-            cx.notify();
             return false;
         }
         true
@@ -661,69 +780,19 @@ impl WorkspaceAdminView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focused_field == AdminFocusField::None {
-            return;
-        }
-        if event.keystroke.key == "escape" {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.focused_field = AdminFocusField::None;
+            self.pending_focus = true;
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        if event.keystroke.key == "backspace" {
-            match self.focused_field {
-                AdminFocusField::TokenName => {
-                    self.token_name_text.pop();
-                }
-                AdminFocusField::RfidEpc => {
-                    self.rfid_epc_text.pop();
-                }
-                AdminFocusField::RfidTid => {
-                    self.rfid_tid_text.pop();
-                }
-                AdminFocusField::RfidLookupEpc => {
-                    self.rfid_lookup_text.pop();
-                }
-                AdminFocusField::None => {}
-            }
-            cx.notify();
-            return;
-        }
-        if event.keystroke.key == "enter" && self.focused_field == AdminFocusField::RfidLookupEpc {
+        if event.keystroke.key.eq_ignore_ascii_case("enter")
+            && (self.rfid_lookup_input.read(cx).is_focused(window)
+                || self.focused_field == AdminFocusField::RfidLookupEpc)
+        {
             self.trigger_lookup_epc(None, window, cx);
-            return;
-        }
-        if is_paste_shortcut(event) {
-            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
-                match self.focused_field {
-                    AdminFocusField::TokenName => self.token_name_text.push_str(&pasted),
-                    AdminFocusField::RfidEpc => self.rfid_epc_text.push_str(&pasted),
-                    AdminFocusField::RfidTid => self.rfid_tid_text.push_str(&pasted),
-                    AdminFocusField::RfidLookupEpc => self.rfid_lookup_text.push_str(&pasted),
-                    AdminFocusField::None => {}
-                }
-                cx.notify();
-            }
-            return;
-        }
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-        if let Some(ch) = event.keystroke.key_char.as_deref()
-            && !ch.is_empty()
-            && ch.chars().all(|c| !c.is_control())
-        {
-            match self.focused_field {
-                AdminFocusField::TokenName => self.token_name_text.push_str(ch),
-                AdminFocusField::RfidEpc => self.rfid_epc_text.push_str(ch),
-                AdminFocusField::RfidTid => self.rfid_tid_text.push_str(ch),
-                AdminFocusField::RfidLookupEpc => self.rfid_lookup_text.push_str(ch),
-                AdminFocusField::None => {}
-            }
-            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -766,7 +835,17 @@ impl Focusable for WorkspaceAdminView {
 }
 
 impl Render for WorkspaceAdminView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = match self.focused_field {
+                AdminFocusField::TokenName => self.token_name_input.focus_handle(cx),
+                AdminFocusField::RfidEpc => self.rfid_epc_input.focus_handle(cx),
+                AdminFocusField::RfidLookupEpc => self.rfid_lookup_input.focus_handle(cx),
+                AdminFocusField::RfidTid | AdminFocusField::None => self.focus_handle.clone(),
+            };
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let is_owner = self.is_owner();
         let is_online = self.data.is_online;
@@ -1108,23 +1187,7 @@ impl Render for WorkspaceAdminView {
                                         div()
                                             .flex_1()
                                             .min_w(px(220.0))
-                                            .child(render_text_field(
-                                                p,
-                                                "admin-token-name-input",
-                                                None,
-                                                "Nombre del token",
-                                                &self.token_name_text,
-                                                "Ej. Arco UHF Muelle",
-                                                self.focused_field == AdminFocusField::TokenName,
-                                                None,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.focus_field(
-                                                        AdminFocusField::TokenName,
-                                                        cx,
-                                                    );
-                                                    this.focus_handle.focus(window, cx);
-                                                }),
-                                            )),
+                                            .child(self.token_name_input.clone()),
                                     )
                                     .child(render_button(
                                         p,
@@ -1324,23 +1387,7 @@ impl Render for WorkspaceAdminView {
                                     div()
                                         .flex_1()
                                         .min_w(px(220.0))
-                                        .child(render_text_field(
-                                            p,
-                                            "admin-epc-lookup-input",
-                                            None,
-                                            "Consultar EPC en servidor",
-                                            &self.rfid_lookup_text,
-                                            "Ej. E280117000000201",
-                                            self.focused_field == AdminFocusField::RfidLookupEpc,
-                                            None,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.focus_field(
-                                                    AdminFocusField::RfidLookupEpc,
-                                                    cx,
-                                                );
-                                                this.focus_handle.focus(window, cx);
-                                            }),
-                                        )),
+                                        .child(self.rfid_lookup_input.clone()),
                                 )
                                 .child(render_button(
                                     p,
@@ -1410,20 +1457,7 @@ impl Render for WorkspaceAdminView {
                                 div()
                                     .flex_1()
                                     .min_w(px(220.0))
-                                    .child(render_text_field(
-                                        p,
-                                        "admin-rfid-epc-input",
-                                        Some("admin-rfid-epc-input".to_string()),
-                                        "Código EPC",
-                                        &self.rfid_epc_text,
-                                        "EPC (ej. E280117000000201)",
-                                        self.focused_field == AdminFocusField::RfidEpc,
-                                        None,
-                                        cx.listener(|this, _, window, cx| {
-                                            this.focus_field(AdminFocusField::RfidEpc, cx);
-                                            this.focus_handle.focus(window, cx);
-                                        }),
-                                    )),
+                                    .child(self.rfid_epc_input.clone()),
                             )
                             .when(self.editing_tag_id.is_some(), |form| {
                                 form.child(render_button(
@@ -1515,7 +1549,19 @@ impl Render for WorkspaceAdminView {
                                             .flex_1()
                                             .min_w(px(200.0))
                                             .overflow_hidden()
-                                            .child(render_tech_tag(p, tag.epc.clone())),
+                                            .child(render_copyable_text(
+                                                p,
+                                                ElementId::Name(
+                                                    format!("admin-rfid-epc-{idx}").into(),
+                                                ),
+                                                tag.epc.clone(),
+                                                cx.listener(|this, val: &str, _, cx| {
+                                                    this.set_feedback(
+                                                        Some(format!("EPC copiado: {val}").into()),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -1615,23 +1661,25 @@ impl Render for WorkspaceAdminView {
                 Some("Gestión RBAC de miembros, tokens de integración y etiquetas físicas EPC.".into()),
                 Some(tabs.into_any_element()),
             ))
-            .when_some(self.data.online_error.clone(), |root, err| {
-                root.child(
-                    render_banner(
-                        p,
-                        Some("admin-online-error".to_string()),
-                        BannerTone::Critical,
-                        IconName::XCircle,
-                        err,
+            .when(self.on_toast.is_none(), |root| {
+                root.when_some(self.data.online_error.clone(), |root2, err| {
+                    root2.child(
+                        render_banner(
+                            p,
+                            Some("admin-online-error".to_string()),
+                            BannerTone::Critical,
+                            IconName::XCircle,
+                            err,
+                        )
+                        .id(ElementId::Name("admin-online-error".into())),
                     )
-                    .id(ElementId::Name("admin-online-error".into())),
-                )
-            })
-            .when_some(self.feedback.clone(), |root, msg| {
-                root.child(
-                    render_feedback_banner(p, None, msg)
-                        .id(ElementId::Name("admin-feedback".into())),
-                )
+                })
+                .when_some(self.feedback.clone(), |root2, msg| {
+                    root2.child(
+                        render_feedback_banner(p, None, msg)
+                            .id(ElementId::Name("admin-feedback".into())),
+                    )
+                })
             })
             .child(body)
     }

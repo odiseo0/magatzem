@@ -14,16 +14,19 @@ use magatzem_ui::{
 };
 use uuid::Uuid;
 
-fn char_key(ch: &str) -> KeyDownEvent {
-    KeyDownEvent {
-        keystroke: Keystroke {
-            modifiers: Modifiers::none(),
-            key: ch.to_string(),
-            key_char: Some(ch.to_string()),
-        },
-        is_held: false,
-        prefer_character_input: true,
-    }
+fn send_char(cx: &mut VisualTestContext, window: gpui::AnyWindowHandle, ch: &str) {
+    cx.update_window(window, |_, window, cx| {
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: ch.to_string(),
+                key_char: Some(ch.to_string()),
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
 }
 
 fn special_key(key: &str, modifiers: Modifiers) -> KeyDownEvent {
@@ -141,29 +144,23 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
         cat.set_focus_field(CatalogFocusField::ItemName, cx);
         assert!(cat.is_text_input_focused());
     });
+    cx.run_until_parked();
     for ch in ["B", "o", "m", "b", "a"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::UomCode, cx);
     });
+    cx.run_until_parked();
     for ch in ["C", "J", "2"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::UomLabel, cx);
     });
+    cx.run_until_parked();
     for ch in ["P", "a", "q"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         assert!(cat.add_draft_uom(cx));
@@ -185,19 +182,14 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     cx.run_until_parked();
     assert!(cx.debug_bounds("catalog-location-modal").is_some());
     for ch in ["A", "l", "a"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::LocationCode, cx);
     });
+    cx.run_until_parked();
     for ch in ["A", "1"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_location(window, cx));
@@ -208,28 +200,21 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     cx.run_until_parked();
     assert!(cx.debug_bounds("catalog-supplier-modal").is_some());
     for ch in ["S", "u", "p"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::SupplierEmail, cx);
     });
+    cx.run_until_parked();
     for ch in ["a", "@", "b", ".", "c"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::SupplierNotes, cx);
     });
+    cx.run_until_parked();
     for ch in ["O", "K"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_supplier(window, cx));
@@ -262,6 +247,7 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
         assert_eq!(cat.search_query(), "");
         cat.open_new_item_modal(cx);
     });
+    cx.run_until_parked();
     cx.update(|_window, cx| {
         cx.write_to_clipboard(ClipboardItem::new_string("Mascara".to_string()));
     });
@@ -276,6 +262,7 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
         );
     })
     .unwrap();
+    cx.run_until_parked();
     view.read_with(&cx, |cat, _| {
         assert_eq!(cat.draft_item_name(), "Mascara");
         assert_eq!(cat.focus_field(), CatalogFocusField::ItemSku);
@@ -284,11 +271,9 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::ItemMinStock, cx);
     });
+    cx.run_until_parked();
     for ch in ["a", "b", "7"] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(PlatformInput::KeyDown(char_key(ch)), cx);
-        })
-        .unwrap();
+        send_char(&mut cx, window.into(), ch);
     }
     view.read_with(&cx, |cat, _| {
         assert_eq!(cat.draft_item_min_stock(), "17");
@@ -298,10 +283,8 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
     view.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::ItemParLevel, cx);
     });
-    cx.update_window(window.into(), |_, window, cx| {
-        window.dispatch_event(PlatformInput::KeyDown(char_key("0")), cx);
-    })
-    .unwrap();
+    cx.run_until_parked();
+    send_char(&mut cx, window.into(), "0");
 
     view.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_item(window, cx));
@@ -310,5 +293,61 @@ async fn catalog_view_discloses_fields_by_item_kind_and_emits_callbacks(
         assert_eq!(cat.active_modal(), Some(CatalogModal::Item));
         assert_eq!(cat.draft_item_name(), "Mascara");
         assert_eq!(cat.feedback(), Some("SKU duplicado"));
+    });
+}
+
+#[gpui::test]
+async fn catalog_view_sku_copy_button_writes_clipboard(cx: &mut gpui::TestAppContext) {
+    let item_id = Uuid::now_v7();
+    let data = CatalogData {
+        role: WorkspaceRole::Owner,
+        permissions: WorkspacePermissions::owner_all(),
+        items: vec![magatzem_ui::CatalogItemVm {
+            id: item_id,
+            sku: Some("GUA-NIT-M".to_string()),
+            barcode: None,
+            name: "Guantes nitrilo M".to_string(),
+            photo_media_id: None,
+            item_kind: ItemKind::Consumable,
+            category: "EPP".to_string(),
+            base_unit: CountingUnit::Box,
+            min_stock: 2,
+            par_level: 10,
+            preferred_supplier_id: None,
+            default_location_id: None,
+            asset_status: None,
+            maintenance_notes: None,
+            next_maintenance_date: None,
+            version: 1,
+            uoms: Vec::new(),
+        }],
+        locations: Vec::new(),
+        suppliers: Vec::new(),
+    };
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| CatalogView::new(data, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    let copy_sel: &'static str = Box::leak(format!("cat-sku-{item_id}-copy").into_boxed_str());
+    let btn = cx
+        .debug_bounds(copy_sel)
+        .expect("catalog SKU row must render compact copy button")
+        .center();
+    cx.simulate_click(btn, Modifiers::none());
+    cx.run_until_parked();
+
+    let copied = cx.update(|_window, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("GUA-NIT-M"));
+    view.read_with(&cx, |cat, _| {
+        assert_eq!(cat.feedback(), Some("SKU copiado: GUA-NIT-M"));
     });
 }

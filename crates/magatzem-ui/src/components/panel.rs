@@ -440,6 +440,11 @@ pub fn render_banner(
     icon_name: IconName,
     message: impl Into<SharedString>,
 ) -> Div {
+    let msg: SharedString = message.into();
+    if msg.trim().is_empty() {
+        return div().hidden();
+    }
+
     let (bg, fg, border) = match tone {
         BannerTone::Critical => (p.critical_bg, p.critical_fg, p.critical_border),
         BannerTone::Warning => (p.warning_bg, p.warning_fg, p.warning_border),
@@ -475,6 +480,7 @@ pub fn render_banner(
                 .child(icon_weighted(icon_name, IconWeight::Bold, 16.0, fg))
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
                         .max_w(px(520.0))
                         .font_family(FONT_UI)
@@ -483,7 +489,7 @@ pub fn render_banner(
                         .line_height(px(20.0))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(fg)
-                        .child(message.into()),
+                        .child(msg),
                 ),
         )
 }
@@ -548,4 +554,52 @@ pub fn render_empty_state_with_action(
             )
         })
         .when_some(action, |col, el| col.child(div().pt_1().child(el)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{AppContext, Context, Render, VisualTestContext, Window};
+
+    struct BannerHarness {
+        message: SharedString,
+    }
+
+    impl Render for BannerHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = crate::theme::active_palette(cx);
+            div().size_full().child(render_banner(
+                p,
+                Some("test-banner".to_string()),
+                BannerTone::Critical,
+                IconName::Warning,
+                self.message.clone(),
+            ))
+        }
+    }
+
+    #[gpui::test]
+    async fn blank_banner_is_hidden_while_non_blank_renders_bounds(cx: &mut gpui::TestAppContext) {
+        let win = cx
+            .update(|cx| {
+                cx.open_window(Default::default(), |_, cx| {
+                    cx.new(|_| BannerHarness {
+                        message: "   ".into(),
+                    })
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(win.into(), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-banner").is_none());
+
+        let root = win.root(&mut cx).unwrap();
+        root.update(&mut cx, |h, cx| {
+            h.message = "Error visible".into();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-banner").is_some());
+    }
 }

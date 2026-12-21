@@ -9,15 +9,24 @@ use uuid::Uuid;
 
 use crate::contracts::OidcTokenResponse;
 use crate::error::{SyncError, SyncResult};
-use crate::session_store::{SessionStore, StoredSession};
+use crate::session_store::{SessionAuthMode, SessionStore, StoredSession};
 
 const DEFAULT_REFRESH_LEEWAY_SECS: i64 = 30;
 
-/// Parameters passed to [`TokenRefresher::refresh_tokens`] for Authentik OIDC token refresh.
+/// Target backend for [`TokenRefresher::refresh_tokens`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenRefreshTarget<'a> {
+    NativeApi,
+    Oidc {
+        token_endpoint: &'a str,
+        client_id: &'a str,
+    },
+}
+
+/// Parameters passed to [`TokenRefresher::refresh_tokens`] for Native API or OIDC token refresh.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenRefreshRequest<'a> {
-    pub token_endpoint: &'a str,
-    pub client_id: &'a str,
+    pub target: TokenRefreshTarget<'a>,
     pub refresh_token: &'a str,
 }
 
@@ -472,25 +481,49 @@ impl AuthManager {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let token_endpoint = current
-                .token_endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let client_id = current
-                .client_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
 
-            let (Some(rt), Some(endpoint), Some(cid)) = (refresh_token, token_endpoint, client_id)
-            else {
-                drop(guard);
-                let _ = self.clear_session_if_access_token(&current.access_token);
-                return Err(SyncError::SessionExpired {
-                    message: "stored session cannot be refreshed without OIDC refresh token and metadata"
-                        .to_string(),
-                });
+            let (rt, target) = match current.auth_mode {
+                SessionAuthMode::Native => {
+                    let Some(rt) = refresh_token else {
+                        drop(guard);
+                        let _ = self.clear_session_if_access_token(&current.access_token);
+                        return Err(SyncError::SessionExpired {
+                            message: "stored native session cannot be refreshed without refresh token"
+                                .to_string(),
+                        });
+                    };
+                    (rt, TokenRefreshTarget::NativeApi)
+                }
+                SessionAuthMode::Oidc => {
+                    let token_endpoint = current
+                        .token_endpoint
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let client_id = current
+                        .client_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let (Some(rt), Some(endpoint), Some(cid)) =
+                        (refresh_token, token_endpoint, client_id)
+                    else {
+                        drop(guard);
+                        let _ = self.clear_session_if_access_token(&current.access_token);
+                        return Err(SyncError::SessionExpired {
+                            message: "stored session cannot be refreshed without OIDC refresh token and metadata"
+                                .to_string(),
+                        });
+                    };
+                    (
+                        rt,
+                        TokenRefreshTarget::Oidc {
+                            token_endpoint: endpoint,
+                            client_id: cid,
+                        },
+                    )
+                }
             };
 
             guard.refresh_in_flight = true;
@@ -501,8 +534,7 @@ impl AuthManager {
 
             let mut flight_guard = RefreshFlightGuard::new(self, my_gen);
             let refresh_result = refresher.refresh_tokens(TokenRefreshRequest {
-                token_endpoint: endpoint,
-                client_id: cid,
+                target,
                 refresh_token: rt,
             });
 
@@ -525,6 +557,7 @@ impl AuthManager {
                             .filter(|secs| *secs > 0)
                             .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
                         let next = StoredSession {
+                            auth_mode: current.auth_mode,
                             access_token: tokens.access_token,
                             refresh_token: next_rt,
                             expires_at: next_expires,
@@ -684,6 +717,7 @@ mod tests {
 
     fn sample_session(access: &str, refresh: Option<&str>, expires_at: Option<&str>) -> StoredSession {
         StoredSession {
+            auth_mode: SessionAuthMode::Oidc,
             access_token: access.to_string(),
             refresh_token: refresh.map(str::to_string),
             expires_at: expires_at.map(str::to_string),
@@ -728,10 +762,12 @@ mod tests {
         let soon = (Utc::now() + Duration::seconds(10)).to_rfc3339();
         let rotating_refresher = StubRefresher::new(|req| {
             assert_eq!(req.refresh_token, "expiring-refresh");
-            assert_eq!(req.client_id, "magatzem-desktop");
             assert_eq!(
-                req.token_endpoint,
-                "https://auth.magatzem.local/application/o/token/"
+                req.target,
+                TokenRefreshTarget::Oidc {
+                    token_endpoint: "https://auth.magatzem.local/application/o/token/",
+                    client_id: "magatzem-desktop",
+                }
             );
             Ok(sample_token_resp("rotated-access", None, Some(900)))
         });
@@ -886,5 +922,55 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, SyncError::SessionExpired { .. }));
         assert!(store_no_rt.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn native_session_refreshes_single_flight_without_oidc_metadata_and_preserves_on_transient_error() {
+        let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
+            auth_mode: SessionAuthMode::Native,
+            access_token: "native-old".to_string(),
+            refresh_token: Some("native-rt-1".to_string()),
+            expires_at: Some((Utc::now() + Duration::seconds(5)).to_rfc3339()),
+            workspace_id: None,
+            user_email: Some("op@magatzem.local".to_string()),
+            user_full_name: Some("Op".to_string()),
+            issuer_url: None,
+            token_endpoint: None,
+            client_id: None,
+        }));
+        let manager = AuthManager::with_leeway(store.clone(), Duration::seconds(30));
+
+        let transient = StubRefresher::new(|req| {
+            assert_eq!(req.target, TokenRefreshTarget::NativeApi);
+            Err(SyncError::Transport {
+                message: "network down".to_string(),
+            })
+        });
+        assert!(manager.valid_access_token(&transient).unwrap_err().is_retryable());
+        assert!(store.load().unwrap().is_some());
+
+        let rotating = StubRefresher::new(|req| {
+            assert_eq!(req.target, TokenRefreshTarget::NativeApi);
+            assert_eq!(req.refresh_token, "native-rt-1");
+            Ok(sample_token_resp("native-new", Some("native-rt-2"), Some(900)))
+        });
+        let updated = manager.valid_access_token(&rotating).unwrap();
+        assert_eq!(updated.auth_mode, SessionAuthMode::Native);
+        assert_eq!(updated.access_token, "native-new");
+        assert_eq!(updated.refresh_token.as_deref(), Some("native-rt-2"));
+        assert_eq!(rotating.calls.load(Ordering::SeqCst), 1);
+
+        let revoked = StubRefresher::new(|_| {
+            Err(SyncError::SessionExpired {
+                message: "revoked".to_string(),
+            })
+        });
+        assert!(
+            manager
+                .refresh_after_unauthorized("native-new", &revoked)
+                .unwrap_err()
+                .is_auth_failure()
+        );
+        assert!(store.load().unwrap().is_none());
     }
 }

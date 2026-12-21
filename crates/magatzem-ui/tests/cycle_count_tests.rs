@@ -21,23 +21,29 @@ fn press_key(
     shift: bool,
 ) {
     cx.update_window(window, |_, window, cx| {
-        window.dispatch_event(
-            PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke {
-                    modifiers: Modifiers {
-                        shift,
-                        ..Modifiers::none()
-                    },
-                    key: key.to_string(),
-                    key_char: key_char.map(str::to_string),
-                },
-                is_held: false,
-                prefer_character_input: key_char.is_some(),
-            }),
-            cx,
-        );
+        let ks = Keystroke {
+            modifiers: Modifiers {
+                shift,
+                ..Modifiers::none()
+            },
+            key: key.to_string(),
+            key_char: key_char.map(str::to_string),
+        };
+        if key_char.is_some() {
+            window.dispatch_keystroke(ks, cx);
+        } else {
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: ks,
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+        }
     })
     .unwrap();
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -160,6 +166,7 @@ async fn cycle_count_keyboard_nav_hid_isolation_and_expirable_block(cx: &mut gpu
     view.update(&mut cx, |v, cx| {
         v.select_row(1, cx);
     });
+    cx.run_until_parked();
     press_key(&mut cx, window.into(), "backspace", None, false);
     press_key(&mut cx, window.into(), "3", Some("3"), false);
     cx.run_until_parked();
@@ -173,4 +180,97 @@ async fn cycle_count_keyboard_nav_hid_isolation_and_expirable_block(cx: &mut gpu
     assert_eq!(sent[0].lines[0].counted_qty, 12);
     assert_eq!(sent[0].lines[1].counted_qty, 3);
     assert!(intake_targets.lock().unwrap().is_empty());
+}
+
+#[gpui::test]
+async fn cycle_count_mouse_click_syncs_tab_and_ignores_stale_defer_after_replace_data(
+    cx: &mut gpui::TestAppContext,
+) {
+    let loc_a = Uuid::now_v7();
+    let loc_b = Uuid::now_v7();
+    let make_row = |loc_id: Uuid, name: &str, counted: &str| CycleCountLineVm {
+        item_id: Uuid::now_v7(),
+        sku: Some(name.to_uppercase()),
+        barcode: None,
+        name: name.to_string(),
+        item_kind: ItemKind::Consumable,
+        base_unit: CountingUnit::Unit,
+        location_id: loc_id,
+        system_qty: 5,
+        counted_text: counted.to_string(),
+        confirmed: false,
+        capture_method: CaptureMethod::Manual,
+    };
+
+    let data_a = CycleCountData {
+        permissions: WorkspacePermissions::owner_all(),
+        locations: vec![(loc_a, "Zona A".to_string()), (loc_b, "Zona B".to_string())],
+        selected_location_id: Some(loc_a),
+        rows: vec![
+            make_row(loc_a, "Fila 0", "1"),
+            make_row(loc_a, "Fila 1", "2"),
+            make_row(loc_a, "Fila 2", "3"),
+        ],
+    };
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let view = cx.new(|cx| CycleCountView::new(data_a, cx));
+                let fh = view.focus_handle(cx);
+                window.focus(&fh, cx);
+                view
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    // 1. Clicking row 1 input without typing updates selected_index and Tab advances to row 2.
+    view.read_with(&cx, |v, _| assert_eq!(v.selected_index(), 0));
+    let row1_center = cx.debug_bounds("cc-qty-input-1").unwrap().center();
+    cx.simulate_click(row1_center, Modifiers::none());
+    cx.run_until_parked();
+    view.read_with(&cx, |v, _| assert_eq!(v.selected_index(), 1));
+
+    press_key(&mut cx, window.into(), "tab", None, false);
+    view.read_with(&cx, |v, _| assert_eq!(v.selected_index(), 2));
+
+    // 2. Typing into row 0 and immediately replacing data before cx.defer drains must NEVER
+    //    overwrite the new location's row 0 with the stale typed value.
+    let row0_center = cx.debug_bounds("cc-qty-input-0").unwrap().center();
+    cx.simulate_click(row0_center, Modifiers::none());
+    cx.run_until_parked();
+
+    let data_b = CycleCountData {
+        permissions: WorkspacePermissions::owner_all(),
+        locations: vec![(loc_a, "Zona A".to_string()), (loc_b, "Zona B".to_string())],
+        selected_location_id: Some(loc_b),
+        rows: vec![make_row(loc_b, "Nueva Fila 0", "4")],
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        for ch in ["9", "9"] {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: ch.to_string(),
+                    key_char: Some(ch.to_string()),
+                },
+                cx,
+            );
+        }
+        view.update(cx, |v, cx| {
+            v.replace_data(data_b, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    view.read_with(&cx, |v, _| {
+        assert_eq!(v.data().selected_location_id, Some(loc_b));
+        assert_eq!(v.data().rows[0].counted_text, "4");
+    });
 }

@@ -9,7 +9,8 @@ use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, render_banner,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, ToastSink,
+    ToastTone, emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_banner,
     render_button, render_feedback_banner, render_kpi_tile, render_page_header,
     render_section_panel, render_section_panel_flush, render_segmented_tab, render_status_badge,
     render_table_columns_header, render_table_scroll_wrap, render_tech_tag, table_min_width_px,
@@ -159,6 +160,7 @@ pub struct AnalyticsView {
     focus_handle: FocusHandle,
     data: AnalyticsData,
     feedback: Option<SharedString>,
+    on_toast: Option<ToastSink>,
     on_refresh: Option<RefreshAnalyticsHandler>,
     on_apply_template: Option<ApplyStarterTemplateHandler>,
 }
@@ -169,9 +171,16 @@ impl AnalyticsView {
             focus_handle: cx.focus_handle(),
             data,
             feedback: None,
+            on_toast: None,
             on_refresh: None,
             on_apply_template: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
     }
 
     #[must_use]
@@ -237,12 +246,32 @@ impl AnalyticsView {
 
     pub fn set_analytics_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
         self.data.loading = false;
-        self.data.error_banner = error;
+        let normalized = error.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+        self.data.error_banner = normalized.clone();
+        if let Some(err) = normalized {
+            emit_toast_deferred(self.on_toast.as_ref(), ToastTone::Error, &err, cx);
+        }
         cx.notify();
     }
 
     pub fn set_feedback(&mut self, feedback: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = feedback;
+        let normalized = normalize_feedback_message(feedback);
+        self.feedback = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -253,15 +282,17 @@ impl AnalyticsView {
 
     pub fn trigger_refresh(&mut self, window_days: u32, window: &mut Window, cx: &mut Context<Self>) {
         if !self.data.permissions.can_read_analytics() {
-            self.feedback =
-                Some("Sin permiso analytics_read para consultar analítica.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso analytics_read para consultar analítica.".into()),
+                cx,
+            );
             return;
         }
         if !self.data.is_online {
-            self.feedback =
-                Some("Sin conexión: la analítica requiere conexión con el servidor.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin conexión: la analítica requiere conexión con el servidor.".into()),
+                cx,
+            );
             return;
         }
         self.data.window_days = if window_days == 180 { 180 } else { 90 };
@@ -280,10 +311,10 @@ impl AnalyticsView {
         cx: &mut Context<Self>,
     ) {
         if !self.data.permissions.can_manage() {
-            self.feedback = Some(
-                "Requiere permiso inventory_manage para aplicar plantillas iniciales.".into(),
+            self.set_feedback(
+                Some("Requiere permiso inventory_manage para aplicar plantillas iniciales.".into()),
+                cx,
             );
-            cx.notify();
             return;
         }
         if let Some(cb) = &self.on_apply_template {
@@ -384,7 +415,9 @@ impl Render for AnalyticsView {
                 );
             }
 
-            if let Some(err) = &self.data.error_banner {
+            if self.on_toast.is_none()
+                && let Some(err) = &self.data.error_banner
+            {
                 panel = panel.child(
                     render_banner(
                         p,
@@ -815,11 +848,13 @@ impl Render for AnalyticsView {
                 Some("KPIs semanales, Pareto ABC 80/15/5, ROP/EOQ (solo lectura con conexión) y plantillas iniciales.".into()),
                 header_actions,
             ))
-            .when_some(self.feedback.clone(), |root, msg| {
-                root.child(
-                    render_feedback_banner(p, None, msg)
-                        .id(ElementId::Name("analytics-feedback".into())),
-                )
+            .when(self.on_toast.is_none(), |root| {
+                root.when_some(self.feedback.clone(), |root2, msg| {
+                    root2.child(
+                        render_feedback_banner(p, None, msg)
+                            .id(ElementId::Name("analytics-feedback".into())),
+                    )
+                })
             })
             .child(analytics_section)
             .child(templates_section)

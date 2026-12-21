@@ -17,9 +17,10 @@ use magatzem_storage::{
     WorkspaceContextProjection,
 };
 use magatzem_ui::{
-    AdminTab, AlertFilter, AppSection, AppTheme, CatalogFocusField, CatalogTab,
+    AdminTab, AlertFilter, AppSection, AppTheme, CatalogFocusField,
     CycleCountFocusField, IncidentFocusField, IncidentKindVm, IncidentStatusVm,
-    ItemDetailFocusField, RestockOrderStatusVm, StarterTemplateProfileVm, ThemeMode, active_theme,
+    ItemDetailFocusField, RestockOrderStatusVm, StarterTemplateProfileVm, ThemeMode, ToastTone,
+    active_theme,
 };
 use uuid::Uuid;
 
@@ -325,6 +326,7 @@ async fn desktop_root_view_reverts_and_shows_feedback_on_forbidden_permission(
                     updated_at: updated_at.clone(),
                 }],
                 suppliers: Vec::new(),
+                categories: Vec::new(),
                 items: vec![ItemProjection {
                     id: item_id,
                     workspace_id: ws_id,
@@ -661,14 +663,7 @@ async fn desktop_root_view_handles_altgr_ignores_held_repeat_and_preserves_local
             platform: false,
             function: false,
         };
-        window.dispatch_event(
-            gpui::PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: ks,
-                is_held: false,
-                prefer_character_input: true,
-            }),
-            cx,
-        );
+        window.dispatch_keystroke(ks, cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -752,25 +747,22 @@ fn minimal_png_bytes() -> Vec<u8> {
     ]
 }
 
-fn type_text(cx: &mut VisualTestContext, window: gpui::AnyWindowHandle, text: &str) {
+fn type_text_input(cx: &mut VisualTestContext, window: gpui::AnyWindowHandle, text: &str) {
     for ch in text.chars() {
         let s = ch.to_string();
         cx.update_window(window, |_, window, cx| {
-            window.dispatch_event(
-                gpui::PlatformInput::KeyDown(KeyDownEvent {
-                    keystroke: Keystroke {
-                        modifiers: Modifiers::none(),
-                        key: s.clone(),
-                        key_char: Some(s),
-                    },
-                    is_held: false,
-                    prefer_character_input: true,
-                }),
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: s.clone(),
+                    key_char: Some(s),
+                },
                 cx,
             );
         })
         .unwrap();
     }
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -818,26 +810,29 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
 
     // Create a new Supplier + Location + ExpirableConsumable item with Multi-UOM & ingested photo.
     catalog.update_in(&mut cx, |cat, _window, cx| {
-        cat.set_active_tab(CatalogTab::Suppliers, cx);
+        cat.open_new_supplier_modal(cx);
         cat.set_focus_field(CatalogFocusField::SupplierName, cx);
     });
-    type_text(&mut cx, window.into(), "Lab Proveedor");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Lab Proveedor");
     catalog.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_supplier(window, cx));
     });
     cx.run_until_parked();
 
     catalog.update_in(&mut cx, |cat, _window, cx| {
-        cat.set_active_tab(CatalogTab::Locations, cx);
+        cat.open_new_location_modal(cx);
         cat.set_location_type(LocationType::Zone, cx);
         cat.set_location_role(LocationRole::Reserve, cx);
         cat.set_focus_field(CatalogFocusField::LocationName, cx);
     });
-    type_text(&mut cx, window.into(), "Cámara Fría");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Cámara Fría");
     catalog.update_in(&mut cx, |cat, _window, cx| {
         cat.set_focus_field(CatalogFocusField::LocationCode, cx);
     });
-    type_text(&mut cx, window.into(), "FRIA-1");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "FRIA-1");
     catalog.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_location(window, cx));
     });
@@ -845,7 +840,7 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
 
     // Switch back to Items tab, trigger injected photo picker, add UOM pack, and save item.
     catalog.update_in(&mut cx, |cat, window, cx| {
-        cat.set_active_tab(CatalogTab::Items, cx);
+        cat.open_new_item_modal(cx);
         cat.set_item_kind(ItemKind::ExpirableConsumable, cx);
         assert!(cat.trigger_pick_photo(window, cx));
     });
@@ -854,20 +849,24 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
     catalog.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::ItemName, cx);
     });
-    type_text(&mut cx, window.into(), "Reactivo Glucosa Pro");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Reactivo Glucosa Pro");
     catalog.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::ItemSku, cx);
     });
-    type_text(&mut cx, window.into(), "GLU-PRO-9");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "GLU-PRO-9");
     catalog.update(&mut cx, |cat, cx| {
         cat.set_uom_role(UomUsageRole::Purchase, cx);
         cat.set_focus_field(CatalogFocusField::UomCode, cx);
     });
-    type_text(&mut cx, window.into(), "BOX10");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "BOX10");
     catalog.update(&mut cx, |cat, cx| {
         cat.set_focus_field(CatalogFocusField::UomLabel, cx);
     });
-    type_text(&mut cx, window.into(), "Caja x10");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Caja x10");
     catalog.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.add_draft_uom(cx));
         assert!(cat.submit_item(window, cx));
@@ -913,20 +912,24 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
 
     // Submit Batch Intake (+5 units in Cámara Fría) then Transfer Out (2 units -> Estantería A).
     detail_entity.update(&mut cx, |view, cx| {
+        view.open_batch_intake_modal(cx);
         view.set_intake_location(cold_loc_id, cx);
         view.set_focus_field(ItemDetailFocusField::BatchCode, cx);
     });
-    type_text(&mut cx, window.into(), "LOT-FRIA-01");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "LOT-FRIA-01");
     detail_entity.update(&mut cx, |view, cx| {
         view.set_focus_field(ItemDetailFocusField::BatchExpiresAt, cx);
     });
-    type_text(&mut cx, window.into(), "2027-06-30");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "2027-06-30");
     detail_entity.update(&mut cx, |view, cx| {
         view.set_focus_field(ItemDetailFocusField::BatchQty, cx);
         assert_eq!(view.focus_field(), ItemDetailFocusField::BatchQty);
     });
+    cx.run_until_parked();
     cx.simulate_keystrokes("backspace");
-    type_text(&mut cx, window.into(), "5");
+    type_text_input(&mut cx, window.into(), "5");
     detail_entity.update_in(&mut cx, |view, window, cx| {
         assert!(view.submit_batch_intake(window, cx));
     });
@@ -934,11 +937,13 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
 
     // Transfer 2 units from Cámara Fría -> Estantería A.
     detail_entity.update(&mut cx, |view, cx| {
+        view.open_transfer_modal(Some(cold_loc_id), cx);
         view.set_transfer_locations(cold_loc_id, shelf_loc_id, cx);
         view.set_focus_field(ItemDetailFocusField::TransferQty, cx);
     });
+    cx.run_until_parked();
     cx.simulate_keystrokes("backspace");
-    type_text(&mut cx, window.into(), "2");
+    type_text_input(&mut cx, window.into(), "2");
     detail_entity.update_in(&mut cx, |view, window, cx| {
         assert!(view.submit_transfer(window, cx));
     });
@@ -967,11 +972,13 @@ async fn t05_desktop_catalog_photo_transfer_fefo_quarantine_and_persistence(
     });
 
     detail_entity.update_in(&mut cx, |view, window, cx| {
+        view.open_quarantine_modal(batch_id, batch_ver, cx);
         assert!(!view.trigger_quarantine(batch_id, batch_ver, window, cx));
         assert!(view.feedback().unwrap().contains("obligatorio"));
         view.set_focus_field(ItemDetailFocusField::QuarantineReason, cx);
     });
-    type_text(&mut cx, window.into(), "Caja dañada");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Caja dañada");
     detail_entity.update_in(&mut cx, |view, window, cx| {
         assert!(view.trigger_quarantine(batch_id, batch_ver, window, cx));
     });
@@ -1088,6 +1095,7 @@ async fn t08_desktop_cycle_count_batch_jump_and_incident_with_photo(
     let inc_entity = root.read_with(&cx, |r, _| r.incidents().clone());
 
     inc_entity.update_in(&mut cx, |v, window, cx| {
+        v.open_create_modal(cx);
         v.set_draft_kind(IncidentKindVm::Damaged, cx);
         assert!(v.trigger_pick_photo(window, cx));
     });
@@ -1096,7 +1104,8 @@ async fn t08_desktop_cycle_count_batch_jump_and_incident_with_photo(
     inc_entity.update(&mut cx, |v, cx| {
         v.set_focus_field(IncidentFocusField::Notes, cx);
     });
-    type_text(&mut cx, window.into(), "Envase roto");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Envase roto");
     inc_entity.update_in(&mut cx, |v, window, cx| {
         assert!(v.submit_incident(window, cx));
     });
@@ -1163,10 +1172,11 @@ async fn t11_desktop_whatsapp_restock_and_blind_receiving_end_to_end(
 
     let catalog = root.read_with(&cx, |r, _| r.catalog().clone());
     catalog.update_in(&mut cx, |cat, _window, cx| {
-        cat.set_active_tab(CatalogTab::Suppliers, cx);
+        cat.open_new_supplier_modal(cx);
         cat.set_focus_field(CatalogFocusField::SupplierName, cx);
     });
-    type_text(&mut cx, window.into(), "Suministros Central");
+    cx.run_until_parked();
+    type_text_input(&mut cx, window.into(), "Suministros Central");
     catalog.update_in(&mut cx, |cat, window, cx| {
         assert!(cat.submit_supplier(window, cx));
     });
@@ -1588,4 +1598,203 @@ async fn desktop_review_section_avoids_toggle_trap_and_resets_filter_on_dashboar
             AlertFilter::All
         );
     });
+}
+
+#[gpui::test]
+async fn global_modal_backdrop_covers_sidebar_and_full_window(cx: &mut gpui::TestAppContext) {
+    let temp = TempDbFile::new("global-modal-layer");
+    let db_path = temp.path().to_path_buf();
+    let window = cx
+        .update({
+            let db_path = db_path.clone();
+            move |cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    cx.new(|cx| DesktopRootView::from_db_path(db_path.clone(), window, cx))
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let root = window.root(&mut cx).unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if root.read_with(&cx, |r, app| !r.dashboard().read(app).data().rows.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    root.update_in(&mut cx, |r, window, cx| {
+        r.open_section(AppSection::Catalog, window, cx);
+        r.catalog().update(cx, |v, cx| v.open_new_item_modal(cx));
+    });
+    cx.run_until_parked();
+
+    let root_bounds = cx.debug_bounds("desktop-root").expect("desktop-root bounds");
+    let dialog_bounds = cx
+        .debug_bounds("catalog-item-modal")
+        .expect("catalog-item-modal dialog bounds");
+    let backdrop_bounds = cx
+        .debug_bounds("catalog-item-modal-backdrop")
+        .expect("catalog-item-modal-backdrop bounds");
+
+    assert!(dialog_bounds.size.width > gpui::px(0.0));
+    assert_eq!(backdrop_bounds.origin.x, root_bounds.origin.x);
+    assert_eq!(backdrop_bounds.origin.y, root_bounds.origin.y);
+    assert_eq!(backdrop_bounds.size.width, root_bounds.size.width);
+    assert_eq!(backdrop_bounds.size.height, root_bounds.size.height);
+
+    // Clicking a floating toast or its «Cerrar» button must NOT click through to the modal backdrop.
+    root.update(&mut cx, |r, cx| {
+        r.dashboard().update(cx, |v, cx| {
+            v.set_feedback(Some("Aviso sobre modal.".into()), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let toast_id = root.read_with(&cx, |r, _| {
+        assert_eq!(r.active_toasts().len(), 1);
+        r.active_toasts()[0].id
+    });
+    let toast_card_sel: &'static str = Box::leak(format!("toast-item-{toast_id}").into_boxed_str());
+    let toast_card = cx
+        .debug_bounds(toast_card_sel)
+        .expect("toast card bounds")
+        .center();
+    cx.simulate_click(toast_card, Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("catalog-item-modal").is_some());
+    assert_eq!(root.read_with(&cx, |r, _| r.active_toasts().len()), 1);
+
+    let dismiss_sel: &'static str = Box::leak(format!("toast-dismiss-{toast_id}").into_boxed_str());
+    let dismiss_btn = cx
+        .debug_bounds(dismiss_sel)
+        .expect("toast dismiss button bounds")
+        .center();
+    cx.simulate_click(dismiss_btn, Modifiers::none());
+    cx.run_until_parked();
+    assert!(root.read_with(&cx, |r, _| r.active_toasts().is_empty()));
+    assert!(cx.debug_bounds("catalog-item-modal").is_some());
+
+    // Pressing Escape on the globally mounted modal closes it cleanly.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("catalog-item-modal").is_none());
+}
+
+#[gpui::test]
+async fn global_toast_stack_receives_view_feedback_ignores_blanks_and_dismisses(
+    cx: &mut gpui::TestAppContext,
+) {
+    let temp = TempDbFile::new("global-toast-stack");
+    let db_path = temp.path().to_path_buf();
+    let window = cx
+        .update({
+            let db_path = db_path.clone();
+            move |cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    cx.new(|cx| DesktopRootView::from_db_path(db_path.clone(), window, cx))
+                })
+            }
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let root = window.root(&mut cx).unwrap();
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if root.read_with(&cx, |r, app| !r.dashboard().read(app).data().rows.is_empty()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+
+    assert!(root.read_with(&cx, |r, _| r.active_toasts().is_empty()));
+    assert!(cx.debug_bounds("global-toast-stack").is_none());
+
+    // Blank/whitespace feedback, online_error, and analytics error must be completely ignored (F15).
+    root.update(&mut cx, |r, cx| {
+        r.workspace_admin()
+            .update(cx, |v, cx| v.set_online_error(Some("   \t\n ".to_string()), cx));
+        r.analytics()
+            .update(cx, |v, cx| v.set_analytics_error(Some("  ".to_string()), cx));
+        r.dashboard()
+            .update(cx, |v, cx| v.set_feedback(Some("".into()), cx));
+    });
+    cx.run_until_parked();
+
+    root.read_with(&cx, |r, app| {
+        assert!(r.active_toasts().is_empty());
+        assert!(r.workspace_admin().read(app).data().online_error.is_none());
+        assert!(r.analytics().read(app).data().error_banner.is_none());
+        assert!(r.dashboard().read(app).feedback_banner().is_none());
+    });
+    assert!(cx.debug_bounds("global-toast-stack").is_none());
+
+    // Non-blank feedback emits deferred floating toasts with inferred tones,
+    // and identical concurrent messages (e.g. MediaCacheError on two views) deduplicate.
+    root.update(&mut cx, |r, cx| {
+        r.dashboard().update(cx, |v, cx| {
+            v.set_feedback(Some("Ajuste guardado correctamente.".into()), cx);
+        });
+        r.workspace_admin().update(cx, |v, cx| {
+            v.set_online_error(Some("Error de red simulado".to_string()), cx);
+        });
+        r.dashboard().update(cx, |v, cx| {
+            v.set_feedback(Some("Error de caché de imagen".into()), cx);
+        });
+        r.item_detail().update(cx, |v, cx| {
+            v.set_feedback(Some("Error de caché de imagen".into()), cx);
+        });
+        r.analytics().update(cx, |v, cx| {
+            v.set_analytics_error(Some("Error analítica".to_string()), cx);
+        });
+    });
+    cx.run_until_parked();
+
+    let first_id = root.read_with(&cx, |r, _| {
+        let toasts = r.active_toasts();
+        assert_eq!(toasts.len(), 4);
+        assert_eq!(toasts[0].tone, ToastTone::Success);
+        assert_eq!(toasts[1].tone, ToastTone::Error);
+        assert_eq!(toasts[2].tone, ToastTone::Error);
+        assert_eq!(toasts[3].tone, ToastTone::Error);
+        assert_eq!(toasts[2].message.as_ref(), "Error de caché de imagen");
+        assert_eq!(toasts[3].message.as_ref(), "Error analítica");
+        toasts[0].id
+    });
+    assert!(cx.debug_bounds("global-toast-stack").is_some());
+
+    // Switching admin tab clears online_error (F15).
+    root.update(&mut cx, |r, cx| {
+        r.workspace_admin()
+            .update(cx, |v, cx| v.select_tab(AdminTab::Tokens, cx));
+    });
+    cx.run_until_parked();
+    root.read_with(&cx, |r, app| {
+        assert!(r.workspace_admin().read(app).data().online_error.is_none());
+    });
+
+    // Dismissing a toast by real click on «Cerrar» removes only that toast.
+    let close_sel: &'static str = Box::leak(format!("toast-dismiss-{first_id}").into_boxed_str());
+    let close_btn = cx
+        .debug_bounds(close_sel)
+        .expect("toast dismiss button bounds")
+        .center();
+    cx.simulate_click(close_btn, Modifiers::none());
+    cx.run_until_parked();
+    root.read_with(&cx, |r, _| {
+        assert_eq!(r.active_toasts().len(), 3);
+        assert_eq!(r.active_toasts()[0].tone, ToastTone::Error);
+    });
+
+    // Advancing past the 8s Error auto-dismiss duration clears remaining toasts.
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(9));
+    cx.run_until_parked();
+    assert!(root.read_with(&cx, |r, _| r.active_toasts().is_empty()));
+    assert!(cx.debug_bounds("global-toast-stack").is_none());
 }

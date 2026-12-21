@@ -161,4 +161,44 @@ async fn restock_view_copies_clean_whatsapp_order_and_transitions_draft_to_sent(
     assert_eq!(saved.lock().unwrap()[0].lines[0].requested_qty, 18);
     assert!(saved.lock().unwrap()[0].blind_receiving);
     assert_eq!(sent.lock().unwrap()[0].order_id, draft_id);
+
+    // Verify native TextInput clipboard paste (Ctrl+V) works in RestockView (F07).
+    let qty_pos = cx.debug_bounds("restock-qty-0-0").unwrap().center();
+    cx.simulate_click(qty_pos, Modifiers::none());
+    cx.run_until_parked();
+    cx.update(|_window, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("25".to_string()));
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::control(),
+                    key: "a".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::control(),
+                    key: "v".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.update_in(&mut cx, |v, window, cx| {
+        assert!(v.submit_draft_for_group(0, window, cx));
+    });
+    assert_eq!(saved.lock().unwrap()[1].lines[0].requested_qty, 25);
 }

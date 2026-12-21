@@ -84,6 +84,18 @@ pub struct WorkspaceContextProjection {
     pub updated_at: String,
 }
 
+/// Workspace-managed catalog category row projected into `categories_view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategoryProjection {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub status: EntityStatus,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 /// Warehouse location row projected into `locations_view`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LocationProjection {
@@ -305,6 +317,7 @@ pub struct IncidentProjection {
     pub unknown_epc: Option<String>,
     pub photo_media_id: Option<Uuid>,
     pub notes: Option<String>,
+    pub resolution_note: Option<String>,
     pub status: IncidentStatus,
     pub actor_user_id: Option<Uuid>,
     pub resolved_by_user_id: Option<Uuid>,
@@ -319,6 +332,7 @@ pub struct SnapshotProjection {
     pub cursor: i64,
     pub snapshot_at: String,
     pub locations: Vec<LocationProjection>,
+    pub categories: Vec<CategoryProjection>,
     pub suppliers: Vec<SupplierProjection>,
     pub items: Vec<ItemProjection>,
     pub item_uoms: Vec<ItemUomProjection>,
@@ -338,6 +352,8 @@ pub enum SyncChangeEntity {
     UpsertWorkspaceContext(WorkspaceContextProjection),
     UpsertLocation(LocationProjection),
     DeleteLocation { id: Uuid },
+    UpsertCategory(CategoryProjection),
+    DeleteCategory { id: Uuid },
     UpsertSupplier(SupplierProjection),
     DeleteSupplier { id: Uuid },
     UpsertItem(ItemProjection),
@@ -380,7 +396,7 @@ pub enum SyncReceiptResolution {
     },
 }
 
-const ALL_CHILD_VIEW_TABLES: [&str; 12] = [
+const ALL_CHILD_VIEW_TABLES: [&str; 13] = [
     "incidents_view",
     "cycle_counts_view",
     "restock_order_items_view",
@@ -392,6 +408,7 @@ const ALL_CHILD_VIEW_TABLES: [&str; 12] = [
     "item_uoms_view",
     "items_view",
     "suppliers_view",
+    "categories_view",
     "locations_view",
 ];
 
@@ -443,6 +460,9 @@ impl Storage {
         clear_workspace_views(&tx, &ws_str)?;
         for loc in &snapshot.locations {
             upsert_location(&tx, ws_id, &ws_str, loc)?;
+        }
+        for cat in &snapshot.categories {
+            upsert_category(&tx, ws_id, &ws_str, cat)?;
         }
         for sup in &snapshot.suppliers {
             upsert_supplier(&tx, ws_id, &ws_str, sup)?;
@@ -747,6 +767,10 @@ fn apply_single_change(
         SyncChangeEntity::UpsertLocation(loc) => upsert_location(tx, ws_id, ws_str, loc),
         SyncChangeEntity::DeleteLocation { id } => {
             delete_by_ws_and_id(tx, "locations_view", ws_str, *id)
+        }
+        SyncChangeEntity::UpsertCategory(cat) => upsert_category(tx, ws_id, ws_str, cat),
+        SyncChangeEntity::DeleteCategory { id } => {
+            delete_by_ws_and_id(tx, "categories_view", ws_str, *id)
         }
         SyncChangeEntity::UpsertSupplier(sup) => upsert_supplier(tx, ws_id, ws_str, sup),
         SyncChangeEntity::DeleteSupplier { id } => {
@@ -1551,6 +1575,39 @@ fn upsert_cycle_count(
     Ok(())
 }
 
+fn upsert_category(
+    tx: &Transaction<'_>,
+    ws_id: Uuid,
+    ws_str: &str,
+    cat: &CategoryProjection,
+) -> StorageResult<()> {
+    ensure_same_workspace(ws_id, cat.workspace_id, "categories_view")?;
+    let status_sql = enum_to_sql(&cat.status)?;
+    let affected = tx.execute(
+        "INSERT INTO categories_view (
+            id, workspace_id, name, status, version, created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            status = excluded.status,
+            version = excluded.version,
+            created_at = excluded.created_at,
+            updated_at = excluded.updated_at
+        WHERE categories_view.workspace_id = excluded.workspace_id",
+        params![
+            cat.id.to_string(),
+            ws_str,
+            cat.name,
+            status_sql,
+            cat.version,
+            cat.created_at,
+            cat.updated_at,
+        ],
+    )?;
+    ensure_single_row_upserted(affected, "categories_view", cat.id)?;
+    Ok(())
+}
+
 fn upsert_incident(
     tx: &Transaction<'_>,
     ws_id: Uuid,
@@ -1564,8 +1621,8 @@ fn upsert_incident(
         "INSERT INTO incidents_view (
             id, workspace_id, incident_type, item_id, location_id, restock_order_id,
             batch_id, scan_session_id, unknown_epc, photo_media_id, notes, status,
-            actor_user_id, resolved_by_user_id, created_at, resolved_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+            actor_user_id, resolved_by_user_id, created_at, resolved_at, resolution_note
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
         ON CONFLICT(id) DO UPDATE SET
             incident_type = excluded.incident_type,
             item_id = excluded.item_id,
@@ -1580,7 +1637,8 @@ fn upsert_incident(
             actor_user_id = excluded.actor_user_id,
             resolved_by_user_id = excluded.resolved_by_user_id,
             created_at = excluded.created_at,
-            resolved_at = excluded.resolved_at
+            resolved_at = excluded.resolved_at,
+            resolution_note = excluded.resolution_note
         WHERE incidents_view.workspace_id = excluded.workspace_id",
         params![
             inc.id.to_string(),
@@ -1599,6 +1657,7 @@ fn upsert_incident(
             inc.resolved_by_user_id.map(|id| id.to_string()),
             inc.created_at,
             inc.resolved_at,
+            inc.resolution_note,
         ],
     )?;
     ensure_single_row_upserted(affected, "incidents_view", inc.id)?;

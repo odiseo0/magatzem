@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use gpui::{AppContext, Focusable, KeyDownEvent, Keystroke, Modifiers, VisualTestContext};
+use gpui::{AppContext, Focusable, Keystroke, Modifiers, VisualTestContext};
 use magatzem_core::{
     ApiErrorCode, CountingUnit, ItemKind, OutboxStatus, StockStatus, WorkspacePermissions,
     WorkspaceRole,
@@ -511,16 +511,12 @@ async fn authentik_panel_start_cancel_workspace_selector_and_search_focus_isolat
     // 1. Offline/idle default: auth panel hidden and typing routes to Search/HID.
     assert!(cx.debug_bounds("auth-panel").is_none());
     cx.update_window(window.into(), |_, window, cx| {
-        window.dispatch_event(
-            gpui::PlatformInput::KeyDown(KeyDownEvent {
-                keystroke: Keystroke {
-                    modifiers: Modifiers::none(),
-                    key: "g".to_string(),
-                    key_char: Some("g".to_string()),
-                },
-                is_held: false,
-                prefer_character_input: false,
-            }),
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: "g".to_string(),
+                key_char: Some("g".to_string()),
+            },
             cx,
         );
     })
@@ -538,8 +534,10 @@ async fn authentik_panel_start_cancel_workspace_selector_and_search_focus_isolat
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("auth-panel").is_some());
-    assert!(cx.debug_bounds("login-email-input").is_none());
-    assert!(cx.debug_bounds("login-password-input").is_none());
+    assert!(cx.debug_bounds("auth-identifier-input").is_some());
+    assert!(cx.debug_bounds("auth-password-input").is_some());
+    assert!(cx.debug_bounds("auth-login-submit-btn").is_some());
+    assert!(cx.debug_bounds("auth-start-btn").is_some());
 
     let start_bounds = cx.debug_bounds("auth-start-btn").unwrap();
     assert!(start_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
@@ -617,4 +615,236 @@ async fn failed_media_surfaces_pending_review_even_when_alert_count_is_zero(
     let mut cx = VisualTestContext::from_window(window.into(), cx);
     cx.run_until_parked();
     assert!(cx.debug_bounds("alert-pending-review").is_some());
+}
+
+#[gpui::test]
+async fn dashboard_clicking_search_while_auth_visible_routes_keys_to_search(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_loc_a, _loc_b, _item_gloves, _item_drill, data) = sample_dashboard_data(0);
+    let auth_starts = Arc::new(AtomicUsize::new(0));
+    let auth_starts_cb = auth_starts.clone();
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = DailyDashboardView::new(data, cx).with_on_auth_start(Arc::new(
+                        move |_, _| {
+                            auth_starts_cb.fetch_add(1, Ordering::SeqCst);
+                        },
+                    ));
+                    view.show_auth_prompt(Some("Sesión expirada".into()), cx);
+                    view
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.focus_target(), FocusTarget::AuthPanel);
+    });
+
+    // Clicking the search input while the auth panel is visible must switch focus_target
+    // so Enter never starts Authentik and Escape clears search instead of auth state.
+    let search_center = cx.debug_bounds("search-filter-box").unwrap().center();
+    cx.simulate_click(search_center, Modifiers::none());
+    cx.run_until_parked();
+
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.focus_target(), FocusTarget::Search);
+    });
+
+    for ch in "guantes".chars() {
+        let s = ch.to_string();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: s.clone(),
+                    key_char: Some(s),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.filters().search_query, "guantes");
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(auth_starts.load(Ordering::SeqCst), 0);
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "escape".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, _| {
+        assert_eq!(dash.filters().search_query, "");
+        assert_eq!(dash.focus_target(), FocusTarget::Search);
+    });
+}
+
+#[gpui::test]
+async fn native_login_form_masks_password_validates_blank_and_submits_without_browser(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_loc_a, _loc_b, _item_gloves, _item_drill, data) = sample_dashboard_data(0);
+    let submitted: Arc<Mutex<Vec<magatzem_ui::NativeLoginRequest>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let submitted_cb = submitted.clone();
+    let sso_starts = Arc::new(AtomicUsize::new(0));
+    let sso_starts_cb = sso_starts.clone();
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    let mut view = DailyDashboardView::new(data, cx)
+                        .with_on_native_login(Arc::new(move |req, _, _| {
+                            submitted_cb.lock().unwrap().push(req);
+                        }))
+                        .with_on_auth_start(Arc::new(move |_, _| {
+                            sso_starts_cb.fetch_add(1, Ordering::SeqCst);
+                        }));
+                    view.show_auth_prompt(Some("Inicia sesión para continuar".into()), cx);
+                    view
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    // Blank submission must fail validation locally and never invoke SSO or login handler.
+    let submit_bounds = cx.debug_bounds("auth-login-submit-btn").unwrap();
+    assert!(submit_bounds.size.height >= gpui::px(QUICK_ACTION_MIN_PX));
+    cx.simulate_click(submit_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(submitted.lock().unwrap().is_empty());
+    assert_eq!(sso_starts.load(Ordering::SeqCst), 0);
+    view.read_with(&cx, |dash, _| {
+        assert!(!dash.auth_submitting());
+    });
+
+    // Type identifier, Tab to password, type secret, submit via Enter (no browser SSO).
+    let id_bounds = cx.debug_bounds("auth-identifier-input").unwrap();
+    cx.simulate_click(id_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    for ch in "operador@almacen.local".chars() {
+        let s = ch.to_string();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: s.clone(),
+                    key_char: Some(s),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+
+    // Submit with blank password should focus password without firing handler.
+    cx.simulate_click(submit_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    assert!(submitted.lock().unwrap().is_empty());
+
+    // Type password into the masked input.
+    let pw_bounds = cx.debug_bounds("auth-password-input").unwrap();
+    cx.simulate_click(pw_bounds.center(), Modifiers::none());
+    cx.run_until_parked();
+    for ch in "S3cr3t!".chars() {
+        let s = ch.to_string();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: s.clone(),
+                    key_char: Some(s),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, cx| {
+        assert_eq!(dash.auth_password_len(cx), "S3cr3t!".len());
+    });
+
+    // Press Enter while password field is focused -> submits native login, never SSO browser.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                keystroke: Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let calls = submitted.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].identifier, "operador@almacen.local");
+    assert_eq!(calls[0].password, "S3cr3t!");
+    assert!(!format!("{:?}", calls[0]).contains("S3cr3t!"));
+    assert_eq!(sso_starts.load(Ordering::SeqCst), 0);
+    view.read_with(&cx, |dash, _| {
+        assert!(dash.auth_submitting());
+    });
+
+    // Hiding the prompt wipes password input from memory immediately.
+    view.update(&mut cx, |dash, cx| dash.hide_auth_prompt(cx));
+    cx.run_until_parked();
+    view.read_with(&cx, |dash, cx| {
+        assert_eq!(dash.auth_password_len(cx), 0);
+        assert!(!dash.auth_submitting());
+    });
 }

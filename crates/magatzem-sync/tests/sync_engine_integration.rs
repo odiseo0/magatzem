@@ -27,7 +27,7 @@ use magatzem_sync::contracts::{
 use magatzem_sync::{
     ApiClientConfig, ApiHttpClient, AuthManager, ConflictDiscardOptions, ConflictReconciler,
     ConflictRetryOptions, GarageMediaClient, InMemorySessionStore, MediaQueueWorker,
-    MediaWorkerConfig, StoredSession, SyncEngine, SyncEngineConfig, SyncError,
+    MediaWorkerConfig, SessionAuthMode, StoredSession, SyncEngine, SyncEngineConfig, SyncError,
     SyncOperationReceipt, SyncOperationStatus,
 };
 use sha2::{Digest, Sha256};
@@ -199,6 +199,7 @@ fn build_engine_with_config(
     config: SyncEngineConfig,
 ) -> SyncEngine {
     let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
+        auth_mode: SessionAuthMode::Oidc,
         access_token: "sync-jwt".to_string(),
         refresh_token: Some("sync-rt".to_string()),
         expires_at: None,
@@ -389,6 +390,7 @@ fn sync_engine_e2e_snapshot_offline_movement_media_chain_and_atomic_cursor_swap(
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
+                    categories: Vec::new(),
                     items: vec![sample_item_dto(ws_id, item_id, loc_id, 1)],
                     item_uoms: vec![],
                     stock_balances: vec![StockBalanceDto {
@@ -718,6 +720,7 @@ fn sync_engine_handles_410_resync_transient_503_release_403_pause_and_disk_crash
                     updated_at: ts.clone(),
                 }],
                 suppliers: vec![],
+                categories: Vec::new(),
                 items: vec![magatzem_storage::ItemProjection {
                     id: item_id,
                     workspace_id: ws_id,
@@ -885,6 +888,7 @@ fn sync_engine_handles_410_resync_transient_503_release_403_pause_and_disk_crash
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
+                    categories: Vec::new(),
                     items: vec![sample_item_dto(ws_id, item_id, loc_id, 2)],
                     item_uoms: vec![],
                     stock_balances: vec![StockBalanceDto {
@@ -1138,6 +1142,7 @@ fn reconcile_handles_insufficient_stock_version_conflict_forbidden_dependents_an
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
+                    categories: Vec::new(),
                     items: vec![sample_item_dto(ws_id, item_id, loc_id, st.item_version)],
                     item_uoms: vec![],
                     stock_balances: vec![StockBalanceDto {
@@ -1763,6 +1768,7 @@ fn sync_engine_guards_stalled_changes_cursor_and_does_not_skip_deltas() {
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
+                    categories: Vec::new(),
                     items: vec![sample_item_dto(ws_id, item_id, loc_id, 1)],
                     item_uoms: vec![],
                     stock_balances: vec![StockBalanceDto {
@@ -1943,6 +1949,7 @@ fn sync_engine_bootstrap_discovers_multi_workspace_preferred_archived_and_mismat
                     generated_at: "2026-12-18T03:00:00Z".to_string(),
                     workspace: ws,
                     locations: vec![],
+categories: vec![],
                     suppliers: vec![],
                     items: vec![],
                     item_uoms: vec![],
@@ -2050,6 +2057,7 @@ fn reconcile_phase1_404_resolve_allows_retry_and_discard_with_notice() {
                     workspace: sample_workspace_dto(ws_id, WorkspacePermissions::owner_all()),
                     locations: vec![sample_location_dto(ws_id, loc_id)],
                     suppliers: vec![],
+                    categories: Vec::new(),
                     items: vec![sample_item_dto(ws_id, item_id, loc_id, 1)],
                     item_uoms: vec![],
                     stock_balances: vec![StockBalanceDto {

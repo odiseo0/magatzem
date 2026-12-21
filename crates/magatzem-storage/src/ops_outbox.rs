@@ -2986,6 +2986,8 @@ pub struct ResolveIncidentPayload {
     pub status: IncidentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
 }
 
 /// Signed delta per `(item_id, location_id)` persisted in `cycle_count_submit` local intent.
@@ -3018,6 +3020,8 @@ pub(crate) struct IncidentResolveIntent {
     pub incident_id: Uuid,
     pub status: IncidentStatus,
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
     pub resolved_at: String,
 }
 
@@ -3271,6 +3275,7 @@ impl Storage {
                 unknown_epc,
                 photo_media_id: input.photo_media_id,
                 notes,
+                resolution_note: None,
                 status: IncidentStatus::Open,
                 actor_user_id: None,
                 resolved_by_user_id: None,
@@ -3365,12 +3370,14 @@ impl Storage {
             incident_id: input.incident_id,
             status: input.status,
             notes: notes.clone(),
+            resolution_note: None,
         };
         let intent = IncidentResolveIntent {
             workspace_id: input.workspace_id,
             incident_id: input.incident_id,
             status: input.status,
             notes,
+            resolution_note: None,
             resolved_at: now.clone(),
         };
         let op_id = insert_outbox_with_intent_in_tx(
@@ -3542,6 +3549,8 @@ pub struct ReceiveRestockLineInputPayload {
     pub capture_method: Option<CaptureMethod>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discrepancy_incident_id: Option<Uuid>,
 }
 
 /// Wire payload for `ReceiveRestockOrder` (`SyncReceiveRestockOrderPayload`).
@@ -4105,6 +4114,7 @@ impl Storage {
                         "{prefix}: contado {} vs solicitado {} (diferencia {:+}).",
                         line.counted_qty, order_item.requested_qty, discrepancy
                     )),
+                    resolution_note: None,
                     status: IncidentStatus::Open,
                     actor_user_id: None,
                     resolved_by_user_id: None,
@@ -4126,6 +4136,7 @@ impl Storage {
                 currency: currency.clone(),
                 capture_method: line.capture_method,
                 operation_id: Some(line_op_id),
+                discrepancy_incident_id: None,
             });
             line_receipts.push(RestockReceiveItemReceipt {
                 order_item_id: order_item.id,

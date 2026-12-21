@@ -2,18 +2,19 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use magatzem_core::{CaptureMethod, CountingUnit, ItemKind, WorkspacePermissions};
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
-    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
-    render_filter_chip, render_numeric_input, render_page_header, render_status_badge,
-    render_table_columns_header_with_inset, render_table_scroll_wrap, render_table_shell,
-    render_tech_tag, render_text_field, table_min_width_px,
+    ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn, TextInput,
+    TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_button, render_empty_state, render_feedback_banner, render_filter_chip,
+    render_page_header, render_status_badge, render_table_columns_header_with_inset,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, table_min_width_px,
 };
 use crate::dashboard::{HidKeyHandler, unit_label_es};
 use crate::fonts::FONT_UI;
@@ -104,6 +105,12 @@ pub struct ReceiveOrderRequest {
 pub type SubmitReceiveOrderHandler =
     Arc<dyn Fn(ReceiveOrderRequest, &mut Window, &mut App) + Send + Sync>;
 
+struct ReceivingLineInputs {
+    counted: Entity<TextInput>,
+    batch_code: Entity<TextInput>,
+    expires_at: Entity<TextInput>,
+}
+
 /// Momento 4 (~2 min): Blind Receiving (`blind_receiving` hides `requested_qty` prior to confirm,
 /// discloses `batch_code` + `expires_at` strictly for `expirable_consumable`, supports HID scanning).
 pub struct ReceivingView {
@@ -111,28 +118,244 @@ pub struct ReceivingView {
     data: ReceivingData,
     selected_line: usize,
     focus_field: ReceivingFocusField,
+    line_inputs: Vec<ReceivingLineInputs>,
+    pending_focus: bool,
     feedback: Option<SharedString>,
     on_submit_receive: Option<SubmitReceiveOrderHandler>,
+    on_toast: Option<ToastSink>,
     on_hid_key: Option<HidKeyHandler>,
 }
 
 impl ReceivingView {
     #[must_use]
     pub fn new(data: ReceivingData, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut view = Self {
             focus_handle: cx.focus_handle(),
             data,
             selected_line: 0,
             focus_field: ReceivingFocusField::None,
+            line_inputs: Vec::new(),
+            pending_focus: false,
             feedback: None,
             on_submit_receive: None,
+            on_toast: None,
             on_hid_key: None,
+        };
+        view.rebuild_line_inputs(cx);
+        view
+    }
+
+    fn rebuild_line_inputs(&mut self, cx: &mut Context<Self>) {
+        let Some(order) = self.selected_order().cloned() else {
+            self.line_inputs.clear();
+            return;
+        };
+        self.line_inputs = order
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(idx, line)| {
+                let weak_qty = cx.weak_entity();
+                let weak_qty_focus = cx.weak_entity();
+                let qty_id = ElementId::Name(format!("recv-counted-{idx}").into());
+                let qty_sel = format!("recv-counted-{idx}");
+                let counted_init = line.counted_text.clone();
+                let counted = cx.new(|cx| {
+                    let input_id = cx.entity_id();
+                    TextInput::new(qty_id, "0", cx)
+                        .with_debug_selector(qty_sel)
+                        .with_style(TextInputStyle::Numeric)
+                        .with_filter(InputFilter::Integer)
+                        .with_initial_value(counted_init)
+                        .on_focus(move |_window, cx| {
+                            let weak = weak_qty_focus.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this
+                                        .line_inputs
+                                        .get(idx)
+                                        .is_some_and(|li| li.counted.entity_id() == input_id)
+                                    {
+                                        this.selected_line = idx;
+                                        this.focus_field = ReceivingFocusField::CountedQty;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        })
+                        .on_change(move |_text, _window, cx| {
+                            let weak = weak_qty.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(li) = this
+                                        .line_inputs
+                                        .get(idx)
+                                        .filter(|li| li.counted.entity_id() == input_id)
+                                    {
+                                        let val = li.counted.read(cx).value().to_string();
+                                        if let Some(ord) = this.selected_order_mut()
+                                            && let Some(l) = ord.lines.get_mut(idx)
+                                        {
+                                            l.counted_text = val;
+                                            this.selected_line = idx;
+                                            this.focus_field = ReceivingFocusField::CountedQty;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                });
+
+                let weak_batch = cx.weak_entity();
+                let weak_batch_focus = cx.weak_entity();
+                let batch_sel = format!("recv-batch-code-{idx}");
+                let batch_init = line.batch_code.clone();
+                let batch_code = cx.new(|cx| {
+                    let input_id = cx.entity_id();
+                    TextInput::new(ElementId::Name(batch_sel.clone().into()), "Ej. LOT-2026-01", cx)
+                        .with_debug_selector(batch_sel)
+                        .with_label("Lote *")
+                        .with_initial_value(batch_init)
+                        .on_focus(move |_window, cx| {
+                            let weak = weak_batch_focus.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this
+                                        .line_inputs
+                                        .get(idx)
+                                        .is_some_and(|li| li.batch_code.entity_id() == input_id)
+                                    {
+                                        this.selected_line = idx;
+                                        this.focus_field = ReceivingFocusField::BatchCode;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        })
+                        .on_change(move |_text, _window, cx| {
+                            let weak = weak_batch.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(li) = this
+                                        .line_inputs
+                                        .get(idx)
+                                        .filter(|li| li.batch_code.entity_id() == input_id)
+                                    {
+                                        let val = li.batch_code.read(cx).value().to_string();
+                                        if let Some(ord) = this.selected_order_mut()
+                                            && let Some(l) = ord.lines.get_mut(idx)
+                                        {
+                                            l.batch_code = val;
+                                            this.selected_line = idx;
+                                            this.focus_field = ReceivingFocusField::BatchCode;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                });
+
+                let weak_exp = cx.weak_entity();
+                let weak_exp_focus = cx.weak_entity();
+                let expiry_sel = format!("recv-batch-expiry-{idx}");
+                let expiry_init = line.expires_at.clone();
+                let expires_at = cx.new(|cx| {
+                    let input_id = cx.entity_id();
+                    TextInput::new(ElementId::Name(expiry_sel.clone().into()), "2027-06-30", cx)
+                        .with_debug_selector(expiry_sel)
+                        .with_label("Caducidad (AAAA-MM-DD) *")
+                        .with_filter(InputFilter::DateIso)
+                        .with_max_len(10)
+                        .with_initial_value(expiry_init)
+                        .on_focus(move |_window, cx| {
+                            let weak = weak_exp_focus.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this
+                                        .line_inputs
+                                        .get(idx)
+                                        .is_some_and(|li| li.expires_at.entity_id() == input_id)
+                                    {
+                                        this.selected_line = idx;
+                                        this.focus_field = ReceivingFocusField::ExpiresAt;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        })
+                        .on_change(move |_text, _window, cx| {
+                            let weak = weak_exp.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(li) = this
+                                        .line_inputs
+                                        .get(idx)
+                                        .filter(|li| li.expires_at.entity_id() == input_id)
+                                    {
+                                        let val = li.expires_at.read(cx).value().to_string();
+                                        if let Some(ord) = this.selected_order_mut()
+                                            && let Some(l) = ord.lines.get_mut(idx)
+                                        {
+                                            l.expires_at = val;
+                                            this.selected_line = idx;
+                                            this.focus_field = ReceivingFocusField::ExpiresAt;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                });
+
+                ReceivingLineInputs {
+                    counted,
+                    batch_code,
+                    expires_at,
+                }
+            })
+            .collect();
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.line_inputs.iter().any(|li| {
+            li.counted.read(cx).is_focused(window)
+                || li.batch_code.read(cx).is_focused(window)
+                || li.expires_at.read(cx).is_focused(window)
+        })
+    }
+
+    fn flush_line_inputs(&mut self, cx: &App) {
+        let values: Vec<(String, String, String)> = self
+            .line_inputs
+            .iter()
+            .map(|li| {
+                (
+                    li.counted.read(cx).value().to_string(),
+                    li.batch_code.read(cx).value().to_string(),
+                    li.expires_at.read(cx).value().to_string(),
+                )
+            })
+            .collect();
+        if let Some(order) = self.selected_order_mut() {
+            for (line, (counted, batch, exp)) in order.lines.iter_mut().zip(values) {
+                line.counted_text = counted;
+                line.batch_code = batch;
+                line.expires_at = exp;
+            }
         }
     }
 
     #[must_use]
     pub fn with_on_submit_receive(mut self, handler: SubmitReceiveOrderHandler) -> Self {
         self.on_submit_receive = Some(handler);
+        self
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
         self
     }
 
@@ -146,6 +369,7 @@ impl ReceivingView {
         self.data = data;
         self.selected_line = 0;
         self.focus_field = ReceivingFocusField::None;
+        self.rebuild_line_inputs(cx);
         cx.notify();
     }
 
@@ -155,6 +379,7 @@ impl ReceivingView {
             self.selected_line = 0;
             self.focus_field = ReceivingFocusField::None;
             self.feedback = None;
+            self.rebuild_line_inputs(cx);
             cx.notify();
         }
     }
@@ -162,11 +387,21 @@ impl ReceivingView {
     pub fn select_line(&mut self, idx: usize, field: ReceivingFocusField, cx: &mut Context<Self>) {
         self.selected_line = idx;
         self.focus_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -191,12 +426,22 @@ impl ReceivingView {
         if let Some(order) = self.selected_order_mut()
             && let Some(line) = order.lines.get_mut(line_idx)
         {
-            line.counted_text = counted_text;
-            if let Some(bc) = batch_code {
+            line.counted_text = counted_text.clone();
+            if let Some(bc) = batch_code.clone() {
                 line.batch_code = bc;
             }
-            if let Some(exp) = expires_at {
+            if let Some(exp) = expires_at.clone() {
                 line.expires_at = exp;
+            }
+            if let Some(li) = self.line_inputs.get(line_idx) {
+                li.counted
+                    .update(cx, |i, cx| i.set_value(counted_text, None, cx));
+                if let Some(bc) = batch_code {
+                    li.batch_code.update(cx, |i, cx| i.set_value(bc, None, cx));
+                }
+                if let Some(exp) = expires_at {
+                    li.expires_at.update(cx, |i, cx| i.set_value(exp, None, cx));
+                }
             }
             cx.notify();
         }
@@ -204,32 +449,35 @@ impl ReceivingView {
 
     pub fn submit_receive(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_use() {
-            self.feedback =
-                Some("Sin permiso 'inventory_use' para confirmar recepciones.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para confirmar recepciones.".into()),
+                cx,
+            );
             return false;
         }
+        self.flush_line_inputs(cx);
         let Some(order) = self.selected_order().cloned() else {
-            self.feedback = Some("No hay una orden de reposición seleccionada.".into());
-            cx.notify();
+            self.set_feedback(Some("No hay una orden de reposición seleccionada.".into()), cx);
             return false;
         };
         if !matches!(
             order.status,
             RestockOrderStatusVm::Sent | RestockOrderStatusVm::Receiving
         ) {
-            self.feedback = Some("Solo se pueden recibir órdenes enviadas o en recepción.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Solo se pueden recibir órdenes enviadas o en recepción.".into()),
+                cx,
+            );
             return false;
         }
 
         let mut req_lines = Vec::with_capacity(order.lines.len());
         for line in &order.lines {
             let Ok(counted_qty) = line.counted_text.trim().parse::<u32>() else {
-                self.feedback = Some(
-                    format!("Cantidad contada inválida para '{}'.", line.item_name).into(),
+                self.set_feedback(
+                    Some(format!("Cantidad contada inválida para '{}'.", line.item_name).into()),
+                    cx,
                 );
-                cx.notify();
                 return false;
             };
             let batch_code = non_empty(&line.batch_code);
@@ -238,14 +486,16 @@ impl ReceivingView {
                 && line.item_kind == ItemKind::ExpirableConsumable
                 && (batch_code.is_none() || expires_at.as_deref().is_none_or(|d| !is_iso_date(d)))
             {
-                self.feedback = Some(
-                    format!(
-                        "'{}' es caducable: ingresa código de lote y vencimiento (AAAA-MM-DD).",
-                        line.item_name
-                    )
-                    .into(),
+                self.set_feedback(
+                    Some(
+                        format!(
+                            "'{}' es caducable: ingresa código de lote y vencimiento (AAAA-MM-DD).",
+                            line.item_name
+                        )
+                        .into(),
+                    ),
+                    cx,
                 );
-                cx.notify();
                 return false;
             }
             let unit_cost = non_empty(&line.unit_cost);
@@ -316,127 +566,35 @@ impl ReceivingView {
             line.capture_method = CaptureMethod::Barcode;
             let name = line.item_name.clone();
             self.selected_line = idx;
-            self.feedback = Some(format!("Escaneado +1: {name} ({next})").into());
-            cx.notify();
+            if let Some(li) = self.line_inputs.get(idx) {
+                li.counted
+                    .update(cx, |i, cx| i.set_value(next.to_string(), None, cx));
+            }
+            self.set_feedback(Some(format!("Escaneado +1: {name} ({next})").into()), cx);
         }
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.focus_field = ReceivingFocusField::None;
+            let fh = self.focus_handle.clone();
+            window.focus(&fh, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if self.focus_field == ReceivingFocusField::None
+            && !self.any_input_focused(window, cx)
             && let Some(hid) = self.on_hid_key.as_ref()
             && let Some(code) = hid(event)
         {
             self.apply_hid_scan(&code, cx);
-            return;
-        }
-
-        let target_line = self.selected_line;
-        let field = self.focus_field;
-        if field == ReceivingFocusField::None {
-            return;
-        }
-
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if let Some(order) = self.selected_order_mut()
-                && let Some(line) = order.lines.get_mut(target_line)
-            {
-                let buf = match field {
-                    ReceivingFocusField::CountedQty => Some(&mut line.counted_text),
-                    ReceivingFocusField::BatchCode => Some(&mut line.batch_code),
-                    ReceivingFocusField::ExpiresAt => Some(&mut line.expires_at),
-                    ReceivingFocusField::UnitCost => Some(&mut line.unit_cost),
-                    ReceivingFocusField::None => None,
-                };
-                if let Some(s) = buf
-                    && s.pop().is_some()
-                {
-                    cx.notify();
-                }
-            }
-            return;
-        }
-
-        if is_paste_shortcut(event) {
-            let pasted = match field {
-                ReceivingFocusField::CountedQty => {
-                    read_clipboard_sanitized(cx, |c| c.is_ascii_digit())
-                }
-                ReceivingFocusField::ExpiresAt => {
-                    read_clipboard_sanitized(cx, |c| c.is_ascii_digit() || c == '-')
-                }
-                ReceivingFocusField::UnitCost => read_clipboard_sanitized(cx, |c| {
-                    c.is_ascii_digit() || c == '.' || c == ','
-                }),
-                ReceivingFocusField::BatchCode => read_clipboard_sanitized(cx, |_| true),
-                ReceivingFocusField::None => None,
-            };
-            if let Some(text) = pasted
-                && let Some(order) = self.selected_order_mut()
-                && let Some(line) = order.lines.get_mut(target_line)
-            {
-                match field {
-                    ReceivingFocusField::CountedQty => {
-                        if line.counted_text == "0" {
-                            line.counted_text.clear();
-                        }
-                        line.counted_text.push_str(&text);
-                    }
-                    ReceivingFocusField::BatchCode => line.batch_code.push_str(&text),
-                    ReceivingFocusField::ExpiresAt => line.expires_at.push_str(&text),
-                    ReceivingFocusField::UnitCost => line.unit_cost.push_str(&text),
-                    ReceivingFocusField::None => {}
-                }
-                cx.notify();
-            }
-            return;
-        }
-
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| !c.is_control())
-            && let Some(order) = self.selected_order_mut()
-            && let Some(line) = order.lines.get_mut(target_line)
-        {
-            match field {
-                ReceivingFocusField::CountedQty if text.chars().all(|c| c.is_ascii_digit()) => {
-                    if line.counted_text == "0" {
-                        line.counted_text.clear();
-                    }
-                    line.counted_text.push_str(text);
-                    cx.notify();
-                }
-                ReceivingFocusField::BatchCode => {
-                    line.batch_code.push_str(text);
-                    cx.notify();
-                }
-                ReceivingFocusField::ExpiresAt => {
-                    line.expires_at.push_str(text);
-                    cx.notify();
-                }
-                ReceivingFocusField::UnitCost => {
-                    line.unit_cost.push_str(text);
-                    cx.notify();
-                }
-                _ => {}
-            }
+            cx.stop_propagation();
         }
     }
 }
@@ -448,7 +606,17 @@ impl Focusable for ReceivingView {
 }
 
 impl Render for ReceivingView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = match (self.line_inputs.get(self.selected_line), self.focus_field) {
+                (Some(li), ReceivingFocusField::CountedQty) => li.counted.focus_handle(cx),
+                (Some(li), ReceivingFocusField::BatchCode) => li.batch_code.focus_handle(cx),
+                (Some(li), ReceivingFocusField::ExpiresAt) => li.expires_at.focus_handle(cx),
+                _ => self.focus_handle.clone(),
+            };
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let current = self.selected_order().cloned();
 
@@ -525,8 +693,6 @@ impl Render for ReceivingView {
                 for (idx, line) in order.lines.iter().enumerate() {
                     let is_expirable = line.item_kind == ItemKind::ExpirableConsumable;
                     let expected_sel = format!("recv-expected-qty-{idx}");
-                    let batch_sel = format!("recv-batch-code-{idx}");
-                    let expiry_sel = format!("recv-batch-expiry-{idx}");
                     let discrepancy = line.discrepancy_qty;
                     let is_selected = self.selected_line == idx;
 
@@ -651,25 +817,12 @@ impl Render for ReceivingView {
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .justify_center()
-                                                    .child(render_numeric_input(
-                                                        p,
-                                                        ElementId::Name(
-                                                            format!("recv-counted-{idx}").into(),
-                                                        ),
-                                                        None,
-                                                        &line.counted_text,
-                                                        is_selected
-                                                            && self.focus_field
-                                                                == ReceivingFocusField::CountedQty,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.select_line(
-                                                                idx,
-                                                                ReceivingFocusField::CountedQty,
-                                                                cx,
-                                                            );
-                                                            this.focus_handle.focus(window, cx);
-                                                        }),
-                                                    )),
+                                                    .when_some(
+                                                        self.line_inputs
+                                                            .get(idx)
+                                                            .map(|li| li.counted.clone()),
+                                                        |el, inp| el.child(inp),
+                                                    ),
                                             )
                                             // Col 5: DIFERENCIA (only when not blind)
                                             .when(reveal_expected, |row| {
@@ -702,52 +855,24 @@ impl Render for ReceivingView {
                                             }),
                                     )
                                     .when(is_expirable, |el| {
-                                        el.child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .gap_3()
-                                                .child(div().w(px(210.0)).child(render_text_field(
-                                                    p,
-                                                    ElementId::Name(batch_sel.clone().into()),
-                                                    Some(batch_sel),
-                                                    "Lote *",
-                                                    &line.batch_code,
-                                                    "Ej. LOT-2026-01",
-                                                    is_selected
-                                                        && self.focus_field
-                                                            == ReceivingFocusField::BatchCode,
-                                                    None,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.select_line(
-                                                            idx,
-                                                            ReceivingFocusField::BatchCode,
-                                                            cx,
-                                                        );
-                                                        this.focus_handle.focus(window, cx);
-                                                    }),
-                                                )))
-                                                .child(div().w(px(210.0)).child(render_text_field(
-                                                    p,
-                                                    ElementId::Name(expiry_sel.clone().into()),
-                                                    Some(expiry_sel),
-                                                    "Caducidad (AAAA-MM-DD) *",
-                                                    &line.expires_at,
-                                                    "2027-06-30",
-                                                    is_selected
-                                                        && self.focus_field
-                                                            == ReceivingFocusField::ExpiresAt,
-                                                    None,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.select_line(
-                                                            idx,
-                                                            ReceivingFocusField::ExpiresAt,
-                                                            cx,
-                                                        );
-                                                        this.focus_handle.focus(window, cx);
-                                                    }),
-                                                ))),
-                                        )
+                                        el.when_some(self.line_inputs.get(idx), |el2, li| {
+                                            el2.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap_3()
+                                                    .child(
+                                                        div()
+                                                            .w(px(210.0))
+                                                            .child(li.batch_code.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(210.0))
+                                                            .child(li.expires_at.clone()),
+                                                    ),
+                                            )
+                                        })
                                     }),
                             ),
                     );
@@ -818,8 +943,10 @@ impl Render for ReceivingView {
                 }),
             ))
             .child(order_pills)
-            .when_some(self.feedback.clone(), |el, msg| {
-                el.child(render_feedback_banner(p, None, msg))
+            .when(self.on_toast.is_none(), |el| {
+                el.when_some(self.feedback.clone(), |el2, msg| {
+                    el2.child(render_feedback_banner(p, None, msg))
+                })
             })
             .child(table)
     }

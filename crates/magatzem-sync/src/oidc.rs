@@ -989,6 +989,7 @@ mod tests {
             issuer_url: "https://auth.example.com/application/o/magatzem/".to_string(),
             audience: "magatzem-api".to_string(),
             client_id: Some("magatzem-desktop-public".to_string()),
+            native_login_enabled: true,
         };
         let mut flow = OidcFlowConfig::default();
         assert_eq!(

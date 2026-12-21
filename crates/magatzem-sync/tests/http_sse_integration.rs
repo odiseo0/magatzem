@@ -10,7 +10,8 @@ use magatzem_core::{
     WorkspacePermissions, WorkspaceRole,
 };
 use magatzem_sync::contracts::{
-    AbcClassificationDto, AbcSkuEntryDto, AuthPublicConfigDto, CreateIntegrationTokenRequestDto,
+    AbcClassificationDto, AbcSkuEntryDto, AuthLoginRequestDto, AuthLogoutRequestDto,
+    AuthPublicConfigDto, AuthRefreshRequestDto, AuthTokenPairDto, CreateIntegrationTokenRequestDto,
     CreatedIntegrationTokenDto, IntegrationTokenListResponseDto, IntegrationTokenViewDto,
     MemberListResponseDto, OidcDiscoveryDocument, OidcTokenResponse,
     ReplenishmentRecommendationDto, ReplenishmentRecommendationsDto, RfidTagDto, SyncAudienceDto,
@@ -20,8 +21,8 @@ use magatzem_sync::contracts::{
 };
 use magatzem_sync::{
     ApiClientConfig, ApiHttpClient, AuthManager, BackoffPolicy, InMemorySessionStore,
-    OidcFlowConfig, PreparedOidcLogin, SessionStore, SseClient, SseConfig, SseEvent,
-    SseExitReason, StopSignal, StoredSession, SyncError, SyncOperationReceipt,
+    OidcFlowConfig, PreparedOidcLogin, SessionAuthMode, SessionStore, SseClient, SseConfig,
+    SseEvent, SseExitReason, StopSignal, StoredSession, SyncError, SyncOperationReceipt,
     SyncOperationStatus, validate_api_base_url,
 };
 use uuid::Uuid;
@@ -175,6 +176,7 @@ fn sample_stored_session(
     token_endpoint: Option<String>,
 ) -> StoredSession {
     StoredSession {
+        auth_mode: SessionAuthMode::Oidc,
         access_token: access_token.to_string(),
         refresh_token: Some(refresh_token.to_string()),
         expires_at: None,
@@ -299,6 +301,7 @@ fn http_client_end_to_end_login_workspace_sync_and_errors() {
                     issuer_url: oidc_issuer_url.clone(),
                     audience: "magatzem-desktop".to_string(),
                     client_id: Some("magatzem-desktop".to_string()),
+                    native_login_enabled: true,
                 };
                 write_json_response(&mut stream, 200, "OK", &serde_json::to_string(&cfg).unwrap());
             }
@@ -341,6 +344,7 @@ fn http_client_end_to_end_login_workspace_sync_and_errors() {
                     generated_at: "2026-12-18T03:00:00Z".to_string(),
                     workspace: sample_workspace(ws_id),
                     locations: vec![],
+categories: vec![],
                     suppliers: vec![],
                     items: vec![],
                     item_uoms: vec![],
@@ -1319,4 +1323,231 @@ fn http_client_executes_phase2_online_only_routes_headers_and_403_503() {
         http.fetch_weekly_kpis(ws_id),
         Err(SyncError::Api { status: 503, .. })
     ));
+}
+
+#[test]
+fn native_login_refresh_and_logout_flow_preserves_session_on_503() {
+    let ws_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+    let dev_id = Uuid::now_v7();
+    let refresh_mode = Arc::new(AtomicUsize::new(0)); // 0=ok, 1=503, 2=401
+    let rm_srv = Arc::clone(&refresh_mode);
+    let logout_calls = Arc::new(AtomicUsize::new(0));
+    let lc_srv = Arc::clone(&logout_calls);
+    let seen_logout_rt: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let rt_srv = Arc::clone(&seen_logout_rt);
+
+    let profile = UserProfileDto {
+        user_id,
+        email: "op@magatzem.local".to_string(),
+        full_name: "Operador Nativo".to_string(),
+        status: "active".to_string(),
+        workspaces: vec![WorkspaceSummaryDto {
+            workspace_id: ws_id,
+            name: "Almacén Central".to_string(),
+            time_zone: "UTC".to_string(),
+            default_currency: "USD".to_string(),
+            status: "active".to_string(),
+            role: WorkspaceRole::Owner,
+            inventory_read: PermissionGrant::Granted,
+            inventory_use: PermissionGrant::Granted,
+            inventory_manage: PermissionGrant::Granted,
+            analytics_read: PermissionGrant::Granted,
+        }],
+    };
+    let profile_srv = profile.clone();
+
+    let server = MockServer::spawn(move |req, mut stream| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/v1/auth/login") => {
+                assert!(req.header("x-workspace-id").is_none());
+                let body: AuthLoginRequestDto = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body.identifier, "op@magatzem.local");
+                assert_eq!(body.password, "pw-secret-1");
+                let pair = AuthTokenPairDto {
+                    token_type: "Bearer".to_string(),
+                    access_token: "nat-at-1".to_string(),
+                    refresh_token: "nat-rt-1".to_string(),
+                    expires_at: "2099-01-01T00:00:00Z".to_string(),
+                    expires_in: 900,
+                    user: profile_srv.clone(),
+                };
+                write_json_response(&mut stream, 200, "OK", &serde_json::to_string(&pair).unwrap());
+            }
+            ("POST", "/v1/auth/refresh") => {
+                let body: AuthRefreshRequestDto = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body.refresh_token, "nat-rt-1");
+                match rm_srv.load(Ordering::SeqCst) {
+                    1 => write_json_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        r#"{"error":{"code":"INTERNAL_ERROR","message":"db unavailable"}}"#,
+                    ),
+                    2 => write_json_response(
+                        &mut stream,
+                        401,
+                        "Unauthorized",
+                        r#"{"error":{"code":"UNAUTHORIZED","message":"revoked"}}"#,
+                    ),
+                    _ => {
+                        let pair = AuthTokenPairDto {
+                            token_type: "Bearer".to_string(),
+                            access_token: "nat-at-2".to_string(),
+                            refresh_token: "nat-rt-2".to_string(),
+                            expires_at: "2099-01-01T01:00:00Z".to_string(),
+                            expires_in: 900,
+                            user: profile_srv.clone(),
+                        };
+                        write_json_response(
+                            &mut stream,
+                            200,
+                            "OK",
+                            &serde_json::to_string(&pair).unwrap(),
+                        );
+                    }
+                }
+            }
+            ("POST", "/v1/auth/logout") => {
+                lc_srv.fetch_add(1, Ordering::SeqCst);
+                let body: AuthLogoutRequestDto = serde_json::from_slice(&req.body).unwrap();
+                *rt_srv.lock().unwrap() = body.refresh_token;
+                write_json_response(&mut stream, 200, "OK", r#"{"revoked":true}"#);
+            }
+            _ => write_json_response(&mut stream, 404, "Not Found", "{}"),
+        }
+    });
+
+    let store = Arc::new(InMemorySessionStore::new());
+    let auth = Arc::new(AuthManager::new(store.clone()));
+    let http = ApiHttpClient::new(
+        ApiClientConfig::new(&server.base_url, dev_id).unwrap(),
+        Arc::clone(&auth),
+    );
+
+    let pair = http
+        .login_with_credentials("op@magatzem.local", "pw-secret-1")
+        .unwrap();
+    let stored = StoredSession::from_native_token_pair(pair, Some(ws_id));
+    auth.store_session(stored).unwrap();
+    assert_eq!(store.load().unwrap().unwrap().auth_mode, SessionAuthMode::Native);
+
+    // 503 during refresh must NOT clear the stored session.
+    refresh_mode.store(1, Ordering::SeqCst);
+    let err = auth.refresh_after_unauthorized("nat-at-1", &http).unwrap_err();
+    assert!(matches!(err, SyncError::Api { status: 503, .. }));
+    assert!(store.load().unwrap().is_some());
+
+    // 200 rotates tokens and preserves Native auth_mode.
+    refresh_mode.store(0, Ordering::SeqCst);
+    let refreshed = auth.refresh_after_unauthorized("nat-at-1", &http).unwrap();
+    assert_eq!(refreshed.access_token, "nat-at-2");
+    assert_eq!(refreshed.refresh_token.as_deref(), Some("nat-rt-2"));
+    assert_eq!(refreshed.auth_mode, SessionAuthMode::Native);
+
+    // logout() posts the native refresh token remotely and clears local store.
+    http.logout().unwrap();
+    assert_eq!(logout_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(seen_logout_rt.lock().unwrap().as_deref(), Some("nat-rt-2"));
+    assert!(store.load().unwrap().is_none());
+}
+
+#[test]
+fn sse_revoked_token_expired_triggers_refresh_and_reconnects_and_forbidden_exits() {
+    let ws_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+    let dev_id = Uuid::now_v7();
+    let sse_attempt = Arc::new(AtomicUsize::new(0));
+    let sa_srv = Arc::clone(&sse_attempt);
+    let refresh_calls = Arc::new(AtomicUsize::new(0));
+    let rc_srv = Arc::clone(&refresh_calls);
+
+    let profile = UserProfileDto {
+        user_id,
+        email: "op@magatzem.local".to_string(),
+        full_name: "Operador SSE".to_string(),
+        status: "active".to_string(),
+        workspaces: vec![],
+    };
+
+    let server = MockServer::spawn(move |req, mut stream| {
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/v1/auth/refresh") => {
+                rc_srv.fetch_add(1, Ordering::SeqCst);
+                let body: AuthRefreshRequestDto = serde_json::from_slice(&req.body).unwrap();
+                assert_eq!(body.refresh_token, "sse-rt-1");
+                let pair = AuthTokenPairDto {
+                    token_type: "Bearer".to_string(),
+                    access_token: "sse-at-2".to_string(),
+                    refresh_token: "sse-rt-2".to_string(),
+                    expires_at: "2099-01-01T01:00:00Z".to_string(),
+                    expires_in: 900,
+                    user: profile.clone(),
+                };
+                write_json_response(&mut stream, 200, "OK", &serde_json::to_string(&pair).unwrap());
+            }
+            ("GET", "/v1/sync/stream") => {
+                let n = sa_srv.fetch_add(1, Ordering::SeqCst);
+                let auth_hdr = req.header("authorization").unwrap_or_default().to_string();
+                let payload = if n == 0 {
+                    assert_eq!(auth_hdr, "Bearer sse-at-1");
+                    "event: revoked\ndata: {\"reason\":\"token_expired\"}\n\n"
+                } else {
+                    assert_eq!(auth_hdr, "Bearer sse-at-2");
+                    "event: revoked\ndata: {\"code\":\"FORBIDDEN_PERMISSION\"}\n\n"
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{payload}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            _ => write_json_response(&mut stream, 404, "Not Found", "{}"),
+        }
+    });
+
+    let store = Arc::new(InMemorySessionStore::with_session(StoredSession {
+        auth_mode: SessionAuthMode::Native,
+        access_token: "sse-at-1".to_string(),
+        refresh_token: Some("sse-rt-1".to_string()),
+        expires_at: None,
+        workspace_id: Some(ws_id),
+        user_email: Some("op@magatzem.local".to_string()),
+        user_full_name: Some("Operador SSE".to_string()),
+        issuer_url: None,
+        token_endpoint: None,
+        client_id: None,
+    }));
+    let auth = Arc::new(AuthManager::new(store.clone()));
+    let http = ApiHttpClient::new(
+        ApiClientConfig::new(&server.base_url, dev_id).unwrap(),
+        auth,
+    );
+    let sse = SseClient::new(
+        http,
+        SseConfig {
+            connect_timeout: Duration::from_secs(2),
+            response_header_timeout: Duration::from_secs(2),
+            read_poll_interval: Duration::from_millis(100),
+            max_stream_duration: Duration::from_secs(5),
+            backoff: BackoffPolicy {
+                initial: Duration::from_millis(10),
+                max: Duration::from_millis(50),
+                multiplier: 2,
+            },
+        },
+    );
+
+    let mut events = Vec::new();
+    let stop = StopSignal::new();
+    let exit = sse.run(ws_id, None, &stop, |ev| {
+        events.push(ev);
+    }).unwrap();
+
+    assert_eq!(exit, SseExitReason::PermissionRevoked);
+    assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sse_attempt.load(Ordering::SeqCst), 2);
+    assert!(events.iter().any(|e| matches!(e, SseEvent::PermissionRevoked)));
+    assert_eq!(store.load().unwrap().unwrap().access_token, "sse-at-2");
 }

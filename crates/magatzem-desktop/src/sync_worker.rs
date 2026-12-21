@@ -23,8 +23,8 @@ use magatzem_sync::contracts::{
 use magatzem_sync::{
     ApiClientConfig, ApiHttpClient, AuthManager, ConflictDiscardOptions, ConflictReconciler,
     ConflictRetryOptions, GarageMediaClient, MediaQueueWorker, MediaWorkerConfig, OidcFlowConfig,
-    PreparedOidcLogin, SessionStore, SseClient, SseEvent, StopSignal, StoredSession, SyncEngine,
-    SyncError, SyncResult,
+    PreparedOidcLogin, SessionStore, SseClient, SseEvent, StopSignal,
+    StoredSession, SyncEngine, SyncError, SyncResult,
 };
 use magatzem_ui::{DashboardData, WorkspaceOptionViewModel};
 use uuid::Uuid;
@@ -36,11 +36,15 @@ use crate::app_service::{
 const PHASE1_RESOLVE_FALLBACK_NOTICE: &str = "Conciliación local aplicada. Aviso Fase 1: el servidor aún no habilita /v1/sync/conflicts/{id}/resolve (404).";
 
 /// Commands sent from GPUI `DesktopRootView` to [`SyncWorkerHandle`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SyncWorkerCommand {
     TriggerSync,
     StartAuthentikLogin,
     CancelAuthentikLogin,
+    LoginWithCredentials {
+        identifier: String,
+        password: String,
+    },
     SelectWorkspace { workspace_id: Uuid },
     Logout,
     RetryConflict { operation_id: Uuid },
@@ -76,6 +80,75 @@ pub enum SyncWorkerCommand {
         epc: String,
     },
     Shutdown,
+}
+
+impl fmt::Debug for SyncWorkerCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TriggerSync => write!(f, "TriggerSync"),
+            Self::StartAuthentikLogin => write!(f, "StartAuthentikLogin"),
+            Self::CancelAuthentikLogin => write!(f, "CancelAuthentikLogin"),
+            Self::LoginWithCredentials { identifier, .. } => f
+                .debug_struct("LoginWithCredentials")
+                .field("identifier", identifier)
+                .field("password", &"[REDACTED]")
+                .finish(),
+            Self::SelectWorkspace { workspace_id } => f
+                .debug_struct("SelectWorkspace")
+                .field("workspace_id", workspace_id)
+                .finish(),
+            Self::Logout => write!(f, "Logout"),
+            Self::RetryConflict { operation_id } => f
+                .debug_struct("RetryConflict")
+                .field("operation_id", operation_id)
+                .finish(),
+            Self::DiscardConflict {
+                operation_id,
+                cascade,
+            } => f
+                .debug_struct("DiscardConflict")
+                .field("operation_id", operation_id)
+                .field("cascade", cascade)
+                .finish(),
+            Self::RetryFailedMedia { media_id } => f
+                .debug_struct("RetryFailedMedia")
+                .field("media_id", media_id)
+                .finish(),
+            Self::EnsureCachedMedia {
+                media_id,
+                purpose,
+                mime_type_hint,
+            } => f
+                .debug_struct("EnsureCachedMedia")
+                .field("media_id", media_id)
+                .field("purpose", purpose)
+                .field("mime_type_hint", mime_type_hint)
+                .finish(),
+            Self::LoadAnalytics { window_days } => f
+                .debug_struct("LoadAnalytics")
+                .field("window_days", window_days)
+                .finish(),
+            Self::LoadWorkspaceMembers => write!(f, "LoadWorkspaceMembers"),
+            Self::UpdateMemberPermissions { user_id, .. } => f
+                .debug_struct("UpdateMemberPermissions")
+                .field("user_id", user_id)
+                .finish(),
+            Self::LoadIntegrationTokens => write!(f, "LoadIntegrationTokens"),
+            Self::CreateIntegrationToken { name, scopes, .. } => f
+                .debug_struct("CreateIntegrationToken")
+                .field("name", name)
+                .field("scopes", scopes)
+                .finish(),
+            Self::RevokeIntegrationToken { token_id } => f
+                .debug_struct("RevokeIntegrationToken")
+                .field("token_id", token_id)
+                .finish(),
+            Self::LookupRfidByEpc { epc } => {
+                f.debug_struct("LookupRfidByEpc").field("epc", epc).finish()
+            }
+            Self::Shutdown => write!(f, "Shutdown"),
+        }
+    }
 }
 
 /// Online-only analytical snapshot bundle emitted by `LoadAnalytics`.
@@ -291,6 +364,14 @@ impl SyncWorkerHandle {
     /// Cancels an in-flight goauthentik OIDC browser login attempt.
     pub fn cancel_authentik_login(&self) {
         self.enqueue(SyncWorkerCommand::CancelAuthentikLogin);
+    }
+
+    /// Authenticates directly with username/email and password via `POST /v1/auth/login`.
+    pub fn login_with_credentials(&self, identifier: String, password: String) {
+        self.enqueue(SyncWorkerCommand::LoginWithCredentials {
+            identifier,
+            password,
+        });
     }
 
     /// Selects an active workspace after `/v1/auth/me` returned multiple choices.
@@ -519,6 +600,7 @@ fn run_worker_loop(
                 permission_revoked,
             } => {
                 if session_expired {
+                    log_session_expired("sse_stream", None);
                     runtime.authenticated = false;
                     runtime.stop_sse_thread();
                     runtime.emit_auth_required(Some(
@@ -547,6 +629,13 @@ fn run_worker_loop(
                 }
                 SyncWorkerCommand::CancelAuthentikLogin => {
                     runtime.handle_cancel_authentik_login();
+                }
+                SyncWorkerCommand::LoginWithCredentials {
+                    identifier,
+                    password,
+                } => {
+                    runtime.handle_login_with_credentials(identifier, password);
+                    next_poll_at = Instant::now() + runtime.config.poll_interval;
                 }
                 SyncWorkerCommand::SelectWorkspace { workspace_id } => {
                     runtime.handle_select_workspace(workspace_id);
@@ -724,6 +813,7 @@ impl WorkerRuntime {
                     )));
             }
             Err(err) if err.is_auth_failure() => {
+                log_session_expired("sync_cycle", Some(&err));
                 self.authenticated = false;
                 self.stop_sse_thread();
                 let msg = matches!(err, SyncError::SessionExpired { .. }).then(|| {
@@ -853,6 +943,35 @@ impl WorkerRuntime {
                 let _ = self
                     .event_tx
                     .try_send(SyncUiEvent::AuthError(format_sync_error_es(&err)));
+            }
+        }
+    }
+
+    fn handle_login_with_credentials(&mut self, identifier: String, password: String) {
+        self.stop_login_thread();
+        self.awaiting_workspace_choice = false;
+        match self
+            .engine
+            .http_client()
+            .login_with_credentials(&identifier, &password)
+        {
+            Ok(pair) => {
+                let active_ws: Vec<Uuid> = pair
+                    .user
+                    .workspaces
+                    .iter()
+                    .filter(|ws| ws.is_active())
+                    .map(|ws| ws.workspace_id)
+                    .collect();
+                let chosen_ws = self
+                    .workspace_id
+                    .filter(|id| active_ws.contains(id))
+                    .or_else(|| (active_ws.len() == 1).then(|| active_ws[0]));
+                let session = StoredSession::from_native_token_pair(pair, chosen_ws);
+                self.handle_login_finished(Ok(session));
+            }
+            Err(err) => {
+                self.handle_login_finished(Err(err));
             }
         }
     }
@@ -988,6 +1107,7 @@ impl WorkerRuntime {
                 });
             }
             Err(err) if err.is_auth_failure() => {
+                log_session_expired("media_cache_download", Some(&err));
                 self.authenticated = false;
                 self.stop_sse_thread();
                 let msg = format_sync_error_es(&err);
@@ -1017,6 +1137,7 @@ impl WorkerRuntime {
 
     fn handle_online_error(&mut self, err: SyncError) -> String {
         if err.is_auth_failure() {
+            log_session_expired("online_command", Some(&err));
             self.authenticated = false;
             self.stop_sse_thread();
             let msg = format_sync_error_es(&err);
@@ -1241,6 +1362,7 @@ impl WorkerRuntime {
                 let _ = self.event_tx.try_send(SyncUiEvent::ActionFeedback(None));
             }
             Err(err) if err.is_auth_failure() => {
+                log_session_expired("reconcile_conflict", Some(&err));
                 self.authenticated = false;
                 self.stop_sse_thread();
                 self.emit_auth_required(Some(format_sync_error_es(&err)));
@@ -1459,6 +1581,23 @@ fn map_workspace_options(workspaces: &[WorkspaceSummaryDto]) -> Vec<WorkspaceOpt
         .collect()
 }
 
+fn log_session_expired(source: &str, err: Option<&SyncError>) {
+    match err {
+        Some(SyncError::SessionExpired { message }) => {
+            eprintln!("[magatzem-sync] session expired (source={source}): {message}");
+        }
+        Some(SyncError::Unauthenticated) => {
+            eprintln!("[magatzem-sync] unauthenticated session (source={source})");
+        }
+        Some(other) => {
+            eprintln!("[magatzem-sync] auth failure (source={source}): {other}");
+        }
+        None => {
+            eprintln!("[magatzem-sync] session expired (source={source}): sse_session_expired");
+        }
+    }
+}
+
 fn lock_storage(storage: &Mutex<Storage>) -> SyncResult<MutexGuard<'_, Storage>> {
     storage.lock().map_err(|_| SyncError::LockPoisoned {
         message: "local SQLite storage lock poisoned".to_string(),
@@ -1533,6 +1672,7 @@ mod tests {
         CountingUnit, ItemKind, LocationRole, LocationType, PermissionGrant, StockThresholds,
         WorkspacePermissions, WorkspaceRole,
     };
+    use magatzem_sync::SessionAuthMode;
     use magatzem_storage::EntityStatus;
     use magatzem_sync::contracts::{
         AuthPublicConfigDto, ItemDto, LocationDto, OidcDiscoveryDocument, OidcTokenResponse,
@@ -1651,6 +1791,7 @@ mod tests {
                                 issuer_url: srv_issuer.clone(),
                                 audience: "magatzem-desktop".to_string(),
                                 client_id: Some("magatzem-desktop".to_string()),
+                                native_login_enabled: true,
                             };
                             ("200 OK", serde_json::to_string(&cfg).unwrap())
                         } else if method == "GET"
@@ -1737,6 +1878,7 @@ mod tests {
                                     updated_at: "2026-12-18T10:00:00Z".to_string(),
                                 }],
                                 suppliers: Vec::new(),
+                                categories: Vec::new(),
                                 items: vec![ItemDto {
                                     id: item_id,
                                     workspace_id: ws_id,
@@ -2107,6 +2249,7 @@ mod tests {
                                             updated_at: "2026-12-18T10:00:00Z".to_string(),
                                         }],
                                         suppliers: vec![],
+                                        categories: Vec::new(),
                                         items: vec![ItemDto {
                                             id: item_id,
                                             workspace_id: ws_id,
@@ -2323,6 +2466,7 @@ mod tests {
 
         let session_store = Arc::new(magatzem_sync::InMemorySessionStore::with_session(
             StoredSession {
+                auth_mode: SessionAuthMode::Oidc,
                 access_token: "worker-p2-tok".to_string(),
                 refresh_token: Some("worker-p2-rt".to_string()),
                 expires_at: Some("2099-01-01T00:00:00Z".to_string()),
@@ -2445,5 +2589,17 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn login_with_credentials_command_redacts_password_in_debug() {
+        let cmd = SyncWorkerCommand::LoginWithCredentials {
+            identifier: "operador@magatzem.local".to_string(),
+            password: "UltraSecretPassword!42".to_string(),
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(dbg.contains("operador@magatzem.local"));
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("UltraSecretPassword!42"));
     }
 }

@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use magatzem_core::{
     CaptureMethod, CountingUnit, ItemKind, WorkspacePermissions, evaluate_cycle_count_line,
@@ -11,11 +12,11 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
-    read_clipboard_sanitized, render_button, render_empty_state, render_feedback_banner,
-    render_filter_chip, render_numeric_input, render_page_header, render_status_badge,
-    render_table_columns_header_with_inset, render_table_scroll_wrap, render_table_shell,
-    render_tech_tag, render_text_field, table_min_width_px,
+    ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn, TextInput,
+    TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_button, render_empty_state, render_feedback_banner, render_filter_chip,
+    render_page_header, render_status_badge, render_table_columns_header_with_inset,
+    render_table_scroll_wrap, render_table_shell, render_tech_tag, table_min_width_px,
 };
 use crate::dashboard::{HidKeyHandler, unit_label_es};
 use crate::fonts::FONT_UI;
@@ -103,28 +104,133 @@ pub struct CycleCountView {
     selected_index: usize,
     focus_field: CycleCountFocusField,
     reason: String,
+    reason_input: Entity<TextInput>,
+    row_qty_inputs: Vec<Entity<TextInput>>,
+    pending_focus: bool,
     feedback: Option<SharedString>,
     on_select_location: Option<SelectCycleCountLocationHandler>,
     on_submit: Option<SubmitCycleCountHandler>,
     on_open_batch_intake: Option<OpenBatchIntakeFromCountHandler>,
+    on_toast: Option<ToastSink>,
     on_hid_key: Option<HidKeyHandler>,
 }
 
 impl CycleCountView {
     #[must_use]
     pub fn new(data: CycleCountData, cx: &mut Context<Self>) -> Self {
-        Self {
+        let weak_reason = cx.weak_entity();
+        let weak_reason_focus = cx.weak_entity();
+        let reason_input = cx.new(|cx| {
+            TextInput::new("cc-reason-input", "Ej. Conteo semanal de pasillo...", cx)
+                .with_debug_selector("cc-reason-input")
+                .with_label("Motivo del conteo (opcional)")
+                .on_focus(move |_window, cx| {
+                    let weak = weak_reason_focus.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.focus_field = CycleCountFocusField::Reason;
+                            cx.notify();
+                        });
+                    });
+                })
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_reason.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.reason = this.reason_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
+        let mut view = Self {
             focus_handle: cx.focus_handle(),
             data,
             selected_index: 0,
             focus_field: CycleCountFocusField::RowQty,
             reason: String::new(),
+            reason_input,
+            row_qty_inputs: Vec::new(),
+            pending_focus: false,
             feedback: None,
             on_select_location: None,
             on_submit: None,
             on_open_batch_intake: None,
+            on_toast: None,
             on_hid_key: None,
-        }
+        };
+        view.rebuild_row_inputs(cx);
+        view
+    }
+
+    fn rebuild_row_inputs(&mut self, cx: &mut Context<Self>) {
+        self.row_qty_inputs = self
+            .data
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let weak_change = cx.weak_entity();
+                let weak_focus = cx.weak_entity();
+                let initial = row.counted_text.clone();
+                let id = ElementId::Name(format!("cc-qty-input-{idx}").into());
+                let selector = format!("cc-qty-input-{idx}");
+                cx.new(|cx| {
+                    let input_id = cx.entity_id();
+                    TextInput::new(id, "0", cx)
+                        .with_debug_selector(selector)
+                        .with_style(TextInputStyle::Numeric)
+                        .with_filter(InputFilter::Integer)
+                        .with_initial_value(initial)
+                        .on_focus(move |_window, cx| {
+                            let weak = weak_focus.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this
+                                        .row_qty_inputs
+                                        .get(idx)
+                                        .is_some_and(|e| e.entity_id() == input_id)
+                                    {
+                                        this.selected_index = idx;
+                                        this.focus_field = CycleCountFocusField::RowQty;
+                                        cx.notify();
+                                    }
+                                });
+                            });
+                        })
+                        .on_change(move |_text, _window, cx| {
+                            let weak = weak_change.clone();
+                            cx.defer(move |cx| {
+                                let _ = weak.update(cx, |this, cx| {
+                                    if let Some(inp) = this
+                                        .row_qty_inputs
+                                        .get(idx)
+                                        .filter(|e| e.entity_id() == input_id)
+                                    {
+                                        let val = inp.read(cx).value().to_string();
+                                        if let Some(r) = this.data.rows.get_mut(idx) {
+                                            r.counted_text = val;
+                                            r.confirmed = false;
+                                            this.selected_index = idx;
+                                            this.focus_field = CycleCountFocusField::RowQty;
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            });
+                        })
+                })
+            })
+            .collect();
+    }
+
+    fn any_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.reason_input.read(cx).is_focused(window)
+            || self
+                .row_qty_inputs
+                .iter()
+                .any(|inp| inp.read(cx).is_focused(window))
     }
 
     #[must_use]
@@ -149,6 +255,12 @@ impl CycleCountView {
     }
 
     #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
+    }
+
+    #[must_use]
     pub fn with_on_hid_key(mut self, handler: HidKeyHandler) -> Self {
         self.on_hid_key = Some(handler);
         self
@@ -159,11 +271,21 @@ impl CycleCountView {
         if self.selected_index >= self.data.rows.len() {
             self.selected_index = 0;
         }
+        self.rebuild_row_inputs(cx);
         cx.notify();
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -184,6 +306,7 @@ impl CycleCountView {
 
     pub fn set_focus_field(&mut self, field: CycleCountFocusField, cx: &mut Context<Self>) {
         self.focus_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
@@ -191,6 +314,7 @@ impl CycleCountView {
         if index < self.data.rows.len() {
             self.selected_index = index;
             self.focus_field = CycleCountFocusField::RowQty;
+            self.pending_focus = true;
             cx.notify();
         }
     }
@@ -202,8 +326,11 @@ impl CycleCountView {
         cx: &mut Context<Self>,
     ) {
         if let Some(row) = self.data.rows.get_mut(index) {
-            row.counted_text = text;
+            row.counted_text = text.clone();
             row.confirmed = false;
+            if let Some(inp) = self.row_qty_inputs.get(index) {
+                inp.update(cx, |i, cx| i.set_value(text, None, cx));
+            }
             cx.notify();
         }
     }
@@ -247,29 +374,41 @@ impl CycleCountView {
 
     pub fn submit_cycle_count(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_use() {
-            self.feedback =
-                Some("Sin permiso 'inventory_use' para confirmar conteos cíclicos.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para confirmar conteos cíclicos.".into()),
+                cx,
+            );
             return false;
         }
         let Some(location_id) = self.data.selected_location_id else {
-            self.feedback = Some("Selecciona una ubicación antes de confirmar el conteo.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Selecciona una ubicación antes de confirmar el conteo.".into()),
+                cx,
+            );
             return false;
         };
         if self.data.rows.is_empty() {
-            self.feedback = Some("No hay artículos cargados en esta ubicación.".into());
-            cx.notify();
+            self.set_feedback(Some("No hay artículos cargados en esta ubicación.".into()), cx);
             return false;
         }
+
+        for (idx, row) in self.data.rows.iter_mut().enumerate() {
+            if let Some(inp) = self.row_qty_inputs.get(idx) {
+                row.counted_text = inp.read(cx).value().to_string();
+            }
+        }
+        self.reason = self.reason_input.read(cx).value().to_string();
 
         let mut lines = Vec::with_capacity(self.data.rows.len());
         for row in &self.data.rows {
             let Ok(counted_qty) = row.counted_text.trim().parse::<u32>() else {
-                self.feedback = Some(
-                    format!("Cantidad inválida para '{}': usa un entero >= 0.", row.name).into(),
+                self.set_feedback(
+                    Some(
+                        format!("Cantidad inválida para '{}': usa un entero >= 0.", row.name)
+                            .into(),
+                    ),
+                    cx,
                 );
-                cx.notify();
                 return false;
             };
             match evaluate_cycle_count_line(
@@ -278,20 +417,21 @@ impl CycleCountView {
                 i64::from(counted_qty),
             ) {
                 Ok(eval) if eval.requires_batch_intake() => {
-                    self.feedback = Some(
-                        format!(
-                            "'{}' es caducable y excede el saldo del sistema: usa 'Ingresar lote con vencimiento'.",
-                            row.name
-                        )
-                        .into(),
+                    self.set_feedback(
+                        Some(
+                            format!(
+                                "'{}' es caducable y excede el saldo del sistema: usa 'Ingresar lote con vencimiento'.",
+                                row.name
+                            )
+                            .into(),
+                        ),
+                        cx,
                     );
-                    cx.notify();
                     return false;
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    self.feedback = Some(err.to_string().into());
-                    cx.notify();
+                    self.set_feedback(Some(err.to_string().into()), cx);
                     return false;
                 }
             }
@@ -311,6 +451,8 @@ impl CycleCountView {
         };
         self.feedback = None;
         self.reason.clear();
+        self.reason_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
         cx.notify();
         if let Some(handler) = self.on_submit.clone() {
             handler(req, window, cx);
@@ -334,155 +476,121 @@ impl CycleCountView {
         }) {
             self.selected_index = idx;
             self.focus_field = CycleCountFocusField::RowQty;
+            self.pending_focus = true;
             if let Some(row) = self.data.rows.get_mut(idx) {
                 row.capture_method = CaptureMethod::Barcode;
             }
-            self.feedback = Some(format!("Escaneado: {}", self.data.rows[idx].name).into());
-            cx.notify();
+            self.set_feedback(
+                Some(format!("Escaneado: {}", self.data.rows[idx].name).into()),
+                cx,
+            );
         } else {
-            self.feedback =
-                Some(format!("Código '{needle}' no está en el conteo de esta ubicación.").into());
-            cx.notify();
+            self.set_feedback(
+                Some(format!("Código '{needle}' no está en el conteo de esta ubicación.").into()),
+                cx,
+            );
         }
     }
 
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.focus_field = CycleCountFocusField::None;
+            let fh = self.focus_handle.clone();
+            window.focus(&fh, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("tab") {
             if !self.data.rows.is_empty() {
+                let current = self
+                    .row_qty_inputs
+                    .iter()
+                    .position(|i| i.read(cx).is_focused(window))
+                    .unwrap_or(self.selected_index);
                 if event.keystroke.modifiers.shift {
-                    self.selected_index = if self.selected_index == 0 {
+                    self.selected_index = if current == 0 {
                         self.data.rows.len() - 1
                     } else {
-                        self.selected_index - 1
+                        current - 1
                     };
                 } else {
-                    self.selected_index = (self.selected_index + 1) % self.data.rows.len();
+                    self.selected_index = (current + 1) % self.data.rows.len();
                 }
                 self.focus_field = CycleCountFocusField::RowQty;
+                if let Some(inp) = self.row_qty_inputs.get(self.selected_index) {
+                    let fh = inp.focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+                cx.stop_propagation();
                 cx.notify();
             }
             return;
         }
-        if event.keystroke.key.eq_ignore_ascii_case("enter")
-            && self.focus_field == CycleCountFocusField::RowQty
-        {
-            if let Some(row) = self.data.rows.get_mut(self.selected_index) {
-                row.confirmed = true;
+        if event.keystroke.key.eq_ignore_ascii_case("enter") {
+            let focused_row = self
+                .row_qty_inputs
+                .iter()
+                .position(|i| i.read(cx).is_focused(window));
+            let active_row = focused_row.or_else(|| {
+                (self.focus_field == CycleCountFocusField::RowQty).then_some(self.selected_index)
+            });
+            if let Some(idx) = active_row {
+                if let Some(row) = self.data.rows.get_mut(idx) {
+                    row.confirmed = true;
+                }
+                self.selected_index = idx;
+                if !self.data.rows.is_empty() && self.selected_index + 1 < self.data.rows.len() {
+                    self.selected_index += 1;
+                }
+                self.focus_field = CycleCountFocusField::RowQty;
+                if let Some(inp) = self.row_qty_inputs.get(self.selected_index) {
+                    let fh = inp.focus_handle(cx);
+                    window.focus(&fh, cx);
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            if !self.data.rows.is_empty() && self.selected_index + 1 < self.data.rows.len() {
-                self.selected_index += 1;
-            }
-            cx.notify();
-            return;
         }
 
         // Only decode HID burst when operator is NOT editing numeric quantity or reason text.
         if self.focus_field == CycleCountFocusField::None
+            && !self.any_input_focused(window, cx)
             && let Some(hid) = self.on_hid_key.as_ref()
             && let Some(code) = hid(event)
         {
             self.jump_by_hid_scan(&code, cx);
-            return;
-        }
-
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            match self.focus_field {
-                CycleCountFocusField::RowQty => {
-                    if let Some(row) = self.data.rows.get_mut(self.selected_index)
-                        && row.counted_text.pop().is_some()
-                    {
-                        row.confirmed = false;
-                        cx.notify();
-                    }
-                }
-                CycleCountFocusField::Reason => {
-                    if self.reason.pop().is_some() {
-                        cx.notify();
-                    }
-                }
-                CycleCountFocusField::None => {}
-            }
-            return;
-        }
-
-        if is_paste_shortcut(event) {
-            match self.focus_field {
-                CycleCountFocusField::RowQty => {
-                    if let Some(text) = read_clipboard_sanitized(cx, |c| c.is_ascii_digit())
-                        && let Some(row) = self.data.rows.get_mut(self.selected_index)
-                    {
-                        if row.counted_text == "0" {
-                            row.counted_text.clear();
-                        }
-                        row.counted_text.push_str(&text);
-                        row.confirmed = false;
-                        cx.notify();
-                    }
-                }
-                CycleCountFocusField::Reason => {
-                    if let Some(text) = read_clipboard_sanitized(cx, |_| true) {
-                        self.reason.push_str(&text);
-                        cx.notify();
-                    }
-                }
-                CycleCountFocusField::None => {}
-            }
-            return;
-        }
-
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| !c.is_control())
-        {
-            match self.focus_field {
-                CycleCountFocusField::RowQty => {
-                    if text.chars().all(|c| c.is_ascii_digit())
-                        && let Some(row) = self.data.rows.get_mut(self.selected_index)
-                    {
-                        if row.counted_text == "0" {
-                            row.counted_text.clear();
-                        }
-                        row.counted_text.push_str(text);
-                        row.confirmed = false;
-                        cx.notify();
-                    }
-                }
-                CycleCountFocusField::Reason => {
-                    self.reason.push_str(text);
-                    cx.notify();
-                }
-                CycleCountFocusField::None => {}
-            }
+            cx.stop_propagation();
         }
     }
 }
 
 impl Focusable for CycleCountView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        match self.focus_field {
+            CycleCountFocusField::RowQty => self
+                .row_qty_inputs
+                .get(self.selected_index)
+                .map_or_else(|| self.focus_handle.clone(), |inp| inp.focus_handle(cx)),
+            CycleCountFocusField::Reason => self.reason_input.focus_handle(cx),
+            CycleCountFocusField::None => self.focus_handle.clone(),
+        }
     }
 }
 
 impl Render for CycleCountView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = self.focus_handle(cx);
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
 
         let mut loc_pills = div().flex_shrink_0().flex().flex_wrap().gap_2();
@@ -529,8 +637,12 @@ impl Render for CycleCountView {
             ));
         } else {
             let total = self.data.rows.len();
+            let focused_row = self
+                .row_qty_inputs
+                .iter()
+                .position(|i| i.read(cx).is_focused(window));
             for (idx, row) in self.data.rows.iter().enumerate() {
-                let active = idx == self.selected_index;
+                let active = focused_row.unwrap_or(self.selected_index) == idx;
                 let parsed = row.counted_text.trim().parse::<u32>().ok();
                 let eval = parsed.and_then(|c| {
                     evaluate_cycle_count_line(
@@ -705,17 +817,10 @@ impl Render for CycleCountView {
                                         .flex_shrink_0()
                                         .flex()
                                         .justify_center()
-                                        .child(render_numeric_input(
-                                            p,
-                                            ElementId::Name(format!("cc-qty-input-{idx}").into()),
-                                            None,
-                                            &row.counted_text,
-                                            active && self.focus_field == CycleCountFocusField::RowQty,
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.select_row(idx, cx);
-                                                this.focus_handle.focus(window, cx);
-                                            }),
-                                        )),
+                                        .when_some(
+                                            self.row_qty_inputs.get(idx).cloned(),
+                                            |el, inp| el.child(inp),
+                                        ),
                                 )
                                 // Col 6: DIFERENCIA
                                 .child(
@@ -817,23 +922,15 @@ impl Render for CycleCountView {
                 ),
             ))
             .child(loc_pills)
-            .when_some(self.feedback.clone(), |el, msg| {
-                el.child(render_feedback_banner(p, Some("cc-feedback".to_string()), msg).id("cc-feedback"))
+            .when(self.on_toast.is_none(), |el| {
+                el.when_some(self.feedback.clone(), |el2, msg| {
+                    el2.child(
+                        render_feedback_banner(p, Some("cc-feedback".to_string()), msg)
+                            .id("cc-feedback"),
+                    )
+                })
             })
-            .child(render_text_field(
-                p,
-                "cc-reason-input",
-                Some("cc-reason-input".to_string()),
-                "Motivo del conteo (opcional)",
-                &self.reason,
-                "Ej. Conteo semanal de pasillo...",
-                self.focus_field == CycleCountFocusField::Reason,
-                None,
-                cx.listener(|this, _, window, cx| {
-                    this.set_focus_field(CycleCountFocusField::Reason, cx);
-                    this.focus_handle.focus(window, cx);
-                }),
-            ))
+            .child(self.reason_input.clone())
             .child(table)
     }
 }

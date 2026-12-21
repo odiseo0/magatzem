@@ -1,11 +1,13 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, Styled, Task, Window, div,
+    App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, Styled, Subscription, Task, WeakEntity,
+    Window, div,
 };
 use magatzem_core::WorkspaceRole;
 use magatzem_storage::{MediaPurpose, StorageResult};
@@ -16,13 +18,13 @@ use magatzem_ui::{
     CatalogSaveSupplierRequest, CatalogView, ConflictDiscardRequest, CreateIncidentRequest,
     CreateTokenRequest, CreatedIntegrationTokenVm, CycleCountBatchIntakeTarget, CycleCountData,
     CycleCountView, DailyDashboardView, DashboardData, FONT_UI, HardwareBridge, IncidentsData,
-    IncidentsView, IntegrationTokenVm, ItemDetailData, ItemDetailView, QuarantineBatchRequest,
-    QuickAdjustRequest, ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
+    IncidentsView, IntegrationTokenVm, ItemDetailData, ItemDetailView, NativeLoginRequest,
+    QuarantineBatchRequest, QuickAdjustRequest, ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
     ReplenishmentRecommendationVm, ResolveIncidentRequest, RestockData, RestockView, RfidTagVm,
     SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest, StarterTemplateProfileVm,
-    SubmitCycleCountRequest, TransferOutRequest, UpdateMemberPermsRequest, WeeklyKpisVm,
-    WorkspaceAdminData, WorkspaceAdminView, WorkspaceMemberVm, active_palette, render_sidebar,
-    toggle_theme,
+    SubmitCycleCountRequest, ToastItem, ToastSink, ToastStore, ToastTone, TransferOutRequest,
+    UpdateMemberPermsRequest, WeeklyKpisVm, WorkspaceAdminData, WorkspaceAdminView,
+    WorkspaceMemberVm, active_palette, render_sidebar, render_toast_stack, toggle_theme,
 };
 
 /// File picker callback invoked when attaching a local photo (defaults to `gpui::App::prompt_for_paths`).
@@ -99,6 +101,9 @@ pub struct DesktopRootView {
     photo_task: Option<Task<()>>,
     sync_worker: Option<SyncWorkerHandle>,
     sync_events_task: Option<Task<()>>,
+    toast_store: ToastStore,
+    toast_timers: HashMap<u64, Task<()>>,
+    _view_subscriptions: Vec<Subscription>,
     url_opener: UrlOpenHandler,
     photo_picker: PhotoPickerHandler,
 }
@@ -320,6 +325,46 @@ impl DesktopRootView {
         self.photo_picker = picker;
     }
 
+    /// Pushes a non-blank floating toast notification and schedules tone-scaled auto-dismiss.
+    pub fn push_toast(
+        &mut self,
+        tone: ToastTone,
+        message: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let msg: SharedString = message.into();
+        let Some(id) = self.toast_store.push(tone, msg.as_ref()) else {
+            return;
+        };
+        let active_ids: HashSet<u64> = self.toast_store.items().iter().map(|t| t.id).collect();
+        self.toast_timers
+            .retain(|existing_id, _| active_ids.contains(existing_id));
+
+        let delay = tone.auto_dismiss_duration();
+        let timer_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |root, cx| {
+                root.dismiss_toast(id, cx);
+            });
+        });
+        self.toast_timers.insert(id, timer_task);
+        cx.notify();
+    }
+
+    /// Dismisses an active floating toast by ID and cancels its pending timer.
+    pub fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.toast_timers.remove(&id);
+        if self.toast_store.dismiss(id) {
+            cx.notify();
+        }
+    }
+
+    /// Returns currently visible floating toast notifications.
+    #[must_use]
+    pub fn active_toasts(&self) -> &[ToastItem] {
+        self.toast_store.items()
+    }
+
     /// Switches the active section and focuses + refreshes the target view off the UI thread.
     pub fn open_section(
         &mut self,
@@ -505,13 +550,23 @@ impl DesktopRootView {
         let root_retry_op = cx.weak_entity();
         let root_discard_op = cx.weak_entity();
         let root_retry_media = cx.weak_entity();
+        let root_auth_native = cx.weak_entity();
         let root_auth_start = cx.weak_entity();
         let root_auth_cancel = cx.weak_entity();
         let root_ws_select = cx.weak_entity();
         let root_dash_open = cx.weak_entity();
 
+        let make_toast_sink = |weak: WeakEntity<DesktopRootView>| -> ToastSink {
+            Arc::new(move |tone, msg, cx| {
+                let _ = weak.update(cx, |root, cx| {
+                    root.push_toast(tone, msg, cx);
+                });
+            })
+        };
+
         let dashboard = cx.new(|cx| {
             let mut view = DailyDashboardView::new(DashboardData::default(), cx)
+                .with_toast_sink(make_toast_sink(root_adjust.clone()))
                 .with_on_adjust(Arc::new(move |req, _window, cx| {
                     let _ = root_adjust.update(cx, |root, cx| {
                         root.enqueue_adjust(req, cx);
@@ -535,6 +590,11 @@ impl DesktopRootView {
                 .with_on_retry_failed_media(Arc::new(move |media_id: Uuid, _window, cx| {
                     let _ = root_retry_media.update(cx, |root, cx| {
                         root.dispatch_retry_failed_media(media_id, cx);
+                    });
+                }))
+                .with_on_native_login(Arc::new(move |req: NativeLoginRequest, _window, cx| {
+                    let _ = root_auth_native.update(cx, |root, cx| {
+                        root.dispatch_native_login(req, cx);
                     });
                 }))
                 .with_on_auth_start(Arc::new(move |_window, cx| {
@@ -568,6 +628,8 @@ impl DesktopRootView {
         let root_cat_open = cx.weak_entity();
         let catalog = cx.new(|cx| {
             CatalogView::new(CatalogData::default(), cx)
+                .with_host_renders_modals(true)
+                .with_toast_sink(make_toast_sink(root_cat_item.clone()))
                 .with_on_save_item(Arc::new(move |req, _window, cx| {
                     let _ = root_cat_item.update(cx, |root, cx| {
                         root.save_catalog_item(req, cx);
@@ -603,6 +665,8 @@ impl DesktopRootView {
         let root_det_fetch = cx.weak_entity();
         let item_detail = cx.new(|cx| {
             ItemDetailView::new(None, cx)
+                .with_host_renders_modals(true)
+                .with_toast_sink(make_toast_sink(root_det_transfer.clone()))
                 .with_on_transfer(Arc::new(move |req, _window, cx| {
                     let _ = root_det_transfer.update(cx, |root, cx| {
                         root.apply_transfer_out(req, cx);
@@ -643,6 +707,7 @@ impl DesktopRootView {
         let cc_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
         let cycle_count = cx.new(|cx| {
             CycleCountView::new(CycleCountData::default(), cx)
+                .with_toast_sink(make_toast_sink(root_cc_loc.clone()))
                 .with_on_select_location(Arc::new(move |loc_id, _window, cx| {
                     let _ = root_cc_loc.update(cx, |root, cx| {
                         root.reload_cycle_count(Some(loc_id), cx);
@@ -668,6 +733,8 @@ impl DesktopRootView {
         let root_inc_photo = cx.weak_entity();
         let incidents = cx.new(|cx| {
             IncidentsView::new(IncidentsData::default(), cx)
+                .with_host_renders_modals(true)
+                .with_toast_sink(make_toast_sink(root_inc_create.clone()))
                 .with_on_create(Arc::new(move |req, _window, cx| {
                     let _ = root_inc_create.update(cx, |root, cx| {
                         root.create_incident(req, cx);
@@ -690,6 +757,8 @@ impl DesktopRootView {
         let root_rst_recv = cx.weak_entity();
         let restock = cx.new(|cx| {
             RestockView::new(RestockData::default(), cx)
+                .with_host_renders_modals(true)
+                .with_toast_sink(make_toast_sink(root_rst_save.clone()))
                 .with_on_save_order(Arc::new(move |req, _window, cx| {
                     let _ = root_rst_save.update(cx, |root, cx| {
                         root.save_restock_order(req, cx);
@@ -711,6 +780,7 @@ impl DesktopRootView {
         let rcv_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
         let receiving = cx.new(|cx| {
             ReceivingView::new(ReceivingData::default(), cx)
+                .with_toast_sink(make_toast_sink(root_rcv_submit.clone()))
                 .with_on_submit_receive(Arc::new(move |req, _window, cx| {
                     let _ = root_rcv_submit.update(cx, |root, cx| {
                         root.receive_restock_order(req, cx);
@@ -725,6 +795,7 @@ impl DesktopRootView {
         let root_ana_tpl = cx.weak_entity();
         let analytics = cx.new(|cx| {
             AnalyticsView::new(AnalyticsData::default(), cx)
+                .with_toast_sink(make_toast_sink(root_ana_refresh.clone()))
                 .with_on_refresh(Arc::new(move |window_days, _window, cx| {
                     let _ = root_ana_refresh.update(cx, |root, cx| {
                         root.request_online_analytics(window_days, cx);
@@ -746,6 +817,7 @@ impl DesktopRootView {
         let root_adm_lookup_epc = cx.weak_entity();
         let workspace_admin = cx.new(|cx| {
             WorkspaceAdminView::new(WorkspaceAdminData::default(), cx)
+                .with_toast_sink(make_toast_sink(root_adm_members.clone()))
                 .with_on_load_members(Arc::new(move |_window, cx| {
                     let _ = root_adm_members.update(cx, |root, cx| {
                         if let Some(worker) = &root.sync_worker {
@@ -825,6 +897,29 @@ impl DesktopRootView {
                 }))
         });
 
+        let _view_subscriptions = vec![
+            cx.observe(&catalog, |root, _, cx| {
+                if root.active_section == AppSection::Catalog {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&item_detail, |root, _, cx| {
+                if root.active_section == AppSection::ItemDetail {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&incidents, |root, _, cx| {
+                if root.active_section == AppSection::Incidents {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&restock, |root, _, cx| {
+                if root.active_section == AppSection::Restock {
+                    cx.notify();
+                }
+            }),
+        ];
+
         let focus_handle = dashboard.focus_handle(cx);
         window.focus(&focus_handle, cx);
 
@@ -856,6 +951,9 @@ impl DesktopRootView {
             photo_task: None,
             sync_worker: None,
             sync_events_task: None,
+            toast_store: ToastStore::new(),
+            toast_timers: HashMap::new(),
+            _view_subscriptions,
             url_opener,
             photo_picker: default_photo_picker(),
         }
@@ -1212,6 +1310,23 @@ impl DesktopRootView {
         });
     }
 
+    fn dispatch_native_login(&self, req: NativeLoginRequest, cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.login_with_credentials(req.identifier, req.password);
+        } else {
+            self.dashboard.update(cx, |view, cx| {
+                view.set_auth_error(Some("Servicio de conexión no disponible.".into()), cx);
+            });
+        }
+    }
+
+    /// Triggers remote revocation (for native sessions) and local sign-out.
+    pub fn dispatch_logout(&self, _cx: &mut Context<Self>) {
+        if let Some(worker) = &self.sync_worker {
+            worker.logout();
+        }
+    }
+
     fn dispatch_start_auth(&self, cx: &mut Context<Self>) {
         if let Some(worker) = &self.sync_worker {
             worker.start_authentik_login();
@@ -1538,8 +1653,11 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.incidents.update(cx, |view, cx| {
-                            view.restore_failed_submission(msg.into(), cx);
+                            view.restore_failed_submission(msg.clone().into(), cx);
                         });
+                        if root.active_section != AppSection::Incidents {
+                            root.push_toast(ToastTone::Error, msg, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1857,8 +1975,11 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.catalog.update(cx, |view, cx| {
-                            view.restore_failed_submission(msg.into(), cx);
+                            view.restore_failed_submission(msg.clone().into(), cx);
                         });
+                        if root.active_section != AppSection::Catalog {
+                            root.push_toast(ToastTone::Error, msg, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1935,8 +2056,11 @@ impl DesktopRootView {
                     Err(err) => {
                         let msg = format_storage_error(&err);
                         root.item_detail.update(cx, |view, cx| {
-                            view.restore_failed_submission(msg.into(), cx);
+                            view.restore_failed_submission(msg.clone().into(), cx);
                         });
+                        if root.active_section != AppSection::ItemDetail {
+                            root.push_toast(ToastTone::Error, msg, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -2066,30 +2190,55 @@ impl Render for DesktopRootView {
             _ => self.dashboard.clone().into_any_element(),
         };
 
+        let active_modal = match self.active_section {
+            AppSection::Catalog => self.catalog.update(cx, |v, cx| v.render_active_modal(cx)),
+            AppSection::ItemDetail => self
+                .item_detail
+                .update(cx, |v, cx| v.render_active_modal(cx)),
+            AppSection::Incidents => self.incidents.update(cx, |v, cx| v.render_active_modal(cx)),
+            AppSection::Restock => self.restock.update(cx, |v, cx| v.render_active_modal(cx)),
+            _ => None,
+        };
+        let weak_toast = cx.weak_entity();
+        let toast_layer = render_toast_stack(palette, self.toast_store.items(), move |id, _, cx| {
+            let _ = weak_toast.update(cx, |root, cx| {
+                root.dismiss_toast(id, cx);
+            });
+        });
+
         div()
+            .id("desktop-root")
+            .debug_selector(|| "desktop-root".to_string())
+            .relative()
             .size_full()
-            .flex()
-            .flex_row()
             .bg(palette.app_bg)
             .font_family(FONT_UI)
-            .child(render_sidebar(
-                &workspace_name,
-                role,
-                permissions,
-                self.active_section,
-                open_incidents,
-                pending_review,
-                self.sidebar_collapsed,
-                cx,
-                |root, sec, window, cx| root.open_section(sec, window, cx),
-                |_root, _window, cx| {
-                    toggle_theme(cx);
-                },
-                |root, _window, cx| {
-                    root.toggle_sidebar(cx);
-                },
-            ))
-            .child(div().flex_1().min_w_0().min_h_0().child(body))
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .child(render_sidebar(
+                        &workspace_name,
+                        role,
+                        permissions,
+                        self.active_section,
+                        open_incidents,
+                        pending_review,
+                        self.sidebar_collapsed,
+                        cx,
+                        |root, sec, window, cx| root.open_section(sec, window, cx),
+                        |_root, _window, cx| {
+                            toggle_theme(cx);
+                        },
+                        |root, _window, cx| {
+                            root.toggle_sidebar(cx);
+                        },
+                    ))
+                    .child(div().flex_1().min_w_0().min_h_0().child(body)),
+            )
+            .when_some(active_modal, |root, modal_el| root.child(modal_el))
+            .child(toast_layer)
     }
 }
 

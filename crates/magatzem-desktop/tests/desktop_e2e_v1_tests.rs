@@ -235,6 +235,7 @@ impl FullE2eMockServer {
                                     issuer_url: issuer.clone(),
                                     audience: "magatzem-api".to_string(),
                                     client_id: Some("magatzem-desktop-public-v2".to_string()),
+                                    native_login_enabled: true,
                                 };
                                 ("200 OK", serde_json::to_string(&cfg).unwrap())
                             }
@@ -318,6 +319,7 @@ impl FullE2eMockServer {
                                         version: 1,
                                         updated_at: "2026-12-18T12:00:00Z".to_string(),
                                     }],
+                                    categories: Vec::new(),
                                     suppliers: vec![SupplierDto {
                                         id: sup_id,
                                         workspace_id: ws_id,
@@ -1157,13 +1159,16 @@ async fn e2e_desktop_v1_authentik_four_moments_media_conflicts_analytics_rbac_rf
         inc.read_with(cx, |v, _| v.draft_photo_media_id().is_some())
     });
     inc.update_in(&mut cx, |v, window, cx| {
+        v.open_create_modal(cx);
         v.set_draft_kind(IncidentKindVm::Damaged, cx);
         v.set_draft_item(Some(consumable_id), cx);
         v.set_draft_location(Some(loc_id), cx);
         v.set_focus_field(IncidentFocusField::Notes, cx);
         let _ = window;
     });
+    cx.run_until_parked();
     cx.simulate_input("Caja rota");
+    cx.run_until_parked();
     inc.update_in(&mut cx, |v, window, cx| {
         assert!(v.submit_incident(window, cx));
     });

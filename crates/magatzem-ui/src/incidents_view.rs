@@ -2,19 +2,20 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, is_paste_shortcut,
-    read_clipboard_sanitized, render_button, render_empty_state, render_empty_state_with_action,
-    render_feedback_banner, render_filter_chip, render_inline_text_input, render_kpi_tile,
-    render_modal, render_page_header, render_status_badge, render_table_columns_header,
-    render_table_scroll_wrap, render_table_shell, render_tech_tag, render_text_field,
-    table_min_width_px,
+    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, TextInput, TextInputStyle,
+    ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_button,
+    render_copyable_text, render_empty_state, render_empty_state_with_action,
+    render_feedback_banner, render_filter_chip, render_kpi_tile, render_modal, render_page_header,
+    render_status_badge, render_table_columns_header, render_table_scroll_wrap, render_table_shell,
+    render_tech_tag, table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -159,8 +160,13 @@ pub struct IncidentsView {
     draft_photo_label: Option<String>,
     draft_notes: String,
     draft_item_filter: String,
+    item_filter_input: Entity<TextInput>,
+    notes_input: Entity<TextInput>,
+    pending_focus: bool,
     pending_submit: Option<IncidentDraftSnapshot>,
+    host_renders_modals: bool,
     feedback: Option<SharedString>,
+    on_toast: Option<ToastSink>,
     on_create: Option<CreateIncidentHandler>,
     on_resolve: Option<ResolveIncidentHandler>,
     on_pick_photo: Option<PickIncidentPhotoHandler>,
@@ -169,6 +175,39 @@ pub struct IncidentsView {
 impl IncidentsView {
     #[must_use]
     pub fn new(data: IncidentsData, cx: &mut Context<Self>) -> Self {
+        let weak_filter = cx.weak_entity();
+        let item_filter_input = cx.new(|cx| {
+            TextInput::new("inc-item-filter-input", "Filtrar artículo por nombre...", cx)
+                .with_debug_selector("inc-item-filter-input")
+                .with_style(TextInputStyle::Inline { min_width_px: 220.0 })
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_filter.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.draft_item_filter =
+                                this.item_filter_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
+        let weak_notes = cx.weak_entity();
+        let notes_input = cx.new(|cx| {
+            TextInput::new("inc-notes-input", "Describe brevemente lo ocurrido...", cx)
+                .with_debug_selector("inc-notes-input")
+                .with_label("Notas de incidencia")
+                .on_change(move |_text, _window, cx| {
+                    let weak = weak_notes.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.draft_notes = this.notes_input.read(cx).value().to_string();
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
         Self {
             focus_handle: cx.focus_handle(),
             data,
@@ -182,12 +221,46 @@ impl IncidentsView {
             draft_photo_label: None,
             draft_notes: String::new(),
             draft_item_filter: String::new(),
+            item_filter_input,
+            notes_input,
+            pending_focus: false,
             pending_submit: None,
+            host_renders_modals: false,
             feedback: None,
+            on_toast: None,
             on_create: None,
             on_resolve: None,
             on_pick_photo: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
+    }
+
+    /// Renders the currently open create-incident modal for host-level mounting.
+    pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.modal_open {
+            return None;
+        }
+        let p = active_palette(cx);
+        let modal_el = self.render_create_modal(p, cx).into_any_element();
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(modal_el)
+                .into_any_element(),
+        )
     }
 
     #[must_use]
@@ -213,7 +286,7 @@ impl IncidentsView {
         cx.notify();
     }
 
-    fn reset_draft(&mut self) {
+    fn reset_draft(&mut self, cx: &mut Context<Self>) {
         self.draft_kind = IncidentKindVm::Damaged;
         self.draft_item_id = None;
         self.draft_location_id = None;
@@ -221,21 +294,27 @@ impl IncidentsView {
         self.draft_photo_label = None;
         self.draft_notes.clear();
         self.draft_item_filter.clear();
+        self.item_filter_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
+        self.notes_input
+            .update(cx, |i, cx| i.set_value("", None, cx));
     }
 
     pub fn open_create_modal(&mut self, cx: &mut Context<Self>) {
-        self.reset_draft();
+        self.reset_draft(cx);
         self.pending_submit = None;
         self.modal_open = true;
         self.focus_field = IncidentFocusField::Notes;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
-        self.reset_draft();
+        self.reset_draft(cx);
         self.modal_open = false;
         self.focus_field = IncidentFocusField::None;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -253,13 +332,17 @@ impl IncidentsView {
             self.draft_location_id = snap.location_id;
             self.draft_photo_media_id = snap.photo_media_id;
             self.draft_photo_label = snap.photo_label;
-            self.draft_notes = snap.notes;
-            self.draft_item_filter = snap.item_filter;
+            self.draft_notes = snap.notes.clone();
+            self.draft_item_filter = snap.item_filter.clone();
+            self.notes_input
+                .update(cx, |i, cx| i.set_value(snap.notes, None, cx));
+            self.item_filter_input
+                .update(cx, |i, cx| i.set_value(snap.item_filter, None, cx));
             self.modal_open = true;
             self.focus_field = IncidentFocusField::Notes;
+            self.pending_focus = true;
         }
-        self.feedback = Some(error);
-        cx.notify();
+        self.set_feedback(Some(error), cx);
     }
 
     #[must_use]
@@ -319,17 +402,32 @@ impl IncidentsView {
     }
 
     pub fn set_draft_item_filter(&mut self, filter: impl Into<String>, cx: &mut Context<Self>) {
-        self.draft_item_filter = filter.into();
+        let f = filter.into();
+        self.draft_item_filter = f.clone();
+        self.item_filter_input
+            .update(cx, |i, cx| i.set_value(f, None, cx));
         cx.notify();
     }
 
     pub fn set_focus_field(&mut self, field: IncidentFocusField, cx: &mut Context<Self>) {
         self.focus_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if !self.modal_open
+            && let Some(msg) = normalized
+        {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -350,9 +448,10 @@ impl IncidentsView {
 
     pub fn trigger_pick_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_use() {
-            self.feedback =
-                Some("Sin permiso 'inventory_use' para adjuntar fotografía.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para adjuntar fotografía.".into()),
+                cx,
+            );
             return false;
         }
         if let Some(handler) = self.on_pick_photo.clone() {
@@ -364,11 +463,17 @@ impl IncidentsView {
 
     pub fn submit_incident(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_use() {
-            self.feedback = Some("Sin permiso 'inventory_use' para crear incidencias.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para crear incidencias.".into()),
+                cx,
+            );
             return false;
         }
-        let notes = self.draft_notes.trim();
+        let notes_raw = self.notes_input.read(cx).value().to_string();
+        let item_filter_raw = self.item_filter_input.read(cx).value().to_string();
+        self.draft_notes = notes_raw.clone();
+        self.draft_item_filter = item_filter_raw.clone();
+        let notes = notes_raw.trim();
         let req = CreateIncidentRequest {
             kind: self.draft_kind,
             item_id: self.draft_item_id,
@@ -382,12 +487,13 @@ impl IncidentsView {
             location_id: self.draft_location_id,
             photo_media_id: self.draft_photo_media_id,
             photo_label: self.draft_photo_label.clone(),
-            notes: self.draft_notes.clone(),
-            item_filter: self.draft_item_filter.clone(),
+            notes: notes_raw,
+            item_filter: item_filter_raw,
         });
-        self.reset_draft();
+        self.reset_draft(cx);
         self.modal_open = false;
         self.focus_field = IncidentFocusField::None;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
 
@@ -405,8 +511,10 @@ impl IncidentsView {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.data.permissions.can_use() {
-            self.feedback = Some("Sin permiso 'inventory_use' para cerrar incidencias.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para cerrar incidencias.".into()),
+                cx,
+            );
             return false;
         }
         if !matches!(status, IncidentStatusVm::Resolved | IncidentStatusVm::Dismissed) {
@@ -439,13 +547,22 @@ impl IncidentsView {
                 self.close_modal(cx);
             } else {
                 self.focus_field = IncidentFocusField::None;
+                self.pending_focus = true;
                 cx.notify();
             }
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("tab") && self.modal_open {
             if self.data.items.len() > 8 {
-                self.focus_field = match self.focus_field {
+                let current = if self.item_filter_input.read(cx).is_focused(window) {
+                    IncidentFocusField::ItemFilter
+                } else if self.notes_input.read(cx).is_focused(window) {
+                    IncidentFocusField::Notes
+                } else {
+                    self.focus_field
+                };
+                self.focus_field = match current {
                     IncidentFocusField::ItemFilter => IncidentFocusField::Notes,
                     IncidentFocusField::Notes | IncidentFocusField::None => {
                         IncidentFocusField::ItemFilter
@@ -454,6 +571,14 @@ impl IncidentsView {
             } else {
                 self.focus_field = IncidentFocusField::Notes;
             }
+            let fh = match self.focus_field {
+                IncidentFocusField::ItemFilter => self.item_filter_input.focus_handle(cx),
+                IncidentFocusField::Notes | IncidentFocusField::None => {
+                    self.notes_input.focus_handle(cx)
+                }
+            };
+            window.focus(&fh, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
@@ -462,42 +587,7 @@ impl IncidentsView {
             && self.modal_open
         {
             self.submit_incident(window, cx);
-            return;
-        }
-        let active_buf = match self.focus_field {
-            IncidentFocusField::ItemFilter => Some(&mut self.draft_item_filter),
-            IncidentFocusField::Notes => Some(&mut self.draft_notes),
-            IncidentFocusField::None => None,
-        };
-        let Some(buf) = active_buf else {
-            return;
-        };
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if buf.pop().is_some() {
-                cx.notify();
-            }
-            return;
-        }
-        if is_paste_shortcut(event) {
-            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
-                buf.push_str(&pasted);
-                cx.notify();
-            }
-            return;
-        }
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| !c.is_control())
-        {
-            buf.push_str(text);
-            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -596,19 +686,7 @@ impl IncidentsView {
             .when(!self.data.items.is_empty(), |el| {
                 el.child(modal_section_label(p, "Artículo relacionado (opcional)"))
                     .when(self.data.items.len() > 8, |inner| {
-                        inner.child(render_inline_text_input(
-                            p,
-                            "inc-item-filter-input",
-                            Some("inc-item-filter-input".to_string()),
-                            &self.draft_item_filter,
-                            "Filtrar artículo por nombre...",
-                            220.0,
-                            self.focus_field == IncidentFocusField::ItemFilter,
-                            cx.listener(|this, _, window, cx| {
-                                this.set_focus_field(IncidentFocusField::ItemFilter, cx);
-                                this.focus_handle.focus(window, cx);
-                            }),
-                        ))
+                        inner.child(self.item_filter_input.clone())
                     })
                     .child(item_pills)
             })
@@ -616,20 +694,7 @@ impl IncidentsView {
                 el.child(modal_section_label(p, "Ubicación (opcional)"))
                     .child(loc_pills)
             })
-            .child(render_text_field(
-                p,
-                "inc-notes-input",
-                Some("inc-notes-input".to_string()),
-                "Notas de incidencia",
-                &self.draft_notes,
-                "Describe brevemente lo ocurrido...",
-                self.focus_field == IncidentFocusField::Notes,
-                None,
-                cx.listener(|this, _, window, cx| {
-                    this.set_focus_field(IncidentFocusField::Notes, cx);
-                    this.focus_handle.focus(window, cx);
-                }),
-            ))
+            .child(self.notes_input.clone())
             .child(
                 div().flex().items_center().child(render_button(
                     p,
@@ -705,7 +770,24 @@ impl Focusable for IncidentsView {
 }
 
 impl Render for IncidentsView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = if self.modal_open {
+                match self.focus_field {
+                    IncidentFocusField::ItemFilter if self.data.items.len() > 8 => {
+                        self.item_filter_input.focus_handle(cx)
+                    }
+                    IncidentFocusField::Notes | IncidentFocusField::ItemFilter => {
+                        self.notes_input.focus_handle(cx)
+                    }
+                    IncidentFocusField::None => self.focus_handle.clone(),
+                }
+            } else {
+                self.focus_handle.clone()
+            };
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let can_use = self.data.permissions.can_use();
 
@@ -793,7 +875,7 @@ impl Render for IncidentsView {
             TableColumn::fixed("ARTÍCULO", 148.0, TableAlign::Left),
             TableColumn::fixed("UBICACIÓN", 120.0, TableAlign::Left),
             TableColumn::flex("NOTAS / EVIDENCIA", 168.0, TableAlign::Left),
-            TableColumn::fixed("ACCIONES", 172.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 220.0, TableAlign::Right),
         ];
         let mut rows_wrap = div()
             .flex()
@@ -847,11 +929,17 @@ impl Render for IncidentsView {
                 };
                 let inc_id = inc.id;
                 let is_open = inc.status == IncidentStatusVm::Open && can_use;
-                let notes_text = inc
+                let copyable = inc
                     .notes
                     .as_deref()
-                    .or(inc.unknown_epc.as_deref())
-                    .unwrap_or("Sin notas");
+                    .filter(|n| !n.trim().is_empty())
+                    .map(|n| (n, "Nota copiada al portapapeles."))
+                    .or_else(|| {
+                        inc.unknown_epc
+                            .as_deref()
+                            .filter(|e| !e.trim().is_empty())
+                            .map(|e| (e, "EPC copiado al portapapeles."))
+                    });
 
                 rows_wrap = rows_wrap.child(
                     div()
@@ -923,10 +1011,20 @@ impl Render for IncidentsView {
                                 .min_w(px(168.0))
                                 .overflow_hidden()
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
-                                .child(
+                                .child(if let Some((text, toast_msg)) = copyable {
+                                    render_copyable_text(
+                                        p,
+                                        ElementId::Name(format!("inc-notes-{inc_id}").into()),
+                                        text.to_string(),
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.set_feedback(Some(toast_msg.into()), cx);
+                                        }),
+                                    )
+                                    .flex_1()
+                                    .into_any_element()
+                                } else {
                                     div()
                                         .flex_1()
                                         .min_w_0()
@@ -935,8 +1033,9 @@ impl Render for IncidentsView {
                                         .text_size(px(TYPE_CAPTION))
                                         .line_height(px(20.0))
                                         .text_color(p.text_muted)
-                                        .child(notes_text.to_string()),
-                                )
+                                        .child("Sin notas")
+                                        .into_any_element()
+                                })
                                 .when(inc.photo_media_id.is_some(), |el| {
                                     el.child(render_tech_tag(p, "Con foto"))
                                 }),
@@ -944,8 +1043,9 @@ impl Render for IncidentsView {
                         // Col 6: ACCIONES
                         .child(
                             div()
-                                .w(px(172.0))
+                                .w(px(220.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
                                 .justify_end()
@@ -1016,8 +1116,7 @@ impl Render for IncidentsView {
             .into_any_element()
         });
 
-        let modal = self
-            .modal_open
+        let modal = (!self.host_renders_modals && self.modal_open)
             .then(|| self.render_create_modal(p, cx).into_any_element());
 
         div()
@@ -1045,7 +1144,7 @@ impl Render for IncidentsView {
                         header_cta,
                     ))
                     .child(kpi_strip)
-                    .when(!self.modal_open, |el| {
+                    .when(!self.modal_open && self.on_toast.is_none(), |el| {
                         el.when_some(self.feedback.clone(), |el2, msg| {
                             el2.child(render_feedback_banner(p, None, msg))
                         })

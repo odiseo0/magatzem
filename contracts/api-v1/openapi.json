@@ -9,6 +9,14 @@
           "$ref": "#/components/schemas/UUIDv7"
         }
       },
+      "CategoryIDPath": {
+        "in": "path",
+        "name": "categoryId",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/UUIDv7"
+        }
+      },
       "CycleCountIDPath": {
         "in": "path",
         "name": "cycleCountId",
@@ -47,6 +55,14 @@
       "ItemIDPath": {
         "in": "path",
         "name": "itemId",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/UUIDv7"
+        }
+      },
+      "JobIDPath": {
+        "in": "path",
+        "name": "jobId",
         "required": true,
         "schema": {
           "$ref": "#/components/schemas/UUIDv7"
@@ -123,6 +139,22 @@
       "TagIDPath": {
         "in": "path",
         "name": "tagId",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/UUIDv7"
+        }
+      },
+      "TemplateEntityPath": {
+        "in": "path",
+        "name": "entity",
+        "required": true,
+        "schema": {
+          "$ref": "#/components/schemas/ImportEntityKind"
+        }
+      },
+      "TemplateIDPath": {
+        "in": "path",
+        "name": "templateId",
         "required": true,
         "schema": {
           "$ref": "#/components/schemas/UUIDv7"
@@ -480,6 +512,54 @@
         ],
         "type": "string"
       },
+      "AuthLoginRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "deviceId": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "identifier": {
+            "maxLength": 320,
+            "minLength": 1,
+            "type": "string"
+          },
+          "password": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier",
+          "password"
+        ],
+        "type": "object"
+      },
+      "AuthLogoutRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "refreshToken": {
+            "anyOf": [
+              {
+                "maxLength": 4096,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "AuthPublicConfig": {
         "additionalProperties": false,
         "properties": {
@@ -495,6 +575,9 @@
             "format": "uri",
             "type": "string"
           },
+          "nativeLoginEnabled": {
+            "type": "boolean"
+          },
           "provider": {
             "enum": [
               "authentik"
@@ -506,7 +589,72 @@
           "provider",
           "issuerUrl",
           "audience",
-          "clientId"
+          "clientId",
+          "nativeLoginEnabled"
+        ],
+        "type": "object"
+      },
+      "AuthRefreshRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "deviceId": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "refreshToken": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "refreshToken"
+        ],
+        "type": "object"
+      },
+      "AuthTokenPair": {
+        "additionalProperties": false,
+        "properties": {
+          "accessToken": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "expiresAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "expiresIn": {
+            "format": "int64",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "refreshToken": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "tokenType": {
+            "enum": [
+              "Bearer"
+            ],
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/UserProfile"
+          }
+        },
+        "required": [
+          "tokenType",
+          "accessToken",
+          "refreshToken",
+          "expiresAt",
+          "expiresIn",
+          "user"
         ],
         "type": "object"
       },
@@ -630,6 +778,13 @@
         ],
         "type": "string"
       },
+      "CSVDelimiter": {
+        "enum": [
+          ",",
+          ";"
+        ],
+        "type": "string"
+      },
       "CaptureMethod": {
         "enum": [
           "manual",
@@ -641,11 +796,239 @@
         ],
         "type": "string"
       },
+      "Category": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecordStatus"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "version": {
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "workspaceId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "name",
+          "status",
+          "createdAt",
+          "updatedAt",
+          "version"
+        ],
+        "type": "object"
+      },
+      "CategoryListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Category"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "CivilDate": {
         "description": "ISO civil calendar date YYYY-MM-DD (excluding 0001-01-01).",
         "format": "date",
         "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
         "type": "string"
+      },
+      "ClientUploadMediaPurpose": {
+        "enum": [
+          "item_photo",
+          "incident_photo",
+          "document",
+          "import_file"
+        ],
+        "type": "string"
+      },
+      "CreateCategoryRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
+      "CreateExportRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "delimiter": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CSVDelimiter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "format": {
+            "$ref": "#/components/schemas/ExportFormat"
+          },
+          "from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reportKind": {
+            "$ref": "#/components/schemas/ExportReportKind"
+          },
+          "to": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "windowDays": {
+            "anyOf": [
+              {
+                "enum": [
+                  90,
+                  180
+                ],
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "reportKind",
+          "format"
+        ],
+        "type": "object"
+      },
+      "CreateImportJobRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "delimiter": {
+            "anyOf": [
+              {
+                "enum": [
+                  ",",
+                  ";",
+                  "\t"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "entityKind": {
+            "$ref": "#/components/schemas/ImportEntityKind"
+          },
+          "fileFormat": {
+            "$ref": "#/components/schemas/ImportFileFormat"
+          },
+          "headerRow": {
+            "maximum": 20,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "mappingTemplateId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sheetName": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "sourceMediaId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "entityKind",
+          "sourceMediaId",
+          "fileFormat"
+        ],
+        "type": "object"
       },
       "CreateIncidentRequest": {
         "additionalProperties": false,
@@ -798,6 +1181,12 @@
                 "type": "null"
               }
             ]
+          },
+          "autoGenerateBarcode": {
+            "type": "boolean"
+          },
+          "autoGenerateSku": {
+            "type": "boolean"
           },
           "barcode": {
             "anyOf": [
@@ -1052,9 +1441,15 @@
         "additionalProperties": false,
         "properties": {
           "code": {
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "anyOf": [
@@ -1151,8 +1546,38 @@
         },
         "required": [
           "name",
-          "code",
           "locationType"
+        ],
+        "type": "object"
+      },
+      "CreateMappingTemplateRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "entityKind": {
+            "$ref": "#/components/schemas/ImportEntityKind"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": true,
+            "type": "object"
+          }
+        },
+        "required": [
+          "entityKind",
+          "name",
+          "mapping"
         ],
         "type": "object"
       },
@@ -1776,6 +2201,137 @@
         ],
         "type": "string"
       },
+      "ExportFormat": {
+        "enum": [
+          "xlsx",
+          "csv",
+          "pdf"
+        ],
+        "type": "string"
+      },
+      "ExportJob": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "createdByUserId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "errorMessage": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "expiresAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "finishedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "format": {
+            "$ref": "#/components/schemas/ExportFormat"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "params": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "reportKind": {
+            "$ref": "#/components/schemas/ExportReportKind"
+          },
+          "resultMediaId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rowCount": {
+            "maximum": 2147483647,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "startedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ExportJobStatus"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "workspaceId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "reportKind",
+          "format",
+          "params",
+          "status",
+          "rowCount",
+          "createdByUserId",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ExportJobStatus": {
+        "enum": [
+          "queued",
+          "running",
+          "completed",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "ExportReportKind": {
+        "enum": [
+          "inventory_stock",
+          "kardex_movements",
+          "catalog_visual",
+          "abc_classification",
+          "replenishment",
+          "weekly_kpis"
+        ],
+        "type": "string"
+      },
       "HealthResponse": {
         "additionalProperties": false,
         "properties": {
@@ -1790,6 +2346,420 @@
           "status"
         ],
         "type": "object"
+      },
+      "ImportCommitPolicy": {
+        "enum": [
+          "all_or_nothing",
+          "valid_only"
+        ],
+        "type": "string"
+      },
+      "ImportDateFormat": {
+        "enum": [
+          "iso",
+          "dmy",
+          "mdy"
+        ],
+        "type": "string"
+      },
+      "ImportDecimalFormat": {
+        "enum": [
+          "dot_decimal",
+          "comma_decimal"
+        ],
+        "type": "string"
+      },
+      "ImportEntityKind": {
+        "enum": [
+          "locations",
+          "suppliers",
+          "items",
+          "item_uoms",
+          "rfid_tags",
+          "initial_stock"
+        ],
+        "type": "string"
+      },
+      "ImportFileFormat": {
+        "enum": [
+          "xlsx",
+          "csv"
+        ],
+        "type": "string"
+      },
+      "ImportJob": {
+        "additionalProperties": false,
+        "properties": {
+          "commitPolicy": {
+            "$ref": "#/components/schemas/ImportCommitPolicy"
+          },
+          "committedRows": {
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "createdByUserId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "dateFormat": {
+            "$ref": "#/components/schemas/ImportDateFormat"
+          },
+          "decimalFormat": {
+            "$ref": "#/components/schemas/ImportDecimalFormat"
+          },
+          "delimiterUsed": {
+            "anyOf": [
+              {
+                "enum": [
+                  ",",
+                  ";",
+                  "\t"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "encodingUsed": {
+            "maxLength": 32,
+            "minLength": 1,
+            "type": "string"
+          },
+          "entityKind": {
+            "$ref": "#/components/schemas/ImportEntityKind"
+          },
+          "errorReportMediaId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "errorRows": {
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "errorSummary": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "fileFormat": {
+            "$ref": "#/components/schemas/ImportFileFormat"
+          },
+          "finishedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headerRow": {
+            "maximum": 20,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "importMode": {
+            "$ref": "#/components/schemas/ImportMode"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "preview": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "sheetName": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "skippedRows": {
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sourceMediaId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "startedAt": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RFC3339UTC"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/ImportJobStatus"
+          },
+          "totalRows": {
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "validRows": {
+            "maximum": 25000,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warnings": {
+            "items": {
+              "maxLength": 500,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "workspaceId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "entityKind",
+          "sourceMediaId",
+          "fileFormat",
+          "headerRow",
+          "encodingUsed",
+          "importMode",
+          "commitPolicy",
+          "dateFormat",
+          "decimalFormat",
+          "mapping",
+          "preview",
+          "warnings",
+          "status",
+          "totalRows",
+          "validRows",
+          "errorRows",
+          "committedRows",
+          "skippedRows",
+          "createdByUserId",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ImportJobDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "errorRows": {
+            "items": {
+              "$ref": "#/components/schemas/ImportJobRow"
+            },
+            "type": "array"
+          },
+          "job": {
+            "$ref": "#/components/schemas/ImportJob"
+          }
+        },
+        "required": [
+          "job"
+        ],
+        "type": "object"
+      },
+      "ImportJobRow": {
+        "additionalProperties": false,
+        "properties": {
+          "committedEntityId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "errors": {
+            "items": {
+              "maxLength": 500,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "importJobId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "naturalKey": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "normalized": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "raw": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "rowNumber": {
+            "maximum": 25000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "rowOperationId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "rowStatus": {
+            "$ref": "#/components/schemas/ImportRowStatus"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "workspaceId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "importJobId",
+          "rowNumber",
+          "rowOperationId",
+          "rowStatus",
+          "raw",
+          "errors",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ImportJobStatus": {
+        "enum": [
+          "uploaded",
+          "previewed",
+          "validated",
+          "committing",
+          "completed",
+          "completed_with_errors",
+          "failed"
+        ],
+        "type": "string"
+      },
+      "ImportMappingTemplate": {
+        "additionalProperties": false,
+        "properties": {
+          "createdAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "createdByUserId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "entityKind": {
+            "$ref": "#/components/schemas/ImportEntityKind"
+          },
+          "id": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "mapping": {
+            "additionalProperties": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "options": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "updatedAt": {
+            "$ref": "#/components/schemas/RFC3339UTC"
+          },
+          "workspaceId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          }
+        },
+        "required": [
+          "id",
+          "workspaceId",
+          "entityKind",
+          "name",
+          "mapping",
+          "options",
+          "createdByUserId",
+          "createdAt",
+          "updatedAt"
+        ],
+        "type": "object"
+      },
+      "ImportMode": {
+        "enum": [
+          "create_only",
+          "upsert"
+        ],
+        "type": "string"
+      },
+      "ImportRowStatus": {
+        "enum": [
+          "pending",
+          "valid",
+          "error",
+          "committed",
+          "skipped"
+        ],
+        "type": "string"
       },
       "Incident": {
         "additionalProperties": false,
@@ -1822,6 +2792,11 @@
           },
           "photoMediaId": {
             "$ref": "#/components/schemas/UUIDv7"
+          },
+          "resolutionNote": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "type": "string"
           },
           "resolvedAt": {
             "$ref": "#/components/schemas/RFC3339UTC"
@@ -2904,6 +3879,15 @@
         ],
         "type": "object"
       },
+      "LabelPreset": {
+        "enum": [
+          "a4_grid",
+          "letter_grid",
+          "thermal_50x30",
+          "thermal_100x50"
+        ],
+        "type": "string"
+      },
       "Location": {
         "additionalProperties": false,
         "properties": {
@@ -3129,9 +4113,26 @@
           "zone",
           "aisle",
           "rack",
+          "level",
+          "position",
           "bin"
         ],
         "type": "string"
+      },
+      "MappingTemplateListResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ImportMappingTemplate"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "MediaAsset": {
         "additionalProperties": false,
@@ -3207,7 +4208,9 @@
         "enum": [
           "item_photo",
           "incident_photo",
-          "document"
+          "document",
+          "import_file",
+          "export_report"
         ],
         "type": "string"
       },
@@ -3546,7 +4549,7 @@
             "type": "string"
           },
           "purpose": {
-            "$ref": "#/components/schemas/MediaPurpose"
+            "$ref": "#/components/schemas/ClientUploadMediaPurpose"
           },
           "sha256": {
             "anyOf": [
@@ -3821,6 +4824,16 @@
             ]
           },
           "destinationLocationId": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "discrepancyIncidentId": {
             "anyOf": [
               {
                 "$ref": "#/components/schemas/UUIDv7"
@@ -4261,6 +5274,27 @@
         ],
         "type": "object"
       },
+      "RenderLabelsPDFRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "itemIds": {
+            "items": {
+              "$ref": "#/components/schemas/UUIDv7"
+            },
+            "type": "array"
+          },
+          "locationIds": {
+            "items": {
+              "$ref": "#/components/schemas/UUIDv7"
+            },
+            "type": "array"
+          },
+          "preset": {
+            "$ref": "#/components/schemas/LabelPreset"
+          }
+        },
+        "type": "object"
+      },
       "ReplenishmentRecommendation": {
         "additionalProperties": false,
         "properties": {
@@ -4367,7 +5401,17 @@
             "anyOf": [
               {
                 "maxLength": 2000,
-                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolutionNote": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
                 "type": "string"
               },
               {
@@ -5385,6 +6429,40 @@
         ],
         "type": "string"
       },
+      "SyncCreateCategoryPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UUIDv7"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "SyncCreateIncidentPayload": {
         "additionalProperties": false,
         "properties": {
@@ -5503,6 +6581,12 @@
                 "type": "null"
               }
             ]
+          },
+          "autoGenerateBarcode": {
+            "type": "boolean"
+          },
+          "autoGenerateSku": {
+            "type": "boolean"
           },
           "barcode": {
             "anyOf": [
@@ -5757,9 +6841,15 @@
         "additionalProperties": false,
         "properties": {
           "code": {
-            "maxLength": 64,
-            "minLength": 1,
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "anyOf": [
@@ -5856,7 +6946,6 @@
         },
         "required": [
           "name",
-          "code",
           "locationType"
         ],
         "type": "object"
@@ -6401,7 +7490,17 @@
             "anyOf": [
               {
                 "maxLength": 2000,
-                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "resolutionNote": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
                 "type": "string"
               },
               {
@@ -6453,6 +7552,12 @@
           "batches": {
             "items": {
               "$ref": "#/components/schemas/Batch"
+            },
+            "type": "array"
+          },
+          "categories": {
+            "items": {
+              "$ref": "#/components/schemas/Category"
             },
             "type": "array"
           },
@@ -6539,6 +7644,7 @@
           "generatedAt",
           "workspace",
           "locations",
+          "categories",
           "suppliers",
           "items",
           "itemUoms",
@@ -6602,6 +7708,33 @@
         "required": [
           "cycleCountId",
           "lines"
+        ],
+        "type": "object"
+      },
+      "SyncUpdateCategoryPayload": {
+        "additionalProperties": false,
+        "minProperties": 3,
+        "properties": {
+          "categoryId": {
+            "$ref": "#/components/schemas/UUIDv7"
+          },
+          "expectedVersion": {
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecordStatus"
+          }
+        },
+        "required": [
+          "categoryId",
+          "expectedVersion"
         ],
         "type": "object"
       },
@@ -7275,6 +8408,29 @@
         ],
         "type": "object"
       },
+      "UpdateCategoryRequest": {
+        "additionalProperties": false,
+        "minProperties": 2,
+        "properties": {
+          "expectedVersion": {
+            "maximum": 2147483647,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "name": {
+            "maxLength": 120,
+            "minLength": 1,
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RecordStatus"
+          }
+        },
+        "required": [
+          "expectedVersion"
+        ],
+        "type": "object"
+      },
       "UpdateItemRequest": {
         "additionalProperties": false,
         "minProperties": 2,
@@ -7880,6 +9036,99 @@
         ],
         "type": "object"
       },
+      "ValidateImportJobRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "commitPolicy": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportCommitPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "dateFormat": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportDateFormat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decimalFormat": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportDecimalFormat"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delimiter": {
+            "anyOf": [
+              {
+                "enum": [
+                  ",",
+                  ";",
+                  "\t"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "headerRow": {
+            "anyOf": [
+              {
+                "maximum": 20,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "importMode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mapping": {
+            "additionalProperties": {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "sheetName": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "WeeklyKPIs": {
         "additionalProperties": false,
         "properties": {
@@ -8277,6 +9526,53 @@
         ]
       }
     },
+    "/v1/analytics/weekly-kpis/pdf": {
+      "get": {
+        "operationId": "getWeeklyKPIsPDF",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Weekly KPIs PDF"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Render synchronous Monday executive weekly KPI summary PDF via Gotenberg v8 (human analytics_read)",
+        "tags": [
+          "exports"
+        ]
+      }
+    },
     "/v1/auth/config": {
       "get": {
         "operationId": "getAuthConfig",
@@ -8295,7 +9591,86 @@
             "$ref": "#/components/responses/InternalServerError"
           }
         },
-        "summary": "Public Authentik OIDC PKCE configuration",
+        "summary": "Public Authentik OIDC PKCE and native login configuration",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/v1/auth/login": {
+      "post": {
+        "operationId": "loginWithCredentials",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthLoginRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenPair"
+                }
+              }
+            },
+            "description": "Authenticated token pair"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "Native login brokered via Authentik Flow Executor issuing API JWT and rotating refresh token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/v1/auth/logout": {
+      "post": {
+        "operationId": "logoutAuthSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthLogoutRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Session revoked"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "Revoke an opaque refresh token idempotently",
         "tags": [
           "auth"
         ]
@@ -8334,6 +9709,49 @@
           }
         ],
         "summary": "Authenticated user profile with JIT provisioning and workspaces",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/v1/auth/refresh": {
+      "post": {
+        "operationId": "refreshAuthSession",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuthRefreshRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthTokenPair"
+                }
+              }
+            },
+            "description": "Rotated token pair"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "summary": "Rotate an opaque refresh token and issue a new access JWT",
         "tags": [
           "auth"
         ]
@@ -8469,6 +9887,176 @@
         ]
       }
     },
+    "/v1/categories": {
+      "get": {
+        "operationId": "listCategories",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RecordStatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CategoryListResponse"
+                }
+              }
+            },
+            "description": "Category list"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List workspace-managed catalog categories",
+        "tags": [
+          "categories"
+        ]
+      },
+      "post": {
+        "operationId": "createCategory",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCategoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Category"
+                }
+              }
+            },
+            "description": "Created category"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create workspace-managed catalog category",
+        "tags": [
+          "categories"
+        ]
+      }
+    },
+    "/v1/categories/{categoryId}": {
+      "patch": {
+        "operationId": "updateCategory",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/CategoryIDPath"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateCategoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Category"
+                }
+              }
+            },
+            "description": "Updated category"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rename or update status of a workspace category",
+        "tags": [
+          "categories"
+        ]
+      }
+    },
     "/v1/cycle-counts": {
       "post": {
         "operationId": "startCycleCount",
@@ -8528,6 +10116,59 @@
         "summary": "Open a cycle count session scoped globally, by location, or by ABC class (human-only)",
         "tags": [
           "cycle-counts"
+        ]
+      }
+    },
+    "/v1/cycle-counts/{cycleCountId}/pdf": {
+      "get": {
+        "operationId": "getCycleCountPDF",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/CycleCountIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Cycle count PDF"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Render synchronous cycle count report PDF via Gotenberg v8 (human inventory_read)",
+        "tags": [
+          "exports"
         ]
       }
     },
@@ -8607,6 +10248,697 @@
         "summary": "Submit physical counts and generate Kardex cycle_count_adjustment movements (human-only)",
         "tags": [
           "cycle-counts"
+        ]
+      }
+    },
+    "/v1/exports": {
+      "post": {
+        "operationId": "createExportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateExportRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportJob"
+                }
+              }
+            },
+            "description": "Queued export job"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Enqueue asynchronous Excel/CSV/PDF report export job (human inventory_read or analytics_read)",
+        "tags": [
+          "exports"
+        ]
+      }
+    },
+    "/v1/exports/labels/pdf": {
+      "post": {
+        "operationId": "renderLabelsPDF",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenderLabelsPDFRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "QR/Code128 label sheets PDF"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Render synchronous QR and Code128 label sheet PDF via Gotenberg v8 (human inventory_read)",
+        "tags": [
+          "exports"
+        ]
+      }
+    },
+    "/v1/exports/{jobId}": {
+      "get": {
+        "operationId": "getExportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExportJob"
+                }
+              }
+            },
+            "description": "Export job status"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Inspect async export job status and metadata (human inventory_read or analytics_read)",
+        "tags": [
+          "exports"
+        ]
+      }
+    },
+    "/v1/exports/{jobId}/download": {
+      "get": {
+        "operationId": "downloadExportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresignDownloadResponse"
+                }
+              }
+            },
+            "description": "Presigned export download URL"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Issue presigned Garage S3 download URL for a completed export_report artifact",
+        "tags": [
+          "exports"
+        ]
+      }
+    },
+    "/v1/imports": {
+      "post": {
+        "operationId": "createImportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateImportJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportJob"
+                }
+              }
+            },
+            "description": "Previewed import job"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Inspect uploaded import_file magic bytes/encoding/delimiter/date1904 and create staged import job (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/mapping-templates": {
+      "get": {
+        "operationId": "listImportMappingTemplates",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "in": "query",
+            "name": "entityKind",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ImportEntityKind"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MappingTemplateListResponse"
+                }
+              }
+            },
+            "description": "Saved mapping templates"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List reusable column mapping templates for the workspace (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      },
+      "post": {
+        "operationId": "createImportMappingTemplate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateMappingTemplateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportMappingTemplate"
+                }
+              }
+            },
+            "description": "Created mapping template"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Save reusable import column mapping template (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/mapping-templates/{templateId}": {
+      "delete": {
+        "operationId": "deleteImportMappingTemplate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/TemplateIDPath"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Mapping template deleted"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete an import mapping template from the workspace (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/templates/{entity}/xlsx": {
+      "get": {
+        "operationId": "downloadImportTemplate",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/TemplateEntityPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Smart Excel import template (.xlsx)"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download smart .xlsx import template with Text (@) ID columns and dropdown validations (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/{jobId}": {
+      "get": {
+        "operationId": "getImportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportJobDetail"
+                }
+              }
+            },
+            "description": "Import job detail"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Fetch import job status and up to 100 sample staged error rows (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/{jobId}/commit": {
+      "post": {
+        "operationId": "commitImportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportJob"
+                }
+              }
+            },
+            "description": "Committing or completed import job"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Enqueue idempotent transactional commit for a validated import job (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/{jobId}/error-report": {
+      "get": {
+        "operationId": "downloadImportErrorReport",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PresignDownloadResponse"
+                }
+              }
+            },
+            "description": "Presigned error_report.xlsx download URL"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Issue presigned Garage S3 download URL for job error_report.xlsx (human inventory_manage)",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/v1/imports/{jobId}/validate": {
+      "post": {
+        "operationId": "validateImportJob",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/JobIDPath"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ValidateImportJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImportJobDetail"
+                }
+              }
+            },
+            "description": "Validated import job detail"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Run streaming dry-run validation against PostgreSQL batch lookups and generate error_report.xlsx (human inventory_manage)",
+        "tags": [
+          "imports"
         ]
       }
     },
@@ -10149,6 +12481,59 @@
         "summary": "Update a draft/sent restock order with expectedVersion locking (human-only)",
         "tags": [
           "restock"
+        ]
+      }
+    },
+    "/v1/restock-orders/{orderId}/pdf": {
+      "get": {
+        "operationId": "getRestockOrderPDF",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/WorkspaceIDHeader"
+          },
+          {
+            "$ref": "#/components/parameters/OrderIDPath"
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Restock order PDF"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalServerError"
+          },
+          "503": {
+            "$ref": "#/components/responses/ServiceUnavailable"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Render synchronous supplier restock order PDF via Gotenberg v8 (human inventory_read)",
+        "tags": [
+          "exports"
         ]
       }
     },

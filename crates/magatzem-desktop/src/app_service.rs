@@ -1844,6 +1844,7 @@ fn seed_demo_workspace(storage: &mut Storage, local_civil_date: NaiveDate) -> St
                 updated_at: updated_at.clone(),
             },
         ],
+        categories: Vec::new(),
         suppliers: Vec::new(),
         items: vec![
             ItemProjection {

@@ -243,6 +243,54 @@
       ],
       "type": "string"
     },
+    "AuthLoginRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "identifier": {
+          "maxLength": 320,
+          "minLength": 1,
+          "type": "string"
+        },
+        "password": {
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "identifier",
+        "password"
+      ],
+      "type": "object"
+    },
+    "AuthLogoutRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "refreshToken": {
+          "anyOf": [
+            {
+              "maxLength": 4096,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "type": "object"
+    },
     "AuthPublicConfig": {
       "additionalProperties": false,
       "properties": {
@@ -258,6 +306,9 @@
           "format": "uri",
           "type": "string"
         },
+        "nativeLoginEnabled": {
+          "type": "boolean"
+        },
         "provider": {
           "enum": [
             "authentik"
@@ -269,7 +320,72 @@
         "provider",
         "issuerUrl",
         "audience",
-        "clientId"
+        "clientId",
+        "nativeLoginEnabled"
+      ],
+      "type": "object"
+    },
+    "AuthRefreshRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "deviceId": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "refreshToken": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "refreshToken"
+      ],
+      "type": "object"
+    },
+    "AuthTokenPair": {
+      "additionalProperties": false,
+      "properties": {
+        "accessToken": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "expiresAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "expiresIn": {
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "refreshToken": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "tokenType": {
+          "enum": [
+            "Bearer"
+          ],
+          "type": "string"
+        },
+        "user": {
+          "$ref": "#/$defs/UserProfile"
+        }
+      },
+      "required": [
+        "tokenType",
+        "accessToken",
+        "refreshToken",
+        "expiresAt",
+        "expiresIn",
+        "user"
       ],
       "type": "object"
     },
@@ -393,6 +509,13 @@
       ],
       "type": "string"
     },
+    "CSVDelimiter": {
+      "enum": [
+        ",",
+        ";"
+      ],
+      "type": "string"
+    },
     "CaptureMethod": {
       "enum": [
         "manual",
@@ -404,11 +527,239 @@
       ],
       "type": "string"
     },
+    "Category": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/RecordStatus"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "version": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "name",
+        "status",
+        "createdAt",
+        "updatedAt",
+        "version"
+      ],
+      "type": "object"
+    },
+    "CategoryListResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/Category"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
+    },
     "CivilDate": {
       "description": "ISO civil calendar date YYYY-MM-DD (excluding 0001-01-01).",
       "format": "date",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$",
       "type": "string"
+    },
+    "ClientUploadMediaPurpose": {
+      "enum": [
+        "item_photo",
+        "incident_photo",
+        "document",
+        "import_file"
+      ],
+      "type": "string"
+    },
+    "CreateCategoryRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecordStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "CreateExportRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "delimiter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CSVDelimiter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/ExportFormat"
+        },
+        "from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reportKind": {
+          "$ref": "#/$defs/ExportReportKind"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "windowDays": {
+          "anyOf": [
+            {
+              "enum": [
+                90,
+                180
+              ],
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "reportKind",
+        "format"
+      ],
+      "type": "object"
+    },
+    "CreateImportJobRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "delimiter": {
+          "anyOf": [
+            {
+              "enum": [
+                ",",
+                ";",
+                "\t"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "entityKind": {
+          "$ref": "#/$defs/ImportEntityKind"
+        },
+        "fileFormat": {
+          "$ref": "#/$defs/ImportFileFormat"
+        },
+        "headerRow": {
+          "maximum": 20,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "mapping": {
+          "additionalProperties": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "mappingTemplateId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sheetName": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sourceMediaId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "entityKind",
+        "sourceMediaId",
+        "fileFormat"
+      ],
+      "type": "object"
     },
     "CreateIncidentRequest": {
       "additionalProperties": false,
@@ -561,6 +912,12 @@
               "type": "null"
             }
           ]
+        },
+        "autoGenerateBarcode": {
+          "type": "boolean"
+        },
+        "autoGenerateSku": {
+          "type": "boolean"
         },
         "barcode": {
           "anyOf": [
@@ -815,9 +1172,15 @@
       "additionalProperties": false,
       "properties": {
         "code": {
-          "maxLength": 64,
-          "minLength": 1,
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "id": {
           "anyOf": [
@@ -914,8 +1277,38 @@
       },
       "required": [
         "name",
-        "code",
         "locationType"
+      ],
+      "type": "object"
+    },
+    "CreateMappingTemplateRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "entityKind": {
+          "$ref": "#/$defs/ImportEntityKind"
+        },
+        "mapping": {
+          "additionalProperties": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": true,
+          "type": "object"
+        }
+      },
+      "required": [
+        "entityKind",
+        "name",
+        "mapping"
       ],
       "type": "object"
     },
@@ -1539,6 +1932,137 @@
       ],
       "type": "string"
     },
+    "ExportFormat": {
+      "enum": [
+        "xlsx",
+        "csv",
+        "pdf"
+      ],
+      "type": "string"
+    },
+    "ExportJob": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "createdByUserId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "errorMessage": {
+          "anyOf": [
+            {
+              "maxLength": 1000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "expiresAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finishedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "format": {
+          "$ref": "#/$defs/ExportFormat"
+        },
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "params": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "reportKind": {
+          "$ref": "#/$defs/ExportReportKind"
+        },
+        "resultMediaId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rowCount": {
+          "maximum": 2147483647,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "startedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ExportJobStatus"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "reportKind",
+        "format",
+        "params",
+        "status",
+        "rowCount",
+        "createdByUserId",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ExportJobStatus": {
+      "enum": [
+        "queued",
+        "running",
+        "completed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ExportReportKind": {
+      "enum": [
+        "inventory_stock",
+        "kardex_movements",
+        "catalog_visual",
+        "abc_classification",
+        "replenishment",
+        "weekly_kpis"
+      ],
+      "type": "string"
+    },
     "HealthResponse": {
       "additionalProperties": false,
       "properties": {
@@ -1553,6 +2077,420 @@
         "status"
       ],
       "type": "object"
+    },
+    "ImportCommitPolicy": {
+      "enum": [
+        "all_or_nothing",
+        "valid_only"
+      ],
+      "type": "string"
+    },
+    "ImportDateFormat": {
+      "enum": [
+        "iso",
+        "dmy",
+        "mdy"
+      ],
+      "type": "string"
+    },
+    "ImportDecimalFormat": {
+      "enum": [
+        "dot_decimal",
+        "comma_decimal"
+      ],
+      "type": "string"
+    },
+    "ImportEntityKind": {
+      "enum": [
+        "locations",
+        "suppliers",
+        "items",
+        "item_uoms",
+        "rfid_tags",
+        "initial_stock"
+      ],
+      "type": "string"
+    },
+    "ImportFileFormat": {
+      "enum": [
+        "xlsx",
+        "csv"
+      ],
+      "type": "string"
+    },
+    "ImportJob": {
+      "additionalProperties": false,
+      "properties": {
+        "commitPolicy": {
+          "$ref": "#/$defs/ImportCommitPolicy"
+        },
+        "committedRows": {
+          "maximum": 25000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "createdAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "createdByUserId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "dateFormat": {
+          "$ref": "#/$defs/ImportDateFormat"
+        },
+        "decimalFormat": {
+          "$ref": "#/$defs/ImportDecimalFormat"
+        },
+        "delimiterUsed": {
+          "anyOf": [
+            {
+              "enum": [
+                ",",
+                ";",
+                "\t"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "encodingUsed": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        },
+        "entityKind": {
+          "$ref": "#/$defs/ImportEntityKind"
+        },
+        "errorReportMediaId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "errorRows": {
+          "maximum": 25000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "errorSummary": {
+          "anyOf": [
+            {
+              "maxLength": 1000,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fileFormat": {
+          "$ref": "#/$defs/ImportFileFormat"
+        },
+        "finishedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headerRow": {
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "importMode": {
+          "$ref": "#/$defs/ImportMode"
+        },
+        "mapping": {
+          "additionalProperties": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "preview": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "sheetName": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "skippedRows": {
+          "maximum": 25000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sourceMediaId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "startedAt": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RFC3339UTC"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ImportJobStatus"
+        },
+        "totalRows": {
+          "maximum": 25000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "validRows": {
+          "maximum": 25000,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "warnings": {
+          "items": {
+            "maxLength": 500,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "entityKind",
+        "sourceMediaId",
+        "fileFormat",
+        "headerRow",
+        "encodingUsed",
+        "importMode",
+        "commitPolicy",
+        "dateFormat",
+        "decimalFormat",
+        "mapping",
+        "preview",
+        "warnings",
+        "status",
+        "totalRows",
+        "validRows",
+        "errorRows",
+        "committedRows",
+        "skippedRows",
+        "createdByUserId",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ImportJobDetail": {
+      "additionalProperties": false,
+      "properties": {
+        "errorRows": {
+          "items": {
+            "$ref": "#/$defs/ImportJobRow"
+          },
+          "type": "array"
+        },
+        "job": {
+          "$ref": "#/$defs/ImportJob"
+        }
+      },
+      "required": [
+        "job"
+      ],
+      "type": "object"
+    },
+    "ImportJobRow": {
+      "additionalProperties": false,
+      "properties": {
+        "committedEntityId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "createdAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "errors": {
+          "items": {
+            "maxLength": 500,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "importJobId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "naturalKey": {
+          "anyOf": [
+            {
+              "maxLength": 255,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normalized": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "raw": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "rowNumber": {
+          "maximum": 25000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "rowOperationId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "rowStatus": {
+          "$ref": "#/$defs/ImportRowStatus"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "importJobId",
+        "rowNumber",
+        "rowOperationId",
+        "rowStatus",
+        "raw",
+        "errors",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ImportJobStatus": {
+      "enum": [
+        "uploaded",
+        "previewed",
+        "validated",
+        "committing",
+        "completed",
+        "completed_with_errors",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "ImportMappingTemplate": {
+      "additionalProperties": false,
+      "properties": {
+        "createdAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "createdByUserId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "entityKind": {
+          "$ref": "#/$defs/ImportEntityKind"
+        },
+        "id": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "mapping": {
+          "additionalProperties": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "options": {
+          "additionalProperties": true,
+          "type": "object"
+        },
+        "updatedAt": {
+          "$ref": "#/$defs/RFC3339UTC"
+        },
+        "workspaceId": {
+          "$ref": "#/$defs/UUIDv7"
+        }
+      },
+      "required": [
+        "id",
+        "workspaceId",
+        "entityKind",
+        "name",
+        "mapping",
+        "options",
+        "createdByUserId",
+        "createdAt",
+        "updatedAt"
+      ],
+      "type": "object"
+    },
+    "ImportMode": {
+      "enum": [
+        "create_only",
+        "upsert"
+      ],
+      "type": "string"
+    },
+    "ImportRowStatus": {
+      "enum": [
+        "pending",
+        "valid",
+        "error",
+        "committed",
+        "skipped"
+      ],
+      "type": "string"
     },
     "Incident": {
       "additionalProperties": false,
@@ -1585,6 +2523,11 @@
         },
         "photoMediaId": {
           "$ref": "#/$defs/UUIDv7"
+        },
+        "resolutionNote": {
+          "maxLength": 2000,
+          "minLength": 1,
+          "type": "string"
         },
         "resolvedAt": {
           "$ref": "#/$defs/RFC3339UTC"
@@ -2667,6 +3610,15 @@
       ],
       "type": "object"
     },
+    "LabelPreset": {
+      "enum": [
+        "a4_grid",
+        "letter_grid",
+        "thermal_50x30",
+        "thermal_100x50"
+      ],
+      "type": "string"
+    },
     "Location": {
       "additionalProperties": false,
       "properties": {
@@ -2892,9 +3844,26 @@
         "zone",
         "aisle",
         "rack",
+        "level",
+        "position",
         "bin"
       ],
       "type": "string"
+    },
+    "MappingTemplateListResponse": {
+      "additionalProperties": false,
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/ImportMappingTemplate"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "items"
+      ],
+      "type": "object"
     },
     "MediaAsset": {
       "additionalProperties": false,
@@ -2970,7 +3939,9 @@
       "enum": [
         "item_photo",
         "incident_photo",
-        "document"
+        "document",
+        "import_file",
+        "export_report"
       ],
       "type": "string"
     },
@@ -3309,7 +4280,7 @@
           "type": "string"
         },
         "purpose": {
-          "$ref": "#/$defs/MediaPurpose"
+          "$ref": "#/$defs/ClientUploadMediaPurpose"
         },
         "sha256": {
           "anyOf": [
@@ -3584,6 +4555,16 @@
           ]
         },
         "destinationLocationId": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "discrepancyIncidentId": {
           "anyOf": [
             {
               "$ref": "#/$defs/UUIDv7"
@@ -4024,6 +5005,27 @@
       ],
       "type": "object"
     },
+    "RenderLabelsPDFRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "itemIds": {
+          "items": {
+            "$ref": "#/$defs/UUIDv7"
+          },
+          "type": "array"
+        },
+        "locationIds": {
+          "items": {
+            "$ref": "#/$defs/UUIDv7"
+          },
+          "type": "array"
+        },
+        "preset": {
+          "$ref": "#/$defs/LabelPreset"
+        }
+      },
+      "type": "object"
+    },
     "ReplenishmentRecommendation": {
       "additionalProperties": false,
       "properties": {
@@ -4130,7 +5132,17 @@
           "anyOf": [
             {
               "maxLength": 2000,
-              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolutionNote": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
               "type": "string"
             },
             {
@@ -5148,6 +6160,40 @@
       ],
       "type": "string"
     },
+    "SyncCreateCategoryPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/UUIDv7"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RecordStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
     "SyncCreateIncidentPayload": {
       "additionalProperties": false,
       "properties": {
@@ -5266,6 +6312,12 @@
               "type": "null"
             }
           ]
+        },
+        "autoGenerateBarcode": {
+          "type": "boolean"
+        },
+        "autoGenerateSku": {
+          "type": "boolean"
         },
         "barcode": {
           "anyOf": [
@@ -5520,9 +6572,15 @@
       "additionalProperties": false,
       "properties": {
         "code": {
-          "maxLength": 64,
-          "minLength": 1,
-          "type": "string"
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "id": {
           "anyOf": [
@@ -5619,7 +6677,6 @@
       },
       "required": [
         "name",
-        "code",
         "locationType"
       ],
       "type": "object"
@@ -6164,7 +7221,17 @@
           "anyOf": [
             {
               "maxLength": 2000,
-              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resolutionNote": {
+          "anyOf": [
+            {
+              "maxLength": 2000,
               "type": "string"
             },
             {
@@ -6216,6 +7283,12 @@
         "batches": {
           "items": {
             "$ref": "#/$defs/Batch"
+          },
+          "type": "array"
+        },
+        "categories": {
+          "items": {
+            "$ref": "#/$defs/Category"
           },
           "type": "array"
         },
@@ -6302,6 +7375,7 @@
         "generatedAt",
         "workspace",
         "locations",
+        "categories",
         "suppliers",
         "items",
         "itemUoms",
@@ -6365,6 +7439,33 @@
       "required": [
         "cycleCountId",
         "lines"
+      ],
+      "type": "object"
+    },
+    "SyncUpdateCategoryPayload": {
+      "additionalProperties": false,
+      "minProperties": 3,
+      "properties": {
+        "categoryId": {
+          "$ref": "#/$defs/UUIDv7"
+        },
+        "expectedVersion": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/RecordStatus"
+        }
+      },
+      "required": [
+        "categoryId",
+        "expectedVersion"
       ],
       "type": "object"
     },
@@ -7038,6 +8139,29 @@
       ],
       "type": "object"
     },
+    "UpdateCategoryRequest": {
+      "additionalProperties": false,
+      "minProperties": 2,
+      "properties": {
+        "expectedVersion": {
+          "maximum": 2147483647,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/RecordStatus"
+        }
+      },
+      "required": [
+        "expectedVersion"
+      ],
+      "type": "object"
+    },
     "UpdateItemRequest": {
       "additionalProperties": false,
       "minProperties": 2,
@@ -7641,6 +8765,99 @@
         "status",
         "workspaces"
       ],
+      "type": "object"
+    },
+    "ValidateImportJobRequest": {
+      "additionalProperties": false,
+      "properties": {
+        "commitPolicy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportCommitPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dateFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportDateFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decimalFormat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportDecimalFormat"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "delimiter": {
+          "anyOf": [
+            {
+              "enum": [
+                ",",
+                ";",
+                "\t"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "headerRow": {
+          "anyOf": [
+            {
+              "maximum": 20,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "importMode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mapping": {
+          "additionalProperties": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "type": "object"
+        },
+        "sheetName": {
+          "anyOf": [
+            {
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
       "type": "object"
     },
     "WeeklyKPIs": {

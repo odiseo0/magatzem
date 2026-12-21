@@ -1,9 +1,11 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
     AssetStatus, CountingUnit, ItemKind, LocationRole, LocationType, UomUsageRole,
@@ -12,12 +14,13 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn,
-    is_paste_shortcut, read_clipboard_sanitized, render_banner, render_button, render_empty_state,
-    render_empty_state_with_action, render_feedback_banner, render_filter_chip, render_kpi_tile,
-    render_modal, render_page_header, render_search_bar_plain, render_segmented_tab,
-    render_status_badge, render_table_columns_header, render_table_scroll_wrap, render_table_shell,
-    render_tech_tag, render_text_field, table_min_width_px,
+    BannerTone, ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn,
+    TextInput, TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone,
+    normalize_feedback_message, render_banner, render_button, render_copyable_text,
+    render_empty_state, render_empty_state_with_action, render_feedback_banner, render_filter_chip,
+    render_kpi_tile, render_modal, render_page_header, render_segmented_tab, render_status_badge,
+    render_table_columns_header, render_table_scroll_wrap, render_table_shell, render_tech_tag,
+    table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -299,12 +302,38 @@ enum PendingCatalogSubmit {
     Supplier(SupplierDraft),
 }
 
+struct CatalogInputs {
+    search: Entity<TextInput>,
+    item_name: Entity<TextInput>,
+    item_sku: Entity<TextInput>,
+    item_barcode: Entity<TextInput>,
+    item_category: Entity<TextInput>,
+    item_min_stock: Entity<TextInput>,
+    item_par_level: Entity<TextInput>,
+    item_maintenance_date: Entity<TextInput>,
+    item_maintenance_notes: Entity<TextInput>,
+    uom_code: Entity<TextInput>,
+    uom_label: Entity<TextInput>,
+    uom_factor: Entity<TextInput>,
+    location_name: Entity<TextInput>,
+    location_code: Entity<TextInput>,
+    supplier_name: Entity<TextInput>,
+    supplier_phone_code: Entity<TextInput>,
+    supplier_phone: Entity<TextInput>,
+    supplier_email: Entity<TextInput>,
+    supplier_lead_time: Entity<TextInput>,
+    supplier_notes: Entity<TextInput>,
+}
+
 /// Adaptive Catalog, Locations, Multi-UOM, and Suppliers workspace view with modal forms and multi-column tables.
 pub struct CatalogView {
     focus_handle: FocusHandle,
+    inputs: CatalogInputs,
+    pending_focus: bool,
     data: CatalogData,
     active_tab: CatalogTab,
     active_modal: Option<CatalogModal>,
+    host_renders_modals: bool,
     search_query: String,
     focus_field: CatalogFocusField,
     item_draft: ItemDraft,
@@ -312,6 +341,7 @@ pub struct CatalogView {
     supplier_draft: SupplierDraft,
     pending_submit: Option<PendingCatalogSubmit>,
     feedback: Option<SharedString>,
+    on_toast: Option<ToastSink>,
     on_save_item: Option<SaveCatalogItemHandler>,
     on_save_location: Option<SaveCatalogLocationHandler>,
     on_save_supplier: Option<SaveCatalogSupplierHandler>,
@@ -322,11 +352,301 @@ pub struct CatalogView {
 impl CatalogView {
     #[must_use]
     pub fn new(data: CatalogData, cx: &mut Context<Self>) -> Self {
+        let make_field = |id: &'static str,
+                          label: &'static str,
+                          placeholder: &'static str,
+                          initial: &'static str,
+                          filter: InputFilter,
+                          max_len: Option<usize>,
+                          sync: fn(&mut CatalogView, &App),
+                          cx: &mut Context<Self>| {
+            let weak = cx.weak_entity();
+            cx.new(|cx| {
+                let mut inp = TextInput::new(id, placeholder, cx)
+                    .with_debug_selector(id)
+                    .with_label(label)
+                    .with_filter(filter)
+                    .with_initial_value(initial)
+                    .on_change(move |_text, _window, cx| {
+                        let weak = weak.clone();
+                        cx.defer(move |cx| {
+                            let _ = weak.update(cx, |this, cx| {
+                                sync(this, cx);
+                                cx.notify();
+                            });
+                        });
+                    });
+                if let Some(m) = max_len {
+                    inp = inp.with_max_len(m);
+                }
+                inp
+            })
+        };
+
+        let weak_search_change = cx.weak_entity();
+        let weak_search_clear = cx.weak_entity();
+        let search = cx.new(|cx| {
+            TextInput::new(
+                "catalog-search-input",
+                "Buscar artículo por nombre, SKU, código o categoría...",
+                cx,
+            )
+            .with_debug_selector("catalog-search-input")
+            .with_style(TextInputStyle::Search {
+                embedded: false,
+                show_hid_badge: false,
+            })
+            .on_change(move |_text, _window, cx| {
+                let weak = weak_search_change.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.search_query = this.inputs.search.read(cx).value().to_string();
+                        cx.notify();
+                    });
+                });
+            })
+            .on_clear(move |_window, cx| {
+                let weak = weak_search_clear.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.search_query = this.inputs.search.read(cx).value().to_string();
+                        cx.notify();
+                    });
+                });
+            })
+        });
+
+        let phone_code_filter = InputFilter::Custom(Rc::new(|c| c.is_ascii_digit() || c == '+'));
+        let inputs = CatalogInputs {
+            search,
+            item_name: make_field(
+                "item-field-name",
+                "Nombre *",
+                "Ej. Guantes nitrilo",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.name = v.inputs.item_name.read(cx).value().to_string(),
+                cx,
+            ),
+            item_sku: make_field(
+                "item-field-sku",
+                "SKU",
+                "GUA-01",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.sku = v.inputs.item_sku.read(cx).value().to_string(),
+                cx,
+            ),
+            item_barcode: make_field(
+                "item-field-barcode",
+                "Código barras",
+                "84100000",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.barcode = v.inputs.item_barcode.read(cx).value().to_string(),
+                cx,
+            ),
+            item_category: make_field(
+                "item-field-category",
+                "Categoría *",
+                "General",
+                "General",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.category = v.inputs.item_category.read(cx).value().to_string(),
+                cx,
+            ),
+            item_min_stock: make_field(
+                "item-field-min",
+                "Stock mínimo",
+                "1",
+                "1",
+                InputFilter::Integer,
+                None,
+                |v, cx| {
+                    v.item_draft.min_stock = v.inputs.item_min_stock.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_par_level: make_field(
+                "item-field-par",
+                "Nivel par",
+                "5",
+                "5",
+                InputFilter::Integer,
+                None,
+                |v, cx| {
+                    v.item_draft.par_level = v.inputs.item_par_level.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_maintenance_date: make_field(
+                "item-field-maint-date",
+                "Próx. mantenimiento (AAAA-MM-DD)",
+                "2027-06-01",
+                "",
+                InputFilter::DateIso,
+                Some(10),
+                |v, cx| {
+                    v.item_draft.next_maintenance_date =
+                        v.inputs.item_maintenance_date.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_maintenance_notes: make_field(
+                "item-field-maint-notes",
+                "Notas mantenimiento",
+                "Calibración anual",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.item_draft.maintenance_notes =
+                        v.inputs.item_maintenance_notes.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            uom_code: make_field(
+                "uom-field-code",
+                "UOM Código",
+                "CAJA10",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.uom_code = v.inputs.uom_code.read(cx).value().to_string(),
+                cx,
+            ),
+            uom_label: make_field(
+                "uom-field-label",
+                "Etiqueta UOM",
+                "Caja x10",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| v.item_draft.uom_label = v.inputs.uom_label.read(cx).value().to_string(),
+                cx,
+            ),
+            uom_factor: make_field(
+                "uom-field-factor",
+                "Factor base",
+                "10",
+                "10",
+                InputFilter::Integer,
+                None,
+                |v, cx| v.item_draft.uom_factor = v.inputs.uom_factor.read(cx).value().to_string(),
+                cx,
+            ),
+            location_name: make_field(
+                "loc-field-name",
+                "Nombre ubicación *",
+                "Pasillo C",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.location_draft.name = v.inputs.location_name.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            location_code: make_field(
+                "loc-field-code",
+                "Código *",
+                "PAS-C",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.location_draft.code = v.inputs.location_code.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_name: make_field(
+                "sup-field-name",
+                "Proveedor *",
+                "Distribuidora Central",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.supplier_draft.name = v.inputs.supplier_name.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_phone_code: make_field(
+                "sup-field-phone-code",
+                "Prefijo país",
+                "+34",
+                "",
+                phone_code_filter,
+                None,
+                |v, cx| {
+                    v.supplier_draft.phone_code =
+                        v.inputs.supplier_phone_code.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_phone: make_field(
+                "sup-field-phone",
+                "Teléfono WhatsApp",
+                "600112233",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.supplier_draft.phone = v.inputs.supplier_phone.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_email: make_field(
+                "sup-field-email",
+                "Correo electrónico",
+                "pedidos@distribuidora.com",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.supplier_draft.email = v.inputs.supplier_email.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_lead_time: make_field(
+                "sup-field-lead",
+                "Plazo entrega (días)",
+                "3",
+                "",
+                InputFilter::Integer,
+                None,
+                |v, cx| {
+                    v.supplier_draft.avg_lead_time_days =
+                        v.inputs.supplier_lead_time.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            supplier_notes: make_field(
+                "sup-field-notes",
+                "Notas y condiciones comerciales",
+                "Ej. Pedido mínimo 150 €, reparto martes y jueves...",
+                "",
+                InputFilter::Any,
+                None,
+                |v, cx| {
+                    v.supplier_draft.notes = v.inputs.supplier_notes.read(cx).value().to_string()
+                },
+                cx,
+            ),
+        };
+
         Self {
             focus_handle: cx.focus_handle(),
+            inputs,
+            pending_focus: false,
             data,
             active_tab: CatalogTab::Items,
             active_modal: None,
+            host_renders_modals: false,
             search_query: String::new(),
             focus_field: CatalogFocusField::None,
             item_draft: ItemDraft::default(),
@@ -334,12 +654,44 @@ impl CatalogView {
             supplier_draft: SupplierDraft::default(),
             pending_submit: None,
             feedback: None,
+            on_toast: None,
             on_save_item: None,
             on_save_location: None,
             on_save_supplier: None,
             on_pick_photo: None,
             on_open_item: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
+    }
+
+    /// Renders the currently open modal wrapped in a full-viewport overlay container for host-level mounting.
+    pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = active_palette(cx);
+        let modal_el = match self.active_modal {
+            Some(CatalogModal::Item) => self.render_item_modal(p, cx).into_any_element(),
+            Some(CatalogModal::Location) => self.render_location_modal(p, cx).into_any_element(),
+            Some(CatalogModal::Supplier) => self.render_supplier_modal(p, cx).into_any_element(),
+            None => return None,
+        };
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(modal_el)
+                .into_any_element(),
+        )
     }
 
     #[must_use]
@@ -380,16 +732,32 @@ impl CatalogView {
     pub fn set_active_tab(&mut self, tab: CatalogTab, cx: &mut Context<Self>) {
         if self.active_tab != tab {
             self.search_query.clear();
+            self.inputs
+                .search
+                .update(cx, |i, cx| i.set_value("", None, cx));
         }
         self.active_tab = tab;
+        let search_placeholder = match tab {
+            CatalogTab::Items => "Buscar artículo por nombre, SKU, código o categoría...",
+            CatalogTab::Locations => "Buscar ubicación por nombre o código...",
+            CatalogTab::Suppliers => "Buscar proveedor por nombre, teléfono, correo o notas...",
+        };
+        self.inputs
+            .search
+            .update(cx, |i, cx| i.set_placeholder(search_placeholder, cx));
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
 
     pub fn set_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
-        self.search_query = query.into();
+        let q = query.into();
+        self.search_query = q.clone();
+        self.inputs
+            .search
+            .update(cx, |i, cx| i.set_value(q, None, cx));
         cx.notify();
     }
 
@@ -406,8 +774,10 @@ impl CatalogView {
     pub fn open_new_item_modal(&mut self, cx: &mut Context<Self>) {
         self.active_tab = CatalogTab::Items;
         self.item_draft = ItemDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = Some(CatalogModal::Item);
         self.focus_field = CatalogFocusField::ItemName;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -415,8 +785,10 @@ impl CatalogView {
     pub fn open_new_location_modal(&mut self, cx: &mut Context<Self>) {
         self.active_tab = CatalogTab::Locations;
         self.location_draft = LocationDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = Some(CatalogModal::Location);
         self.focus_field = CatalogFocusField::LocationName;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -424,8 +796,10 @@ impl CatalogView {
     pub fn open_new_supplier_modal(&mut self, cx: &mut Context<Self>) {
         self.active_tab = CatalogTab::Suppliers;
         self.supplier_draft = SupplierDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = Some(CatalogModal::Supplier);
         self.focus_field = CatalogFocusField::SupplierName;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -437,8 +811,10 @@ impl CatalogView {
             Some(CatalogModal::Supplier) => self.supplier_draft = SupplierDraft::default(),
             None => {}
         }
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
         self.feedback = None;
         cx.notify();
     }
@@ -471,9 +847,10 @@ impl CatalogView {
                     self.focus_field = CatalogFocusField::SupplierName;
                 }
             }
+            self.sync_inputs_from_drafts(cx);
+            self.pending_focus = true;
         }
-        self.feedback = Some(error);
-        cx.notify();
+        self.set_feedback(Some(error), cx);
     }
 
     #[must_use]
@@ -488,6 +865,7 @@ impl CatalogView {
 
     pub fn set_focus_field(&mut self, field: CatalogFocusField, cx: &mut Context<Self>) {
         self.focus_field = field;
+        self.pending_focus = true;
         cx.notify();
     }
 
@@ -506,6 +884,12 @@ impl CatalogView {
         if kind != ItemKind::ReusableAsset {
             self.item_draft.maintenance_notes.clear();
             self.item_draft.next_maintenance_date.clear();
+            self.inputs
+                .item_maintenance_notes
+                .update(cx, |i, cx| i.set_value("", None, cx));
+            self.inputs
+                .item_maintenance_date
+                .update(cx, |i, cx| i.set_value("", None, cx));
         }
         cx.notify();
     }
@@ -559,8 +943,10 @@ impl CatalogView {
 
     pub fn trigger_pick_photo(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback = Some("Sin permiso 'inventory_manage' para adjuntar fotografía.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para adjuntar fotografía.".into()),
+                cx,
+            );
             return false;
         }
         if let Some(handler) = self.on_pick_photo.clone() {
@@ -571,7 +957,18 @@ impl CatalogView {
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if self.active_modal.is_none()
+            && let Some(msg) = normalized
+        {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -622,6 +1019,8 @@ impl CatalogView {
             };
             self.active_modal = Some(CatalogModal::Item);
             self.focus_field = CatalogFocusField::ItemName;
+            self.pending_focus = true;
+            self.sync_inputs_from_drafts(cx);
             self.feedback = None;
             cx.notify();
         }
@@ -641,6 +1040,8 @@ impl CatalogView {
             };
             self.active_modal = Some(CatalogModal::Location);
             self.focus_field = CatalogFocusField::LocationName;
+            self.pending_focus = true;
+            self.sync_inputs_from_drafts(cx);
             self.feedback = None;
             cx.notify();
         }
@@ -664,27 +1065,36 @@ impl CatalogView {
             };
             self.active_modal = Some(CatalogModal::Supplier);
             self.focus_field = CatalogFocusField::SupplierName;
+            self.pending_focus = true;
+            self.sync_inputs_from_drafts(cx);
             self.feedback = None;
             cx.notify();
         }
     }
 
     pub fn add_draft_uom(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_inputs_to_drafts(cx);
         let code = self.item_draft.uom_code.trim().to_string();
         let label = self.item_draft.uom_label.trim().to_string();
         if code.is_empty() || label.is_empty() {
-            self.feedback = Some("Código y etiqueta de presentación UOM son obligatorios.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Código y etiqueta de presentación UOM son obligatorios.".into()),
+                cx,
+            );
             return false;
         }
         let Ok(factor) = self.item_draft.uom_factor.trim().parse::<u32>() else {
-            self.feedback = Some("El factor a unidad base debe ser un entero positivo.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El factor a unidad base debe ser un entero positivo.".into()),
+                cx,
+            );
             return false;
         };
         if factor == 0 {
-            self.feedback = Some("El factor a unidad base debe ser mayor que 0.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El factor a unidad base debe ser mayor que 0.".into()),
+                cx,
+            );
             return false;
         }
         if self
@@ -693,8 +1103,7 @@ impl CatalogView {
             .iter()
             .any(|u| u.uom_code.eq_ignore_ascii_case(&code))
         {
-            self.feedback = Some(format!("Ya existe una UOM con código '{code}'.").into());
-            cx.notify();
+            self.set_feedback(Some(format!("Ya existe una UOM con código '{code}'.").into()), cx);
             return false;
         }
 
@@ -708,6 +1117,12 @@ impl CatalogView {
         });
         self.item_draft.uom_code.clear();
         self.item_draft.uom_label.clear();
+        self.inputs
+            .uom_code
+            .update(cx, |i, cx| i.set_value("", None, cx));
+        self.inputs
+            .uom_label
+            .update(cx, |i, cx| i.set_value("", None, cx));
         self.feedback = None;
         cx.notify();
         true
@@ -722,31 +1137,41 @@ impl CatalogView {
 
     pub fn submit_item(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback =
-                Some("Sin permiso 'inventory_manage' para crear o editar artículos.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para crear o editar artículos.".into()),
+                cx,
+            );
             return false;
         }
+        self.flush_inputs_to_drafts(cx);
         let name = self.item_draft.name.trim().to_string();
         let category = self.item_draft.category.trim().to_string();
         if name.is_empty() || category.is_empty() {
-            self.feedback = Some("Nombre y categoría del artículo son obligatorios.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Nombre y categoría del artículo son obligatorios.".into()),
+                cx,
+            );
             return false;
         }
         let Ok(min_stock) = self.item_draft.min_stock.trim().parse::<u32>() else {
-            self.feedback = Some("El stock mínimo debe ser un entero >= 0.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El stock mínimo debe ser un entero >= 0.".into()),
+                cx,
+            );
             return false;
         };
         let Ok(par_level) = self.item_draft.par_level.trim().parse::<u32>() else {
-            self.feedback = Some("El nivel par debe ser un entero >= mínimo.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El nivel par debe ser un entero >= mínimo.".into()),
+                cx,
+            );
             return false;
         };
         if par_level < min_stock {
-            self.feedback = Some("El nivel par debe ser mayor o igual al stock mínimo.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El nivel par debe ser mayor o igual al stock mínimo.".into()),
+                cx,
+            );
             return false;
         }
 
@@ -777,8 +1202,10 @@ impl CatalogView {
         self.pending_submit = Some(PendingCatalogSubmit::Item(Box::new(self.item_draft.clone())));
         self.feedback = None;
         self.item_draft = ItemDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_save_item.clone() {
@@ -789,15 +1216,20 @@ impl CatalogView {
 
     pub fn submit_location(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback = Some("Sin permiso 'inventory_manage' para editar ubicaciones.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para editar ubicaciones.".into()),
+                cx,
+            );
             return false;
         }
+        self.flush_inputs_to_drafts(cx);
         let name = self.location_draft.name.trim().to_string();
         let code = self.location_draft.code.trim().to_string();
         if name.is_empty() || code.is_empty() {
-            self.feedback = Some("Nombre y código de ubicación son obligatorios.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Nombre y código de ubicación son obligatorios.".into()),
+                cx,
+            );
             return false;
         }
         let req = CatalogSaveLocationRequest {
@@ -811,8 +1243,10 @@ impl CatalogView {
         self.pending_submit = Some(PendingCatalogSubmit::Location(self.location_draft.clone()));
         self.feedback = None;
         self.location_draft = LocationDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_save_location.clone() {
@@ -823,27 +1257,30 @@ impl CatalogView {
 
     pub fn submit_supplier(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback = Some("Sin permiso 'inventory_manage' para editar proveedores.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para editar proveedores.".into()),
+                cx,
+            );
             return false;
         }
+        self.flush_inputs_to_drafts(cx);
         let name = self.supplier_draft.name.trim().to_string();
         if name.is_empty() {
-            self.feedback = Some("El nombre del proveedor es obligatorio.".into());
-            cx.notify();
+            self.set_feedback(Some("El nombre del proveedor es obligatorio.".into()), cx);
             return false;
         }
         let lead_time = if self.supplier_draft.avg_lead_time_days.trim().is_empty() {
             None
         } else {
             let Ok(days) = self.supplier_draft.avg_lead_time_days.trim().parse::<i32>() else {
-                self.feedback = Some("El plazo de entrega debe ser un entero >= 0.".into());
-                cx.notify();
+                self.set_feedback(
+                    Some("El plazo de entrega debe ser un entero >= 0.".into()),
+                    cx,
+                );
                 return false;
             };
             if days < 0 {
-                self.feedback = Some("El plazo de entrega debe ser >= 0 días.".into());
-                cx.notify();
+                self.set_feedback(Some("El plazo de entrega debe ser >= 0 días.".into()), cx);
                 return false;
             }
             Some(days)
@@ -861,8 +1298,10 @@ impl CatalogView {
         self.pending_submit = Some(PendingCatalogSubmit::Supplier(self.supplier_draft.clone()));
         self.feedback = None;
         self.supplier_draft = SupplierDraft::default();
+        self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
         cx.notify();
 
         if let Some(handler) = self.on_save_supplier.clone() {
@@ -871,34 +1310,181 @@ impl CatalogView {
         true
     }
 
-    fn active_field_mut(&mut self) -> Option<&mut String> {
-        match self.focus_field {
-            CatalogFocusField::None => None,
-            CatalogFocusField::Search => Some(&mut self.search_query),
-            CatalogFocusField::ItemName => Some(&mut self.item_draft.name),
-            CatalogFocusField::ItemSku => Some(&mut self.item_draft.sku),
-            CatalogFocusField::ItemBarcode => Some(&mut self.item_draft.barcode),
-            CatalogFocusField::ItemCategory => Some(&mut self.item_draft.category),
-            CatalogFocusField::ItemMinStock => Some(&mut self.item_draft.min_stock),
-            CatalogFocusField::ItemParLevel => Some(&mut self.item_draft.par_level),
+    fn sync_inputs_from_drafts(&self, cx: &mut Context<Self>) {
+        let s = &self.search_query;
+        self.inputs
+            .search
+            .update(cx, |i, cx| i.set_value(s.clone(), None, cx));
+        self.inputs
+            .item_name
+            .update(cx, |i, cx| i.set_value(self.item_draft.name.clone(), None, cx));
+        self.inputs
+            .item_sku
+            .update(cx, |i, cx| i.set_value(self.item_draft.sku.clone(), None, cx));
+        self.inputs
+            .item_barcode
+            .update(cx, |i, cx| i.set_value(self.item_draft.barcode.clone(), None, cx));
+        self.inputs
+            .item_category
+            .update(cx, |i, cx| i.set_value(self.item_draft.category.clone(), None, cx));
+        self.inputs
+            .item_min_stock
+            .update(cx, |i, cx| i.set_value(self.item_draft.min_stock.clone(), None, cx));
+        self.inputs
+            .item_par_level
+            .update(cx, |i, cx| i.set_value(self.item_draft.par_level.clone(), None, cx));
+        self.inputs.item_maintenance_date.update(cx, |i, cx| {
+            i.set_value(self.item_draft.next_maintenance_date.clone(), None, cx)
+        });
+        self.inputs.item_maintenance_notes.update(cx, |i, cx| {
+            i.set_value(self.item_draft.maintenance_notes.clone(), None, cx)
+        });
+        self.inputs
+            .uom_code
+            .update(cx, |i, cx| i.set_value(self.item_draft.uom_code.clone(), None, cx));
+        self.inputs
+            .uom_label
+            .update(cx, |i, cx| i.set_value(self.item_draft.uom_label.clone(), None, cx));
+        self.inputs
+            .uom_factor
+            .update(cx, |i, cx| i.set_value(self.item_draft.uom_factor.clone(), None, cx));
+        self.inputs.location_name.update(cx, |i, cx| {
+            i.set_value(self.location_draft.name.clone(), None, cx)
+        });
+        self.inputs.location_code.update(cx, |i, cx| {
+            i.set_value(self.location_draft.code.clone(), None, cx)
+        });
+        self.inputs.supplier_name.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.name.clone(), None, cx)
+        });
+        self.inputs.supplier_phone_code.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.phone_code.clone(), None, cx)
+        });
+        self.inputs.supplier_phone.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.phone.clone(), None, cx)
+        });
+        self.inputs.supplier_email.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.email.clone(), None, cx)
+        });
+        self.inputs.supplier_lead_time.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.avg_lead_time_days.clone(), None, cx)
+        });
+        self.inputs.supplier_notes.update(cx, |i, cx| {
+            i.set_value(self.supplier_draft.notes.clone(), None, cx)
+        });
+    }
+
+    fn flush_inputs_to_drafts(&mut self, cx: &App) {
+        self.search_query = self.inputs.search.read(cx).value().to_string();
+        self.item_draft.name = self.inputs.item_name.read(cx).value().to_string();
+        self.item_draft.sku = self.inputs.item_sku.read(cx).value().to_string();
+        self.item_draft.barcode = self.inputs.item_barcode.read(cx).value().to_string();
+        self.item_draft.category = self.inputs.item_category.read(cx).value().to_string();
+        self.item_draft.min_stock = self.inputs.item_min_stock.read(cx).value().to_string();
+        self.item_draft.par_level = self.inputs.item_par_level.read(cx).value().to_string();
+        self.item_draft.next_maintenance_date =
+            self.inputs.item_maintenance_date.read(cx).value().to_string();
+        self.item_draft.maintenance_notes = self
+            .inputs
+            .item_maintenance_notes
+            .read(cx)
+            .value()
+            .to_string();
+        self.item_draft.uom_code = self.inputs.uom_code.read(cx).value().to_string();
+        self.item_draft.uom_label = self.inputs.uom_label.read(cx).value().to_string();
+        self.item_draft.uom_factor = self.inputs.uom_factor.read(cx).value().to_string();
+        self.location_draft.name = self.inputs.location_name.read(cx).value().to_string();
+        self.location_draft.code = self.inputs.location_code.read(cx).value().to_string();
+        self.supplier_draft.name = self.inputs.supplier_name.read(cx).value().to_string();
+        self.supplier_draft.phone_code =
+            self.inputs.supplier_phone_code.read(cx).value().to_string();
+        self.supplier_draft.phone = self.inputs.supplier_phone.read(cx).value().to_string();
+        self.supplier_draft.email = self.inputs.supplier_email.read(cx).value().to_string();
+        self.supplier_draft.avg_lead_time_days =
+            self.inputs.supplier_lead_time.read(cx).value().to_string();
+        self.supplier_draft.notes = self.inputs.supplier_notes.read(cx).value().to_string();
+    }
+
+    fn focus_handle_for_field(&self, field: CatalogFocusField, cx: &App) -> FocusHandle {
+        match field {
+            CatalogFocusField::None => self.focus_handle.clone(),
+            CatalogFocusField::Search => self.inputs.search.focus_handle(cx),
+            CatalogFocusField::ItemName => self.inputs.item_name.focus_handle(cx),
+            CatalogFocusField::ItemSku => self.inputs.item_sku.focus_handle(cx),
+            CatalogFocusField::ItemBarcode => self.inputs.item_barcode.focus_handle(cx),
+            CatalogFocusField::ItemCategory => self.inputs.item_category.focus_handle(cx),
+            CatalogFocusField::ItemMinStock => self.inputs.item_min_stock.focus_handle(cx),
+            CatalogFocusField::ItemParLevel => self.inputs.item_par_level.focus_handle(cx),
             CatalogFocusField::ItemMaintenanceDate => {
-                Some(&mut self.item_draft.next_maintenance_date)
+                self.inputs.item_maintenance_date.focus_handle(cx)
             }
-            CatalogFocusField::ItemMaintenanceNotes => Some(&mut self.item_draft.maintenance_notes),
-            CatalogFocusField::UomCode => Some(&mut self.item_draft.uom_code),
-            CatalogFocusField::UomLabel => Some(&mut self.item_draft.uom_label),
-            CatalogFocusField::UomFactor => Some(&mut self.item_draft.uom_factor),
-            CatalogFocusField::LocationName => Some(&mut self.location_draft.name),
-            CatalogFocusField::LocationCode => Some(&mut self.location_draft.code),
-            CatalogFocusField::SupplierName => Some(&mut self.supplier_draft.name),
-            CatalogFocusField::SupplierPhoneCode => Some(&mut self.supplier_draft.phone_code),
-            CatalogFocusField::SupplierPhone => Some(&mut self.supplier_draft.phone),
-            CatalogFocusField::SupplierEmail => Some(&mut self.supplier_draft.email),
-            CatalogFocusField::SupplierLeadTime => {
-                Some(&mut self.supplier_draft.avg_lead_time_days)
+            CatalogFocusField::ItemMaintenanceNotes => {
+                self.inputs.item_maintenance_notes.focus_handle(cx)
             }
-            CatalogFocusField::SupplierNotes => Some(&mut self.supplier_draft.notes),
+            CatalogFocusField::UomCode => self.inputs.uom_code.focus_handle(cx),
+            CatalogFocusField::UomLabel => self.inputs.uom_label.focus_handle(cx),
+            CatalogFocusField::UomFactor => self.inputs.uom_factor.focus_handle(cx),
+            CatalogFocusField::LocationName => self.inputs.location_name.focus_handle(cx),
+            CatalogFocusField::LocationCode => self.inputs.location_code.focus_handle(cx),
+            CatalogFocusField::SupplierName => self.inputs.supplier_name.focus_handle(cx),
+            CatalogFocusField::SupplierPhoneCode => {
+                self.inputs.supplier_phone_code.focus_handle(cx)
+            }
+            CatalogFocusField::SupplierPhone => self.inputs.supplier_phone.focus_handle(cx),
+            CatalogFocusField::SupplierEmail => self.inputs.supplier_email.focus_handle(cx),
+            CatalogFocusField::SupplierLeadTime => self.inputs.supplier_lead_time.focus_handle(cx),
+            CatalogFocusField::SupplierNotes => self.inputs.supplier_notes.focus_handle(cx),
         }
+    }
+
+    fn focused_field_from_window(&self, window: &Window, cx: &App) -> CatalogFocusField {
+        let pairs = [
+            (CatalogFocusField::Search, &self.inputs.search),
+            (CatalogFocusField::ItemName, &self.inputs.item_name),
+            (CatalogFocusField::ItemSku, &self.inputs.item_sku),
+            (CatalogFocusField::ItemBarcode, &self.inputs.item_barcode),
+            (CatalogFocusField::ItemCategory, &self.inputs.item_category),
+            (CatalogFocusField::ItemMinStock, &self.inputs.item_min_stock),
+            (CatalogFocusField::ItemParLevel, &self.inputs.item_par_level),
+            (
+                CatalogFocusField::ItemMaintenanceDate,
+                &self.inputs.item_maintenance_date,
+            ),
+            (
+                CatalogFocusField::ItemMaintenanceNotes,
+                &self.inputs.item_maintenance_notes,
+            ),
+            (CatalogFocusField::UomCode, &self.inputs.uom_code),
+            (CatalogFocusField::UomLabel, &self.inputs.uom_label),
+            (CatalogFocusField::UomFactor, &self.inputs.uom_factor),
+            (CatalogFocusField::LocationName, &self.inputs.location_name),
+            (CatalogFocusField::LocationCode, &self.inputs.location_code),
+            (CatalogFocusField::SupplierName, &self.inputs.supplier_name),
+            (
+                CatalogFocusField::SupplierPhoneCode,
+                &self.inputs.supplier_phone_code,
+            ),
+            (
+                CatalogFocusField::SupplierPhone,
+                &self.inputs.supplier_phone,
+            ),
+            (
+                CatalogFocusField::SupplierEmail,
+                &self.inputs.supplier_email,
+            ),
+            (
+                CatalogFocusField::SupplierLeadTime,
+                &self.inputs.supplier_lead_time,
+            ),
+            (
+                CatalogFocusField::SupplierNotes,
+                &self.inputs.supplier_notes,
+            ),
+        ];
+        pairs
+            .into_iter()
+            .find_map(|(field, ent)| ent.read(cx).is_focused(window).then_some(field))
+            .unwrap_or(self.focus_field)
     }
 
     fn handle_key_down(
@@ -910,16 +1496,22 @@ impl CatalogView {
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.active_modal.is_some() {
                 self.close_modal(cx);
-                return;
-            }
-            if self.focus_field == CatalogFocusField::Search {
+            } else if self.inputs.search.read(cx).is_focused(window)
+                || self.focus_field == CatalogFocusField::Search
+            {
                 self.search_query.clear();
+                self.inputs
+                    .search
+                    .update(cx, |i, cx| i.set_value("", Some(window), cx));
                 self.focus_field = CatalogFocusField::None;
+                self.pending_focus = true;
                 cx.notify();
-                return;
+            } else {
+                self.focus_field = CatalogFocusField::None;
+                self.pending_focus = true;
+                cx.notify();
             }
-            self.focus_field = CatalogFocusField::None;
-            cx.notify();
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.key.eq_ignore_ascii_case("tab")
@@ -960,7 +1552,8 @@ impl CatalogView {
                     CatalogFocusField::SupplierNotes,
                 ],
             };
-            let pos = fields.iter().position(|f| *f == self.focus_field);
+            let current = self.focused_field_from_window(window, cx);
+            let pos = fields.iter().position(|f| *f == current);
             self.focus_field = match pos {
                 Some(i) => {
                     let next = if rev {
@@ -972,28 +1565,20 @@ impl CatalogView {
                 }
                 None => fields[0],
             };
+            let fh = self.focus_handle_for_field(self.focus_field, cx);
+            window.focus(&fh, cx);
+            cx.stop_propagation();
             cx.notify();
             return;
         }
-        if self.focus_field == CatalogFocusField::None {
-            return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if let Some(buf) = self.active_field_mut()
-                && buf.pop().is_some()
-            {
-                cx.notify();
-            }
-            return;
-        }
-        if event.keystroke.key.eq_ignore_ascii_case("enter") {
-            if self.focus_field == CatalogFocusField::Search {
-                return;
-            }
-            match self.active_tab {
-                CatalogTab::Items => {
+        if event.keystroke.key.eq_ignore_ascii_case("enter")
+            && let Some(modal) = self.active_modal
+        {
+            let current = self.focused_field_from_window(window, cx);
+            match modal {
+                CatalogModal::Item => {
                     if matches!(
-                        self.focus_field,
+                        current,
                         CatalogFocusField::UomCode
                             | CatalogFocusField::UomLabel
                             | CatalogFocusField::UomFactor
@@ -1003,79 +1588,15 @@ impl CatalogView {
                         self.submit_item(window, cx);
                     }
                 }
-                CatalogTab::Locations => {
+                CatalogModal::Location => {
                     self.submit_location(window, cx);
                 }
-                CatalogTab::Suppliers => {
+                CatalogModal::Supplier => {
                     self.submit_supplier(window, cx);
                 }
             }
-            return;
+            cx.stop_propagation();
         }
-        let field = self.focus_field;
-        let char_allowed = |c: char| -> bool {
-            match field {
-                CatalogFocusField::ItemMinStock
-                | CatalogFocusField::ItemParLevel
-                | CatalogFocusField::UomFactor
-                | CatalogFocusField::SupplierLeadTime => c.is_ascii_digit(),
-                CatalogFocusField::SupplierPhoneCode => c.is_ascii_digit() || c == '+',
-                CatalogFocusField::ItemMaintenanceDate => c.is_ascii_digit() || c == '-',
-                _ => true,
-            }
-        };
-        if is_paste_shortcut(event) {
-            if let Some(pasted) = read_clipboard_sanitized(cx, char_allowed)
-                && let Some(buf) = self.active_field_mut()
-            {
-                buf.push_str(&pasted);
-                cx.notify();
-            }
-            return;
-        }
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| !c.is_control() && char_allowed(c))
-            && let Some(buf) = self.active_field_mut()
-        {
-            buf.push_str(text);
-            cx.notify();
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_field_box(
-        &self,
-        p: WarehousePalette,
-        id: &'static str,
-        label: &'static str,
-        value: &str,
-        placeholder: &'static str,
-        target: CatalogFocusField,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let active = self.focus_field == target;
-        render_text_field(
-            p,
-            id,
-            Some(id.to_string()),
-            label,
-            value,
-            placeholder,
-            active,
-            None,
-            cx.listener(move |this, _, window, cx| {
-                this.set_focus_field(target, cx);
-                this.focus_handle.focus(window, cx);
-            }),
-        )
     }
 
     fn render_summary_kpis(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1147,22 +1668,10 @@ impl CatalogView {
         can_manage: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (placeholder, cta_id, cta_label) = match self.active_tab {
-            CatalogTab::Items => (
-                "Buscar artículo por nombre, SKU, código o categoría...",
-                "btn-new-item",
-                "Nuevo artículo",
-            ),
-            CatalogTab::Locations => (
-                "Buscar ubicación por nombre o código...",
-                "btn-new-location",
-                "Nueva ubicación",
-            ),
-            CatalogTab::Suppliers => (
-                "Buscar proveedor por nombre, teléfono, correo o notas...",
-                "btn-new-supplier",
-                "Nuevo proveedor",
-            ),
+        let (cta_id, cta_label) = match self.active_tab {
+            CatalogTab::Items => ("btn-new-item", "Nuevo artículo"),
+            CatalogTab::Locations => ("btn-new-location", "Nueva ubicación"),
+            CatalogTab::Suppliers => ("btn-new-supplier", "Nuevo proveedor"),
         };
 
         div()
@@ -1171,20 +1680,7 @@ impl CatalogView {
             .flex_wrap()
             .items_center()
             .gap_3()
-            .child(div().flex_1().min_w(px(260.0)).child(render_search_bar_plain(
-                p,
-                "catalog-search-input",
-                &self.search_query,
-                placeholder,
-                self.focus_field == CatalogFocusField::Search,
-                cx.listener(|this, _, window, cx| {
-                    this.set_focus_field(CatalogFocusField::Search, cx);
-                    this.focus_handle.focus(window, cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.set_search_query("", cx);
-                }),
-            )))
+            .child(div().flex_1().min_w(px(260.0)).child(self.inputs.search.clone()))
             .when(can_manage, |row| {
                 row.child(render_button(
                     p,
@@ -1237,7 +1733,7 @@ impl CatalogView {
 
         let item_cols = [
             TableColumn::flex("ARTÍCULO", 180.0, TableAlign::Left),
-            TableColumn::fixed("SKU", 116.0, TableAlign::Left),
+            TableColumn::fixed("SKU", 148.0, TableAlign::Left),
             TableColumn::fixed("CATEGORÍA", 116.0, TableAlign::Left),
             TableColumn::fixed("TIPO", 124.0, TableAlign::Left),
             TableColumn::fixed("MÍN / PAR", 88.0, TableAlign::Right),
@@ -1339,13 +1835,24 @@ impl CatalogView {
                         // Col 2: SKU
                         .child(
                             div()
-                                .w(px(116.0))
+                                .w(px(148.0))
                                 .flex_shrink_0()
                                 .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .child(match item.sku.as_deref() {
-                                    Some(sku) => render_tech_tag(p, sku.to_string()).into_any_element(),
+                                .child(match item.sku.as_deref().filter(|s| !s.trim().is_empty()) {
+                                    Some(sku) => render_copyable_text(
+                                        p,
+                                        ElementId::Name(format!("cat-sku-{item_id}").into()),
+                                        sku.to_string(),
+                                        cx.listener(|this, val: &str, _, cx| {
+                                            this.set_feedback(
+                                                Some(format!("SKU copiado: {val}").into()),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .into_any_element(),
                                     None => div()
                                         .font_family(FONT_UI)
                                         .text_size(px(TYPE_CAPTION))
@@ -1463,7 +1970,7 @@ impl CatalogView {
 
         let loc_cols = [
             TableColumn::flex("UBICACIÓN", 200.0, TableAlign::Left),
-            TableColumn::fixed("CÓDIGO", 116.0, TableAlign::Left),
+            TableColumn::fixed("CÓDIGO", 148.0, TableAlign::Left),
             TableColumn::fixed("TIPO", 116.0, TableAlign::Left),
             TableColumn::fixed("ROL", 116.0, TableAlign::Left),
             TableColumn::fixed("VERSIÓN", 76.0, TableAlign::Right),
@@ -1536,11 +2043,22 @@ impl CatalogView {
                         )
                         .child(
                             div()
-                                .w(px(116.0))
+                                .w(px(148.0))
                                 .flex_shrink_0()
+                                .overflow_hidden()
                                 .flex()
                                 .items_center()
-                                .child(render_tech_tag(p, loc.code.clone())),
+                                .child(render_copyable_text(
+                                    p,
+                                    ElementId::Name(format!("cat-loc-code-{loc_id}").into()),
+                                    loc.code.clone(),
+                                    cx.listener(|this, val: &str, _, cx| {
+                                        this.set_feedback(
+                                            Some(format!("Código copiado: {val}").into()),
+                                            cx,
+                                        );
+                                    }),
+                                )),
                         )
                         .child(
                             div()
@@ -1955,60 +2473,17 @@ impl CatalogView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(220.0)).child(self.render_field_box(
-                        p,
-                        "item-field-name",
-                        "Nombre *",
-                        &self.item_draft.name,
-                        "Ej. Guantes nitrilo",
-                        CatalogFocusField::ItemName,
-                        cx,
-                    )))
-                    .child(div().w(px(160.0)).child(self.render_field_box(
-                        p,
-                        "item-field-sku",
-                        "SKU",
-                        &self.item_draft.sku,
-                        "GUA-01",
-                        CatalogFocusField::ItemSku,
-                        cx,
-                    )))
-                    .child(div().w(px(170.0)).child(self.render_field_box(
-                        p,
-                        "item-field-barcode",
-                        "Código barras",
-                        &self.item_draft.barcode,
-                        "84100000",
-                        CatalogFocusField::ItemBarcode,
-                        cx,
-                    )))
-                    .child(div().flex_1().min_w(px(180.0)).child(self.render_field_box(
-                        p,
-                        "item-field-category",
-                        "Categoría *",
-                        &self.item_draft.category,
-                        "General",
-                        CatalogFocusField::ItemCategory,
-                        cx,
-                    )))
-                    .child(div().w(px(140.0)).child(self.render_field_box(
-                        p,
-                        "item-field-min",
-                        "Stock mínimo",
-                        &self.item_draft.min_stock,
-                        "1",
-                        CatalogFocusField::ItemMinStock,
-                        cx,
-                    )))
-                    .child(div().w(px(140.0)).child(self.render_field_box(
-                        p,
-                        "item-field-par",
-                        "Nivel par",
-                        &self.item_draft.par_level,
-                        "5",
-                        CatalogFocusField::ItemParLevel,
-                        cx,
-                    ))),
+                    .child(div().flex_1().min_w(px(220.0)).child(self.inputs.item_name.clone()))
+                    .child(div().w(px(160.0)).child(self.inputs.item_sku.clone()))
+                    .child(div().w(px(170.0)).child(self.inputs.item_barcode.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .child(self.inputs.item_category.clone()),
+                    )
+                    .child(div().w(px(140.0)).child(self.inputs.item_min_stock.clone()))
+                    .child(div().w(px(140.0)).child(self.inputs.item_par_level.clone())),
             )
             .child(field_group_label(p, "Unidad base de conteo"))
             .child(unit_row)
@@ -2052,26 +2527,17 @@ impl CatalogView {
                                 .flex()
                                 .flex_wrap()
                                 .gap_2()
-                                .child(div().w(px(220.0)).child(self.render_field_box(
-                                    p,
-                                    "item-field-maint-date",
-                                    "Próx. mantenimiento (AAAA-MM-DD)",
-                                    &self.item_draft.next_maintenance_date,
-                                    "2027-06-01",
-                                    CatalogFocusField::ItemMaintenanceDate,
-                                    cx,
-                                )))
-                                .child(div().flex_1().min_w(px(220.0)).child(
-                                    self.render_field_box(
-                                        p,
-                                        "item-field-maint-notes",
-                                        "Notas mantenimiento",
-                                        &self.item_draft.maintenance_notes,
-                                        "Calibración anual",
-                                        CatalogFocusField::ItemMaintenanceNotes,
-                                        cx,
-                                    ),
-                                )),
+                                .child(
+                                    div()
+                                        .w(px(220.0))
+                                        .child(self.inputs.item_maintenance_date.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(220.0))
+                                        .child(self.inputs.item_maintenance_notes.clone()),
+                                ),
                         ),
                 )
             })
@@ -2082,33 +2548,9 @@ impl CatalogView {
                     .flex_wrap()
                     .items_end()
                     .gap_2()
-                    .child(div().w(px(150.0)).child(self.render_field_box(
-                        p,
-                        "uom-field-code",
-                        "UOM Código",
-                        &self.item_draft.uom_code,
-                        "CAJA10",
-                        CatalogFocusField::UomCode,
-                        cx,
-                    )))
-                    .child(div().flex_1().min_w(px(160.0)).child(self.render_field_box(
-                        p,
-                        "uom-field-label",
-                        "Etiqueta UOM",
-                        &self.item_draft.uom_label,
-                        "Caja x10",
-                        CatalogFocusField::UomLabel,
-                        cx,
-                    )))
-                    .child(div().w(px(140.0)).child(self.render_field_box(
-                        p,
-                        "uom-field-factor",
-                        "Factor base",
-                        &self.item_draft.uom_factor,
-                        "10",
-                        CatalogFocusField::UomFactor,
-                        cx,
-                    )))
+                    .child(div().w(px(150.0)).child(self.inputs.uom_code.clone()))
+                    .child(div().flex_1().min_w(px(160.0)).child(self.inputs.uom_label.clone()))
+                    .child(div().w(px(140.0)).child(self.inputs.uom_factor.clone()))
                     .child(render_button(
                         p,
                         "btn-add-uom",
@@ -2235,6 +2677,8 @@ impl CatalogView {
             LocationType::Zone,
             LocationType::Aisle,
             LocationType::Rack,
+            LocationType::Level,
+            LocationType::Position,
             LocationType::Bin,
         ] {
             type_row = type_row.child(render_filter_chip(
@@ -2281,24 +2725,13 @@ impl CatalogView {
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(200.0)).child(self.render_field_box(
-                        p,
-                        "loc-field-name",
-                        "Nombre ubicación *",
-                        &self.location_draft.name,
-                        "Pasillo C",
-                        CatalogFocusField::LocationName,
-                        cx,
-                    )))
-                    .child(div().w(px(170.0)).child(self.render_field_box(
-                        p,
-                        "loc-field-code",
-                        "Código *",
-                        &self.location_draft.code,
-                        "PAS-C",
-                        CatalogFocusField::LocationCode,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .child(self.inputs.location_name.clone()),
+                    )
+                    .child(div().w(px(170.0)).child(self.inputs.location_code.clone())),
             )
             .child(field_group_label(p, "Tipo de espacio"))
             .child(type_row)
@@ -2367,72 +2800,42 @@ impl CatalogView {
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
-            .child(self.render_field_box(
-                p,
-                "sup-field-name",
-                "Proveedor *",
-                &self.supplier_draft.name,
-                "Distribuidora Central",
-                CatalogFocusField::SupplierName,
-                cx,
-            ))
+            .child(self.inputs.supplier_name.clone())
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().w(px(140.0)).child(self.render_field_box(
-                        p,
-                        "sup-field-phone-code",
-                        "Prefijo país",
-                        &self.supplier_draft.phone_code,
-                        "+34",
-                        CatalogFocusField::SupplierPhoneCode,
-                        cx,
-                    )))
-                    .child(div().flex_1().min_w(px(200.0)).child(self.render_field_box(
-                        p,
-                        "sup-field-phone",
-                        "Teléfono WhatsApp",
-                        &self.supplier_draft.phone,
-                        "600112233",
-                        CatalogFocusField::SupplierPhone,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .w(px(140.0))
+                            .child(self.inputs.supplier_phone_code.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.0))
+                            .child(self.inputs.supplier_phone.clone()),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(div().flex_1().min_w(px(220.0)).child(self.render_field_box(
-                        p,
-                        "sup-field-email",
-                        "Correo electrónico",
-                        &self.supplier_draft.email,
-                        "pedidos@distribuidora.com",
-                        CatalogFocusField::SupplierEmail,
-                        cx,
-                    )))
-                    .child(div().w(px(180.0)).child(self.render_field_box(
-                        p,
-                        "sup-field-lead",
-                        "Plazo entrega (días)",
-                        &self.supplier_draft.avg_lead_time_days,
-                        "3",
-                        CatalogFocusField::SupplierLeadTime,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .child(self.inputs.supplier_email.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.0))
+                            .child(self.inputs.supplier_lead_time.clone()),
+                    ),
             )
-            .child(self.render_field_box(
-                p,
-                "sup-field-notes",
-                "Notas y condiciones comerciales",
-                &self.supplier_draft.notes,
-                "Ej. Pedido mínimo 150 €, reparto martes y jueves...",
-                CatalogFocusField::SupplierNotes,
-                cx,
-            ))
+            .child(self.inputs.supplier_notes.clone())
             .into_any_element();
 
         let footer = div()
@@ -2490,7 +2893,12 @@ impl Focusable for CatalogView {
 }
 
 impl Render for CatalogView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = self.focus_handle_for_field(self.focus_field, cx);
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let can_manage = self.data.permissions.can_manage();
 
@@ -2520,15 +2928,19 @@ impl Render for CatalogView {
             CatalogTab::Suppliers => self.render_suppliers_tab(p, can_manage, cx).into_any_element(),
         };
 
-        let modal = match self.active_modal {
-            Some(CatalogModal::Item) => Some(self.render_item_modal(p, cx).into_any_element()),
-            Some(CatalogModal::Location) => {
-                Some(self.render_location_modal(p, cx).into_any_element())
+        let modal = if self.host_renders_modals {
+            None
+        } else {
+            match self.active_modal {
+                Some(CatalogModal::Item) => Some(self.render_item_modal(p, cx).into_any_element()),
+                Some(CatalogModal::Location) => {
+                    Some(self.render_location_modal(p, cx).into_any_element())
+                }
+                Some(CatalogModal::Supplier) => {
+                    Some(self.render_supplier_modal(p, cx).into_any_element())
+                }
+                None => None,
             }
-            Some(CatalogModal::Supplier) => {
-                Some(self.render_supplier_modal(p, cx).into_any_element())
-            }
-            None => None,
         };
 
         div()
@@ -2564,7 +2976,7 @@ impl Render for CatalogView {
                             "Modo solo lectura (requiere permiso inventory_manage para crear o editar registros).",
                         ))
                     })
-                    .when(self.active_modal.is_none(), |el| {
+                    .when(self.active_modal.is_none() && self.on_toast.is_none(), |el| {
                         el.when_some(self.feedback.clone(), |el2, msg| {
                             el2.child(render_feedback_banner(p, None, msg))
                         })
@@ -2616,6 +3028,8 @@ fn location_type_label(loc_type: LocationType) -> &'static str {
         LocationType::Zone => "Zona",
         LocationType::Aisle => "Pasillo",
         LocationType::Rack => "Estantería",
+        LocationType::Level => "Nivel",
+        LocationType::Position => "Posición",
         LocationType::Bin => "Contenedor",
     }
 }

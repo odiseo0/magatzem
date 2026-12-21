@@ -372,7 +372,10 @@ pub enum SseExitReason {
 }
 
 enum StreamConnectOutcome {
-    Open(ureq::http::Response<ureq::Body>),
+    Open {
+        resp: ureq::http::Response<ureq::Body>,
+        access_token: String,
+    },
     Terminal(SseExitReason),
     RetryableError(String),
 }
@@ -380,6 +383,8 @@ enum StreamConnectOutcome {
 enum StreamPumpOutcome {
     Stopped,
     Recycle,
+    TokenRevoked,
+    PermissionRevoked,
     Disconnected(String),
 }
 
@@ -447,13 +452,13 @@ impl SseClient {
                 return Ok(SseExitReason::Stopped);
             }
 
-            let mut resp = match self.connect_with_single_refresh(
+            let (mut resp, active_access_token) = match self.connect_with_single_refresh(
                 &url,
                 &ws_str,
                 &device_str,
                 last_event_id.as_deref(),
             ) {
-                StreamConnectOutcome::Open(resp) => resp,
+                StreamConnectOutcome::Open { resp, access_token } => (resp, access_token),
                 StreamConnectOutcome::Terminal(reason) => {
                     emit_terminal_event(reason, &mut on_event);
                     return Ok(reason);
@@ -515,6 +520,37 @@ impl SseClient {
             ) {
                 StreamPumpOutcome::Stopped => return Ok(SseExitReason::Stopped),
                 StreamPumpOutcome::Recycle => continue,
+                StreamPumpOutcome::PermissionRevoked => {
+                    emit_terminal_event(SseExitReason::PermissionRevoked, &mut on_event);
+                    return Ok(SseExitReason::PermissionRevoked);
+                }
+                StreamPumpOutcome::TokenRevoked => {
+                    match self
+                        .http_client
+                        .auth()
+                        .refresh_after_unauthorized(&active_access_token, &self.http_client)
+                    {
+                        Ok(_) => {
+                            attempt = 0;
+                            continue;
+                        }
+                        Err(err) if err.is_auth_failure() => {
+                            emit_terminal_event(SseExitReason::SessionExpired, &mut on_event);
+                            return Ok(SseExitReason::SessionExpired);
+                        }
+                        Err(err) => {
+                            if self.wait_reconnect(
+                                err.to_string(),
+                                &mut attempt,
+                                server_retry,
+                                stop,
+                                &mut on_event,
+                            ) {
+                                return Ok(SseExitReason::Stopped);
+                            }
+                        }
+                    }
+                }
                 StreamPumpOutcome::Disconnected(msg) => {
                     if self.wait_reconnect(msg, &mut attempt, server_retry, stop, &mut on_event) {
                         return Ok(SseExitReason::Stopped);
@@ -552,7 +588,10 @@ impl SseClient {
         };
 
         if first.status().as_u16() != 401 {
-            return StreamConnectOutcome::Open(first);
+            return StreamConnectOutcome::Open {
+                resp: first,
+                access_token: session.access_token,
+            };
         }
 
         let refreshed = match auth.refresh_after_unauthorized(&session.access_token, &self.http_client)
@@ -575,7 +614,10 @@ impl SseClient {
                 let _ = auth.clear_session_if_access_token(&refreshed.access_token);
                 StreamConnectOutcome::Terminal(SseExitReason::SessionExpired)
             }
-            Ok(resp) => StreamConnectOutcome::Open(resp),
+            Ok(resp) => StreamConnectOutcome::Open {
+                resp,
+                access_token: refreshed.access_token,
+            },
             Err(err) => StreamConnectOutcome::RetryableError(err.to_string()),
         }
     }
@@ -677,6 +719,20 @@ fn pump_sse_body<F: FnMut(SseEvent)>(
                     if !frames.is_empty() {
                         *last_event_id = parser.last_event_id().map(str::to_string);
                         for frame in frames {
+                            if frame.event.eq_ignore_ascii_case("revoked") {
+                                let code = serde_json::from_str::<serde_json::Value>(&frame.data)
+                                    .ok()
+                                    .and_then(|v| {
+                                        v.get("code")
+                                            .and_then(serde_json::Value::as_str)
+                                            .map(str::to_string)
+                                    });
+                                return if code.as_deref() == Some("FORBIDDEN_PERMISSION") {
+                                    StreamPumpOutcome::PermissionRevoked
+                                } else {
+                                    StreamPumpOutcome::TokenRevoked
+                                };
+                            }
                             on_event(SseEvent::ChangeAvailable(frame));
                         }
                     }

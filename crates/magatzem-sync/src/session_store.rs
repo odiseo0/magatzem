@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::contracts::{OidcTokenResponse};
+use crate::contracts::{AuthTokenPairDto, OidcTokenResponse};
 use crate::error::{SyncError, SyncResult};
 
 /// Default OS keyring service identifier for desktop sessions.
@@ -243,9 +243,10 @@ fn clear_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncRes
 
     backend.delete(account)?;
 
+    let scan_floor = known_chunks.clamp(8, MAX_KEYRING_CHUNKS);
     for i in 0..MAX_KEYRING_CHUNKS {
         let key = chunk_account(account, i);
-        if i < known_chunks {
+        if i < scan_floor {
             backend.delete(&key)?;
         } else {
             match backend.get(&key)? {
@@ -257,10 +258,21 @@ fn clear_from_backend(backend: &dyn CredentialBackend, account: &str) -> SyncRes
     Ok(())
 }
 
+/// Authentication protocol mode governing how [`StoredSession`] refreshes tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionAuthMode {
+    #[default]
+    Oidc,
+    Native,
+}
+
 /// Authenticated OIDC/JWT session held in memory and persisted exclusively via [`SessionStore`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSession {
+    #[serde(default)]
+    pub auth_mode: SessionAuthMode,
     pub access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>,
@@ -283,6 +295,7 @@ pub struct StoredSession {
 impl fmt::Debug for StoredSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StoredSession")
+            .field("auth_mode", &self.auth_mode)
             .field("access_token", &"[REDACTED]")
             .field(
                 "refresh_token",
@@ -316,6 +329,7 @@ impl StoredSession {
             .filter(|secs| *secs > 0)
             .map(|secs| (Utc::now() + Duration::seconds(secs)).to_rfc3339());
         Self {
+            auth_mode: SessionAuthMode::Oidc,
             access_token: resp.access_token,
             refresh_token: resp.refresh_token.filter(|rt| !rt.trim().is_empty()),
             expires_at,
@@ -325,6 +339,29 @@ impl StoredSession {
             issuer_url: Some(issuer_url),
             token_endpoint: Some(token_endpoint),
             client_id: Some(client_id),
+        }
+    }
+
+    /// Builds a [`StoredSession`] from a native API `/v1/auth/login` or `/v1/auth/refresh` pair.
+    #[must_use]
+    pub fn from_native_token_pair(pair: AuthTokenPairDto, workspace_id: Option<Uuid>) -> Self {
+        let expires_at = if !pair.expires_at.trim().is_empty() {
+            Some(pair.expires_at)
+        } else {
+            (pair.expires_in > 0)
+                .then(|| (Utc::now() + Duration::seconds(pair.expires_in)).to_rfc3339())
+        };
+        Self {
+            auth_mode: SessionAuthMode::Native,
+            access_token: pair.access_token,
+            refresh_token: (!pair.refresh_token.trim().is_empty()).then_some(pair.refresh_token),
+            expires_at,
+            workspace_id,
+            user_email: Some(pair.user.email),
+            user_full_name: Some(pair.user.full_name),
+            issuer_url: None,
+            token_endpoint: None,
+            client_id: None,
         }
     }
 
@@ -553,6 +590,7 @@ mod tests {
     fn stored_session_and_stores_redact_tokens_in_debug_and_roundtrip() {
         let ws_id = Uuid::now_v7();
         let session = StoredSession {
+            auth_mode: SessionAuthMode::Oidc,
             access_token: "super_secret_jwt_access_123".to_string(),
             refresh_token: Some("super_secret_refresh_456".to_string()),
             expires_at: Some("2026-12-18T03:00:00Z".to_string()),
@@ -602,6 +640,7 @@ mod tests {
         let account = DEFAULT_KEYRING_ACCOUNT;
 
         let small = StoredSession {
+            auth_mode: SessionAuthMode::Oidc,
             access_token: "short_access".to_string(),
             refresh_token: Some("short_refresh".to_string()),
             expires_at: Some("2026-12-19T12:00:00Z".to_string()),
@@ -657,6 +696,7 @@ mod tests {
         let backend = FakeWindowsKeyringBackend::new();
         let account = DEFAULT_KEYRING_ACCOUNT;
         let large = StoredSession {
+            auth_mode: SessionAuthMode::Oidc,
             access_token: "x".repeat(2600),
             refresh_token: Some("y".repeat(600)),
             expires_at: None,
@@ -680,5 +720,44 @@ mod tests {
         backend.delete(&chunk_account(account, 1)).unwrap();
         let err = load_from_backend(&backend, account).unwrap_err();
         assert!(matches!(err, SyncError::SessionStore { .. }));
+    }
+
+    #[test]
+    fn native_session_stores_compactly_cleans_orphaned_chunks_and_redacts_tokens() {
+        use crate::contracts::UserProfileDto;
+
+        let backend = FakeWindowsKeyringBackend::new();
+        let account = DEFAULT_KEYRING_ACCOUNT;
+        // Seed orphaned legacy chunks (even without manifest) and ensure clear removes them.
+        backend.set_raw_unvalidated(&chunk_account(account, 0), "orphan0");
+        backend.set_raw_unvalidated(&chunk_account(account, 3), "orphan3");
+        clear_from_backend(&backend, account).unwrap();
+        assert!(backend.keys().is_empty());
+
+        let pair = AuthTokenPairDto {
+            token_type: "Bearer".to_string(),
+            access_token: "native-jwt-secret".to_string(),
+            refresh_token: "native-refresh-secret".to_string(),
+            expires_at: "2026-12-21T15:00:00Z".to_string(),
+            expires_in: 900,
+            user: UserProfileDto {
+                user_id: Uuid::now_v7(),
+                email: "op@magatzem.local".to_string(),
+                full_name: "Operador".to_string(),
+                status: "active".to_string(),
+                workspaces: Vec::new(),
+            },
+        };
+        let session = StoredSession::from_native_token_pair(pair, None);
+        assert_eq!(session.auth_mode, SessionAuthMode::Native);
+        assert_eq!(session.issuer_url, None);
+        let dbg = format!("{session:?}");
+        assert!(!dbg.contains("native-jwt-secret"));
+        assert!(!dbg.contains("native-refresh-secret"));
+        assert!(dbg.contains("Native"));
+
+        save_to_backend(&backend, account, &session).unwrap();
+        assert_eq!(backend.keys(), vec![account.to_string()]);
+        assert_eq!(load_from_backend(&backend, account).unwrap(), Some(session));
     }
 }

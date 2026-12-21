@@ -86,6 +86,8 @@ pub enum LocationType {
     Zone,
     Aisle,
     Rack,
+    Level,
+    Position,
     Bin,
 }
 
@@ -440,6 +442,14 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&OutboxStatus::Pending).unwrap(),
             "\"pending\""
+        );
+        assert_eq!(
+            serde_json::to_string(&LocationType::Level).unwrap(),
+            "\"level\""
+        );
+        assert_eq!(
+            serde_json::from_str::<LocationType>("\"position\"").unwrap(),
+            LocationType::Position
         );
         assert_eq!(
             serde_json::to_string(&OutboxStatus::Rejected).unwrap(),

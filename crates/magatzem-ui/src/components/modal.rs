@@ -51,6 +51,7 @@ pub fn render_modal(
         .flex_col()
         .on_click(|_, _, cx| cx.stop_propagation());
 
+    let backdrop_debug_selector = debug_selector.as_ref().map(|sel| format!("{sel}-backdrop"));
     if let Some(sel) = debug_selector {
         dialog = dialog.debug_selector(move || sel.clone());
     }
@@ -134,7 +135,7 @@ pub fn render_modal(
                 .child(footer),
         );
 
-    div()
+    let mut backdrop = div()
         .id(backdrop_id)
         .absolute()
         .inset_0()
@@ -151,6 +152,9 @@ pub fn render_modal(
         .on_click(move |ev, window, cx| {
             cx.stop_propagation();
             on_close_backdrop(ev, window, cx);
-        })
-        .child(dialog)
+        });
+    if let Some(sel) = backdrop_debug_selector {
+        backdrop = backdrop.debug_selector(move || sel.clone());
+    }
+    backdrop.child(dialog)
 }

@@ -25,8 +25,11 @@ pub const ALL_API_ERROR_CODES: [ApiErrorCode; 13] = [
 ];
 
 /// Phase 1 REST/Sync endpoints required by the client.
-pub const PHASE1_REQUIRED_PATHS: [(&str, &str); 6] = [
+pub const PHASE1_REQUIRED_PATHS: [(&str, &str); 9] = [
     ("/v1/auth/config", "get"),
+    ("/v1/auth/login", "post"),
+    ("/v1/auth/refresh", "post"),
+    ("/v1/auth/logout", "post"),
     ("/v1/auth/me", "get"),
     ("/v1/workspaces/current", "get"),
     ("/v1/sync/snapshot", "get"),
@@ -35,13 +38,16 @@ pub const PHASE1_REQUIRED_PATHS: [(&str, &str); 6] = [
 ];
 
 /// Phase 2 REST, Media, Analytics, RFID, Operational & Sync endpoints required by v1 contract.
-pub const PHASE2_REQUIRED_PATHS: [(&str, &str); 41] = [
+pub const PHASE2_REQUIRED_PATHS: [(&str, &str); 44] = [
     ("/v1/alerts/summary", "get"),
     ("/v1/analytics/abc", "get"),
     ("/v1/analytics/replenishment-recommendations", "get"),
     ("/v1/analytics/weekly-kpis", "get"),
     ("/v1/batches/{batchId}/quarantine", "post"),
     ("/v1/batches/{batchId}/release", "post"),
+    ("/v1/categories", "get"),
+    ("/v1/categories", "post"),
+    ("/v1/categories/{categoryId}", "patch"),
     ("/v1/cycle-counts", "post"),
     ("/v1/cycle-counts/{cycleCountId}/submit", "post"),
     ("/v1/incidents", "get"),
@@ -91,9 +97,6 @@ pub const PHASE2_EXTRA_REQUIRED_PATHS: [(&str, &str); 5] = [
 pub const WORKSPACE_MEMBER_PERMS_PATH: (&str, &str) =
     ("/v1/workspace/members/{userId}/permissions", "put");
 
-/// Legacy auth routes removed in favor of goauthentik OIDC PKCE.
-pub const FORBIDDEN_LEGACY_PATHS: [&str; 2] = ["/v1/auth/login", "/v1/auth/refresh"];
-
 /// Phase 1 offline-capable batch sync actions (`implementedInPhase == 1`, `syncBatchSupported == true`).
 pub const PHASE1_SYNC_BATCH_ACTIONS: [&str; 10] = [
     "CreateLocation",
@@ -109,7 +112,9 @@ pub const PHASE1_SYNC_BATCH_ACTIONS: [&str; 10] = [
 ];
 
 /// Phase 2 offline-capable sync actions (`implementedInPhase == 2`, `syncBatchSupported == true`).
-pub const PHASE2_OFFLINE_SYNC_ACTIONS: [&str; 9] = [
+pub const PHASE2_OFFLINE_SYNC_ACTIONS: [&str; 11] = [
+    "CreateCategory",
+    "UpdateCategory",
     "ApplyStarterTemplate",
     "SubmitCycleCount",
     "CreateIncident",
@@ -337,12 +342,6 @@ fn validate_openapi_doc(doc: &Value) -> Result<usize, ContractDriftError> {
             method: "get",
         })?;
 
-    for forbidden in FORBIDDEN_LEGACY_PATHS {
-        if paths_obj.contains_key(forbidden) {
-            return Err(ContractDriftError::ForbiddenPathPresent(forbidden));
-        }
-    }
-
     let mut checked_paths = 0usize;
     for (path, method) in PHASE1_REQUIRED_PATHS
         .into_iter()
@@ -357,15 +356,21 @@ fn validate_openapi_doc(doc: &Value) -> Result<usize, ContractDriftError> {
             .and_then(Value::as_object)
             .ok_or(ContractDriftError::MissingPath { path, method })?;
 
-        if path == "/v1/workspaces/current" && !has_workspace_id_header_param(op) {
+        if (path == "/v1/workspaces/current" || path == "/v1/categories")
+            && !has_workspace_id_header_param(op)
+        {
             return Err(ContractDriftError::SchemaMismatch {
-                schema: "paths./v1/workspaces/current.get.parameters",
+                schema: "paths.workspace_header_required",
                 detail: "must require WorkspaceIDHeader (X-Workspace-Id)",
             });
         }
-        if path == "/v1/auth/me" && has_workspace_id_header_param(op) {
+        if matches!(
+            path,
+            "/v1/auth/me" | "/v1/auth/login" | "/v1/auth/refresh" | "/v1/auth/logout"
+        ) && has_workspace_id_header_param(op)
+        {
             return Err(ContractDriftError::SchemaMismatch {
-                schema: "paths./v1/auth/me.get.parameters",
+                schema: "paths.auth.parameters",
                 detail: "must not require WorkspaceIDHeader (X-Workspace-Id)",
             });
         }
@@ -483,7 +488,7 @@ fn validate_schemas_doc(
     assert_required_fields_and_props(
         auth_cfg,
         "AuthPublicConfig",
-        &["provider", "issuerUrl", "audience", "clientId"],
+        &["provider", "issuerUrl", "audience", "clientId", "nativeLoginEnabled"],
     )?;
     let provider_has_authentik = auth_cfg
         .pointer("/properties/provider/enum")
@@ -495,6 +500,98 @@ fn validate_schemas_doc(
             detail: "provider enum must include authentik",
         });
     }
+    checked_schemas += 1;
+
+    let auth_login_req = schema_def(defs, "AuthLoginRequest")?;
+    assert_required_and_properties(
+        auth_login_req,
+        "AuthLoginRequest",
+        &["identifier", "password"],
+        &["identifier", "password", "deviceId"],
+    )?;
+    checked_schemas += 1;
+
+    let auth_refresh_req = schema_def(defs, "AuthRefreshRequest")?;
+    assert_required_and_properties(
+        auth_refresh_req,
+        "AuthRefreshRequest",
+        &["refreshToken"],
+        &["refreshToken", "deviceId"],
+    )?;
+    checked_schemas += 1;
+
+    let auth_logout_req = schema_def(defs, "AuthLogoutRequest")?;
+    assert_required_and_properties(auth_logout_req, "AuthLogoutRequest", &[], &["refreshToken"])
+        .or_else(|_| {
+            if auth_logout_req
+                .pointer("/properties/refreshToken")
+                .is_some()
+            {
+                Ok(())
+            } else {
+                Err(ContractDriftError::SchemaMismatch {
+                    schema: "AuthLogoutRequest",
+                    detail: "missing refreshToken property",
+                })
+            }
+        })?;
+    checked_schemas += 1;
+
+    let auth_token_pair = schema_def(defs, "AuthTokenPair")?;
+    assert_required_fields_and_props(
+        auth_token_pair,
+        "AuthTokenPair",
+        &["tokenType", "accessToken", "refreshToken", "expiresAt", "expiresIn", "user"],
+    )?;
+    checked_schemas += 1;
+
+    let category = schema_def(defs, "Category")?;
+    assert_required_fields_and_props(
+        category,
+        "Category",
+        &["id", "workspaceId", "name", "status", "createdAt", "updatedAt", "version"],
+    )?;
+    checked_schemas += 1;
+
+    let sync_create_cat = schema_def(defs, "SyncCreateCategoryPayload")?;
+    assert_required_fields_and_props(sync_create_cat, "SyncCreateCategoryPayload", &["name"])?;
+    checked_schemas += 1;
+
+    let sync_update_cat = schema_def(defs, "SyncUpdateCategoryPayload")?;
+    assert_required_fields_and_props(
+        sync_update_cat,
+        "SyncUpdateCategoryPayload",
+        &["categoryId", "expectedVersion"],
+    )?;
+    checked_schemas += 1;
+
+    let loc_type_enum: HashSet<&str> = schema_def(defs, "LocationType")?
+        .get("enum")
+        .and_then(Value::as_array)
+        .ok_or(ContractDriftError::SchemaMismatch {
+            schema: "LocationType",
+            detail: "missing enum array",
+        })?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for lt in ["warehouse", "zone", "aisle", "rack", "level", "position", "bin"] {
+        if !loc_type_enum.contains(lt) {
+            return Err(ContractDriftError::SchemaMismatch {
+                schema: "LocationType",
+                detail: "must include warehouse, zone, aisle, rack, level, position, and bin",
+            });
+        }
+    }
+    checked_schemas += 1;
+
+    let incident = schema_def(defs, "Incident")?;
+    assert_required_and_properties(
+        incident,
+        "Incident",
+        &["id", "workspaceId", "incidentType", "status", "createdAt"],
+        &["id", "workspaceId", "incidentType", "status", "createdAt", "resolutionNote"],
+    )?;
     checked_schemas += 1;
 
     let user_profile = schema_def(defs, "UserProfile")?;
@@ -557,6 +654,7 @@ fn validate_schemas_doc(
             "generatedAt",
             "workspace",
             "locations",
+            "categories",
             "suppliers",
             "items",
             "itemUoms",
@@ -946,11 +1044,11 @@ mod tests {
             sync_operations: EMBEDDED_SYNC_OPS,
         })
         .unwrap();
-        assert_eq!(embedded_report.checked_paths, 53);
+        assert_eq!(embedded_report.checked_paths, 59);
         assert_eq!(embedded_report.checked_error_codes, 13);
-        assert_eq!(embedded_report.checked_schemas, 20);
+        assert_eq!(embedded_report.checked_schemas, 29);
         assert_eq!(embedded_report.checked_phase1_batch_actions, 10);
-        assert_eq!(embedded_report.checked_total_actions, 24);
+        assert_eq!(embedded_report.checked_total_actions, 26);
 
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let contracts_dir = manifest_dir.join("..").join("..").join("contracts").join("api-v1");
@@ -990,24 +1088,56 @@ mod tests {
             }
         ));
 
-        let mut legacy_login = ParsedFixtures::load();
-        legacy_login.openapi["paths"]
+        let mut missing_login = ParsedFixtures::load();
+        missing_login.openapi["paths"]
             .as_object_mut()
             .unwrap()
-            .insert("/v1/auth/login".to_string(), serde_json::json!({}));
+            .remove("/v1/auth/login");
         assert!(matches!(
-            legacy_login.validate().unwrap_err(),
-            ContractDriftError::ForbiddenPathPresent("/v1/auth/login")
+            missing_login.validate().unwrap_err(),
+            ContractDriftError::MissingPath {
+                path: "/v1/auth/login",
+                method: "post"
+            }
         ));
 
-        let mut legacy_refresh = ParsedFixtures::load();
-        legacy_refresh.openapi["paths"]
+        let mut missing_refresh = ParsedFixtures::load();
+        missing_refresh.openapi["paths"]
             .as_object_mut()
             .unwrap()
-            .insert("/v1/auth/refresh".to_string(), serde_json::json!({}));
+            .remove("/v1/auth/refresh");
         assert!(matches!(
-            legacy_refresh.validate().unwrap_err(),
-            ContractDriftError::ForbiddenPathPresent("/v1/auth/refresh")
+            missing_refresh.validate().unwrap_err(),
+            ContractDriftError::MissingPath {
+                path: "/v1/auth/refresh",
+                method: "post"
+            }
+        ));
+
+        let mut missing_logout = ParsedFixtures::load();
+        missing_logout.openapi["paths"]
+            .as_object_mut()
+            .unwrap()
+            .remove("/v1/auth/logout");
+        assert!(matches!(
+            missing_logout.validate().unwrap_err(),
+            ContractDriftError::MissingPath {
+                path: "/v1/auth/logout",
+                method: "post"
+            }
+        ));
+
+        let mut missing_categories = ParsedFixtures::load();
+        missing_categories.openapi["paths"]
+            .as_object_mut()
+            .unwrap()
+            .remove("/v1/categories");
+        assert!(matches!(
+            missing_categories.validate().unwrap_err(),
+            ContractDriftError::MissingPath {
+                path: "/v1/categories",
+                method: "get"
+            }
         ));
 
         let mut ws_no_header = ParsedFixtures::load();
@@ -1016,7 +1146,7 @@ mod tests {
         assert!(matches!(
             ws_no_header.validate().unwrap_err(),
             ContractDriftError::SchemaMismatch {
-                schema: "paths./v1/workspaces/current.get.parameters",
+                schema: "paths.workspace_header_required",
                 ..
             }
         ));
@@ -1027,7 +1157,7 @@ mod tests {
         assert!(matches!(
             me_with_header.validate().unwrap_err(),
             ContractDriftError::SchemaMismatch {
-                schema: "paths./v1/auth/me.get.parameters",
+                schema: "paths.auth.parameters",
                 ..
             }
         ));

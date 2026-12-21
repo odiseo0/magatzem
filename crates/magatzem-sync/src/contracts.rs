@@ -50,6 +50,111 @@ pub struct AuthPublicConfigDto {
     pub audience: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
+    #[serde(default)]
+    pub native_login_enabled: bool,
+}
+
+/// Request payload for `POST /v1/auth/login` (`schemas.json#/$defs/AuthLoginRequest`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthLoginRequestDto {
+    pub identifier: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+impl fmt::Debug for AuthLoginRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthLoginRequestDto")
+            .field("identifier", &self.identifier)
+            .field("password", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+/// Request payload for `POST /v1/auth/refresh` (`schemas.json#/$defs/AuthRefreshRequest`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthRefreshRequestDto {
+    pub refresh_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+impl fmt::Debug for AuthRefreshRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthRefreshRequestDto")
+            .field("refresh_token", &"[REDACTED]")
+            .field("device_id", &self.device_id)
+            .finish()
+    }
+}
+
+/// Request payload for `POST /v1/auth/logout` (`schemas.json#/$defs/AuthLogoutRequest`).
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthLogoutRequestDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+}
+
+impl fmt::Debug for AuthLogoutRequestDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthLogoutRequestDto")
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Response payload for `POST /v1/auth/login` and `POST /v1/auth/refresh`
+/// (`schemas.json#/$defs/AuthTokenPair`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthTokenPairDto {
+    pub token_type: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: String,
+    pub expires_in: i64,
+    pub user: UserProfileDto,
+}
+
+impl fmt::Debug for AuthTokenPairDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthTokenPairDto")
+            .field("token_type", &self.token_type)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .field("expires_in", &self.expires_in)
+            .field("user_id", &self.user.user_id)
+            .finish()
+    }
+}
+
+/// Workspace-managed catalog category wire DTO aligned with `categories` / `categories_view`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryDto {
+    pub id: Uuid,
+    pub workspace_id: Uuid,
+    pub name: String,
+    pub status: EntityStatus,
+    pub version: i64,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// List wrapper returned by `GET /v1/categories`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CategoryListResponseDto {
+    pub items: Vec<CategoryDto>,
 }
 
 /// Active/archived workspace membership summary returned inside `GET /v1/auth/me`.
@@ -496,6 +601,8 @@ pub struct IncidentDto {
     pub photo_media_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_note: Option<String>,
     pub status: IncidentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_user_id: Option<Uuid>,
@@ -515,6 +622,8 @@ pub struct SyncSnapshotResponse {
     pub workspace: WorkspaceCurrentDto,
     #[serde(default)]
     pub locations: Vec<LocationDto>,
+    #[serde(default)]
+    pub categories: Vec<CategoryDto>,
     #[serde(default)]
     pub suppliers: Vec<SupplierDto>,
     #[serde(default)]
@@ -912,7 +1021,8 @@ mod tests {
                 "provider": "authentik",
                 "issuerUrl": "https://auth.magatzem.local/application/o/magatzem/",
                 "audience": "magatzem-api",
-                "clientId": "magatzem-desktop-pkce"
+                "clientId": "magatzem-desktop-pkce",
+                "nativeLoginEnabled": true
             }"#,
         )
         .unwrap();
@@ -920,6 +1030,49 @@ mod tests {
             auth_cfg_v2.client_id.as_deref(),
             Some("magatzem-desktop-pkce")
         );
+        assert!(auth_cfg_v2.native_login_enabled);
+
+        let login_req = AuthLoginRequestDto {
+            identifier: "operador@magatzem.local".to_string(),
+            password: "super-secret-password".to_string(),
+            device_id: Some("dev-1".to_string()),
+        };
+        let login_dbg = format!("{login_req:?}");
+        assert!(!login_dbg.contains("super-secret-password"));
+        assert!(login_dbg.contains("[REDACTED]"));
+
+        let pair = AuthTokenPairDto {
+            token_type: "Bearer".to_string(),
+            access_token: "jwt-access-secret".to_string(),
+            refresh_token: "opaque-refresh-secret".to_string(),
+            expires_at: "2026-12-21T12:00:00Z".to_string(),
+            expires_in: 900,
+            user: UserProfileDto {
+                user_id: Uuid::now_v7(),
+                email: "operador@magatzem.local".to_string(),
+                full_name: "Operador".to_string(),
+                status: "active".to_string(),
+                workspaces: Vec::new(),
+            },
+        };
+        let pair_dbg = format!("{pair:?}");
+        assert!(!pair_dbg.contains("jwt-access-secret"));
+        assert!(!pair_dbg.contains("opaque-refresh-secret"));
+        let pair_json = serde_json::to_string(&pair).unwrap();
+        let pair_rt: AuthTokenPairDto = serde_json::from_str(&pair_json).unwrap();
+        assert_eq!(pair_rt, pair);
+
+        let cat = CategoryDto {
+            id: Uuid::now_v7(),
+            workspace_id: Uuid::now_v7(),
+            name: "EPP".to_string(),
+            status: EntityStatus::Active,
+            version: 1,
+            created_at: "2026-12-21T00:00:00Z".to_string(),
+            updated_at: "2026-12-21T00:00:00Z".to_string(),
+        };
+        let cat_rt: CategoryDto = serde_json::from_str(&serde_json::to_string(&cat).unwrap()).unwrap();
+        assert_eq!(cat_rt, cat);
 
         let media_asset_confirm: ConfirmMediaResponse = serde_json::from_value(serde_json::json!({
             "id": Uuid::now_v7(),
@@ -1029,6 +1182,7 @@ mod tests {
                 updated_at: Some("2026-12-18T02:00:00Z".to_string()),
             },
             locations: vec![],
+            categories: vec![],
             suppliers: vec![],
             items: vec![ItemDto {
                 id: item_id,
@@ -1087,6 +1241,7 @@ mod tests {
                 unknown_epc: None,
                 photo_media_id: Some(media_id),
                 notes: Some("Caja dañada".to_string()),
+                resolution_note: None,
                 status: IncidentStatus::Open,
                 actor_user_id: Some(Uuid::now_v7()),
                 resolved_by_user_id: None,

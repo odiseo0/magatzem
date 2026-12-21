@@ -19,9 +19,10 @@ use serde::de::DeserializeOwned;
 use url::Url;
 use uuid::Uuid;
 
-use crate::auth::{AuthManager, TokenRefreshRequest, TokenRefresher};
+use crate::auth::{AuthManager, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher};
 use crate::contracts::{
-    AbcClassificationDto, ApiErrorEnvelope, AuthPublicConfigDto, ConfirmMediaResponse,
+    AbcClassificationDto, ApiErrorEnvelope, AuthLoginRequestDto, AuthLogoutRequestDto,
+    AuthPublicConfigDto, AuthRefreshRequestDto, AuthTokenPairDto, ConfirmMediaResponse,
     CreateIntegrationTokenRequestDto, CreatedIntegrationTokenDto, HEADER_AUTHORIZATION,
     HEADER_DEVICE_ID, HEADER_IDEMPOTENCY_KEY, HEADER_WORKSPACE_ID,
     IntegrationTokenListResponseDto, MemberListResponseDto, OidcTokenResponse,
@@ -34,6 +35,7 @@ use crate::contracts::{
 };
 use crate::error::{SyncError, SyncResult};
 use crate::oidc::refresh_oidc_token;
+use crate::session_store::SessionAuthMode;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -237,8 +239,125 @@ impl ApiHttpClient {
         self.execute_protected_json("GET", "/v1/auth/me", None, None, None::<&()>)
     }
 
-    /// Clears the local stored session via [`AuthManager`].
+    /// Authenticates with username/email and password via `POST /v1/auth/login` (public, no `X-Workspace-Id`).
+    pub fn login_with_credentials(
+        &self,
+        identifier: &str,
+        password: &str,
+    ) -> SyncResult<AuthTokenPairDto> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() || password.is_empty() {
+            return Err(SyncError::InvalidInput {
+                message: "identifier and password must not be blank".to_string(),
+            });
+        }
+        let url = self.config.endpoint_url("/v1/auth/login")?;
+        let req_body = AuthLoginRequestDto {
+            identifier: trimmed.to_string(),
+            password: password.to_string(),
+            device_id: Some(self.config.device_id.to_string()),
+        };
+        let bytes = serde_json::to_vec(&req_body).map_err(|err| SyncError::Serialization {
+            message: format!("failed to encode /v1/auth/login request: {err}"),
+        })?;
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header(HEADER_DEVICE_ID, &self.config.device_id.to_string())
+            .header("Content-Type", "application/json")
+            .send(bytes.as_slice())
+            .map_err(map_ureq_error)?;
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let err_text = read_error_body_string(&mut resp)?;
+            return Err(map_http_error(status, &err_text));
+        }
+        let text = read_response_body_string(&mut resp)?;
+        let pair: AuthTokenPairDto =
+            serde_json::from_str(&text).map_err(|err| SyncError::Serialization {
+                message: format!("failed to decode /v1/auth/login response: {err}"),
+            })?;
+        if pair.access_token.trim().is_empty() || pair.refresh_token.trim().is_empty() {
+            return Err(SyncError::Serialization {
+                message: "/v1/auth/login returned blank accessToken or refreshToken".to_string(),
+            });
+        }
+        Ok(pair)
+    }
+
+    /// Rotates an opaque native refresh token via `POST /v1/auth/refresh`.
+    ///
+    /// Returns `SyncError::SessionExpired` only on definitive `400`/`401`/`422` rejection;
+    /// transient network or `5xx` responses preserve the stored session for retry.
+    pub fn refresh_native_session(&self, refresh_token: &str) -> SyncResult<AuthTokenPairDto> {
+        let trimmed = refresh_token.trim();
+        if trimmed.is_empty() {
+            return Err(SyncError::SessionExpired {
+                message: "native refresh token is blank".to_string(),
+            });
+        }
+        let url = self.config.endpoint_url("/v1/auth/refresh")?;
+        let req_body = AuthRefreshRequestDto {
+            refresh_token: trimmed.to_string(),
+            device_id: Some(self.config.device_id.to_string()),
+        };
+        let bytes = serde_json::to_vec(&req_body).map_err(|err| SyncError::Serialization {
+            message: format!("failed to encode /v1/auth/refresh request: {err}"),
+        })?;
+        let mut resp = self
+            .agent
+            .post(&url)
+            .header(HEADER_DEVICE_ID, &self.config.device_id.to_string())
+            .header("Content-Type", "application/json")
+            .send(bytes.as_slice())
+            .map_err(map_ureq_error)?;
+        let status = resp.status().as_u16();
+        if !(200..=299).contains(&status) {
+            let err_text = read_error_body_string(&mut resp)?;
+            return match status {
+                401 => Err(SyncError::SessionExpired {
+                    message: extract_error_message(
+                        &err_text,
+                        "native refresh token expired or revoked",
+                    ),
+                }),
+                400 | 422 => Err(SyncError::SessionExpired {
+                    message: extract_error_message(&err_text, "invalid native refresh token"),
+                }),
+                _ => Err(map_http_error(status, &err_text)),
+            };
+        }
+        let text = read_response_body_string(&mut resp)?;
+        let pair: AuthTokenPairDto =
+            serde_json::from_str(&text).map_err(|err| SyncError::Serialization {
+                message: format!("failed to decode /v1/auth/refresh response: {err}"),
+            })?;
+        if pair.access_token.trim().is_empty() || pair.refresh_token.trim().is_empty() {
+            return Err(SyncError::Serialization {
+                message: "/v1/auth/refresh returned blank accessToken or refreshToken".to_string(),
+            });
+        }
+        Ok(pair)
+    }
+
+    /// Best-effort remote revocation for native sessions (`POST /v1/auth/logout`) followed by
+    /// clearing the local stored session via [`AuthManager`].
     pub fn logout(&self) -> SyncResult<()> {
+        if let Ok(Some(session)) = self.auth.load_session()
+            && session.auth_mode == SessionAuthMode::Native
+            && let Some(rt) = session.refresh_token.filter(|r| !r.trim().is_empty())
+            && let Ok(url) = self.config.endpoint_url("/v1/auth/logout")
+            && let Ok(bytes) = serde_json::to_vec(&AuthLogoutRequestDto {
+                refresh_token: Some(rt),
+            })
+        {
+            let _ = self
+                .agent
+                .post(&url)
+                .header(HEADER_DEVICE_ID, &self.config.device_id.to_string())
+                .header("Content-Type", "application/json")
+                .send(bytes.as_slice());
+        }
         self.auth.clear_session()
     }
 
@@ -565,11 +684,7 @@ impl ApiHttpClient {
         idempotency_key: Option<Uuid>,
         payload: Option<&[u8]>,
     ) -> SyncResult<String> {
-        let refresher = HttpTokenRefresher {
-            config: &self.config,
-        };
-
-        let first_session = self.auth.valid_access_token(&refresher)?;
+        let first_session = self.auth.valid_access_token(self)?;
         let (status, text) = self.send_once(
             method,
             url,
@@ -582,7 +697,7 @@ impl ApiHttpClient {
         let (final_status, final_text) = if status == 401 {
             let refreshed = self
                 .auth
-                .refresh_after_unauthorized(&first_session.access_token, &refresher)?;
+                .refresh_after_unauthorized(&first_session.access_token, self)?;
             let (retry_status, retry_text) = self.send_once(
                 method,
                 url,
@@ -739,26 +854,29 @@ fn apply_protected_headers<B>(
 
 impl TokenRefresher for ApiHttpClient {
     fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
-        let refresher = HttpTokenRefresher {
-            config: &self.config,
-        };
-        refresher.refresh_tokens(req)
-    }
-}
-
-struct HttpTokenRefresher<'a> {
-    config: &'a ApiClientConfig,
-}
-
-impl TokenRefresher for HttpTokenRefresher<'_> {
-    fn refresh_tokens(&self, req: TokenRefreshRequest<'_>) -> SyncResult<OidcTokenResponse> {
-        refresh_oidc_token(
-            req.token_endpoint,
-            req.client_id,
-            req.refresh_token,
-            self.config.connect_timeout,
-            self.config.request_timeout,
-        )
+        match req.target {
+            TokenRefreshTarget::NativeApi => {
+                let pair = self.refresh_native_session(req.refresh_token)?;
+                Ok(OidcTokenResponse {
+                    access_token: pair.access_token,
+                    token_type: Some(pair.token_type),
+                    expires_in: Some(pair.expires_in),
+                    refresh_token: Some(pair.refresh_token),
+                    id_token: None,
+                    scope: None,
+                })
+            }
+            TokenRefreshTarget::Oidc {
+                token_endpoint,
+                client_id,
+            } => refresh_oidc_token(
+                token_endpoint,
+                client_id,
+                req.refresh_token,
+                self.config.connect_timeout,
+                self.config.request_timeout,
+            ),
+        }
     }
 }
 

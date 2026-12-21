@@ -8,7 +8,8 @@ use magatzem_core::{
     WorkspaceRole,
 };
 use magatzem_storage::{
-    BatchProjection, CycleCountAbcScope, CycleCountProjection, CycleCountStatus, DashboardQuery,
+    BatchProjection, CategoryProjection, CycleCountAbcScope, CycleCountProjection,
+    CycleCountStatus, DashboardQuery,
     EnqueueCreateIncidentInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
     EnqueueMovementInput, EnqueueOutboxInput, EnqueueReceiveRestockLineInput,
     EnqueueReceiveRestockOrderInput, EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput,
@@ -120,6 +121,7 @@ fn seed_workspace_a(storage: &mut Storage, ids: &FixtureIds) {
                 updated_at: ts.clone(),
             },
         ],
+        categories: Vec::new(),
         suppliers: Vec::new(),
         items: vec![
             ItemProjection {
@@ -291,6 +293,7 @@ fn seed_workspace_a(storage: &mut Storage, ids: &FixtureIds) {
             unknown_epc: None,
             photo_media_id: None,
             notes: Some("Caja golpeada en muelle".to_string()),
+            resolution_note: None,
             status: IncidentStatus::Open,
             actor_user_id: None,
             resolved_by_user_id: None,
@@ -332,6 +335,7 @@ fn seed_workspace_b(storage: &mut Storage, ids: &FixtureIds) {
             updated_at: ts.clone(),
         }],
         suppliers: Vec::new(),
+        categories: Vec::new(),
         items: vec![ItemProjection {
             id: ids.item_b,
             workspace_id: ids.ws_b,
@@ -852,6 +856,7 @@ fn multi_location_unlocated_zero_stock_and_inactive_batches_remain_consistent() 
                 updated_at: ts.clone(),
             },
         ],
+        categories: Vec::new(),
         suppliers: Vec::new(),
         items: vec![
             // Multi-location item: 1 in PickFace + 5 in Reserve = 6 total (> min_stock 3, par_level 10)
@@ -1052,7 +1057,7 @@ fn multi_location_unlocated_zero_stock_and_inactive_batches_remain_consistent() 
 #[test]
 fn schema_version_receipt_workspace_guard_and_duplicate_location_name_tie_breaker() {
     let mut storage = Storage::open_in_memory().unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 4);
+    assert_eq!(storage.schema_version().unwrap(), 5);
 
     let ids = build_fixture_ids();
     seed_workspace_a(&mut storage, &ids);
@@ -1139,6 +1144,7 @@ fn schema_version_receipt_workspace_guard_and_duplicate_location_name_tie_breake
                     updated_at: ts.clone(),
                 },
             ],
+            categories: Vec::new(),
             suppliers: Vec::new(),
             items: vec![ItemProjection {
                 id: item_dup,
@@ -1371,6 +1377,7 @@ fn snapshot_and_incremental_changes_cover_all_13_views_and_preserve_pending_outb
                 version: 1,
                 updated_at: ts.clone(),
             }],
+            categories: Vec::new(),
             suppliers: vec![SupplierProjection {
                 id: sup_id,
                 workspace_id: ids.ws_a,
@@ -1990,6 +1997,7 @@ fn projector_blocks_cross_workspace_id_hijack_preserves_conflicts_and_checks_res
         cursor: 1,
         snapshot_at: "   ".to_string(),
         locations: Vec::new(),
+categories: vec![],
         suppliers: Vec::new(),
         items: Vec::new(),
         item_uoms: Vec::new(),
@@ -2405,9 +2413,9 @@ fn migration_0004_allows_multi_batch_fefo_splits_and_rfid_bursts_per_operation()
         assert!(matches!(dup_err, StorageError::Sqlite(_)));
     }
 
-    // Reopen from disk to ensure rows and v4 index survive restart.
+    // Reopen from disk to ensure rows and v4 index survive restart (current schema v5).
     let reopened = Storage::open(&temp.path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 4);
+    assert_eq!(reopened.schema_version().unwrap(), 5);
     drop(reopened);
 
     let raw = rusqlite::Connection::open(&temp.path).unwrap();
@@ -3326,4 +3334,125 @@ fn t09_restock_suggestions_draft_sent_blind_receiving_and_reopen_persistence() {
     assert!(incidents.iter().any(|i| {
         i.incident_type == IncidentType::QuantityMismatch && i.restock_order_id == Some(order_id)
     }));
+}
+
+#[test]
+fn t05_projects_categories_level_position_and_resolution_note() {
+    let ids = build_fixture_ids();
+    let mut storage = Storage::open_in_memory().unwrap();
+    storage.bind_workspace(ids.ws_a).unwrap();
+    seed_workspace_a(&mut storage, &ids);
+
+    let ts = "2026-12-21T10:00:00.000000Z".to_string();
+    let cat_epp = Uuid::now_v7();
+    let cat_old = Uuid::now_v7();
+    let loc_level = Uuid::now_v7();
+    let loc_pos = Uuid::now_v7();
+    let inc_id = Uuid::now_v7();
+
+    storage
+        .apply_sync_changes(
+            ids.ws_a,
+            &[
+                SyncChangeEntity::UpsertCategory(CategoryProjection {
+                    id: cat_epp,
+                    workspace_id: ids.ws_a,
+                    name: "EPP".to_string(),
+                    status: EntityStatus::Active,
+                    version: 1,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                }),
+                SyncChangeEntity::UpsertCategory(CategoryProjection {
+                    id: cat_old,
+                    workspace_id: ids.ws_a,
+                    name: "Archivo".to_string(),
+                    status: EntityStatus::Inactive,
+                    version: 1,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                }),
+                SyncChangeEntity::UpsertLocation(LocationProjection {
+                    id: loc_level,
+                    workspace_id: ids.ws_a,
+                    parent_id: Some(ids.loc_a1),
+                    name: "Nivel 3".to_string(),
+                    code: "P01-E01-N03".to_string(),
+                    location_type: LocationType::Level,
+                    location_role: LocationRole::PickFace,
+                    qr_token: "qr-lvl-3".to_string(),
+                    rfid_epc: None,
+                    map_x: None,
+                    map_y: None,
+                    status: EntityStatus::Active,
+                    version: 1,
+                    updated_at: ts.clone(),
+                }),
+                SyncChangeEntity::UpsertLocation(LocationProjection {
+                    id: loc_pos,
+                    workspace_id: ids.ws_a,
+                    parent_id: Some(loc_level),
+                    name: "Posición A".to_string(),
+                    code: "P01-E01-N03-A".to_string(),
+                    location_type: LocationType::Position,
+                    location_role: LocationRole::PickFace,
+                    qr_token: "qr-pos-a".to_string(),
+                    rfid_epc: None,
+                    map_x: None,
+                    map_y: None,
+                    status: EntityStatus::Active,
+                    version: 1,
+                    updated_at: ts.clone(),
+                }),
+                SyncChangeEntity::UpsertIncident(IncidentProjection {
+                    id: inc_id,
+                    workspace_id: ids.ws_a,
+                    incident_type: IncidentType::Damaged,
+                    item_id: Some(ids.item_gloves),
+                    location_id: Some(loc_pos),
+                    restock_order_id: None,
+                    batch_id: None,
+                    scan_session_id: None,
+                    unknown_epc: None,
+                    photo_media_id: None,
+                    notes: Some("Caja aplastada".to_string()),
+                    resolution_note: Some("Repuesto por proveedor".to_string()),
+                    status: IncidentStatus::Resolved,
+                    actor_user_id: None,
+                    resolved_by_user_id: None,
+                    created_at: ts.clone(),
+                    resolved_at: Some(ts.clone()),
+                }),
+            ],
+            101,
+            &ts,
+        )
+        .unwrap();
+
+    let active_cats = storage.list_categories(ids.ws_a, false).unwrap();
+    assert_eq!(active_cats.len(), 1);
+    assert_eq!(active_cats[0].name, "EPP");
+
+    let all_cats = storage.list_categories(ids.ws_a, true).unwrap();
+    assert_eq!(all_cats.len(), 2);
+    assert_eq!(all_cats[0].name, "Archivo");
+    assert_eq!(all_cats[1].name, "EPP");
+
+    let incidents = storage.query_incidents(ids.ws_a).unwrap();
+    let inc = incidents.iter().find(|i| i.id == inc_id).unwrap();
+    assert_eq!(
+        inc.resolution_note.as_deref(),
+        Some("Repuesto por proveedor")
+    );
+
+    // Deleting category removes it from categories_view atomically.
+    storage
+        .apply_sync_changes(
+            ids.ws_a,
+            &[SyncChangeEntity::DeleteCategory { id: cat_old }],
+            102,
+            &ts,
+        )
+        .unwrap();
+    assert_eq!(storage.list_categories(ids.ws_a, true).unwrap().len(), 1);
 }

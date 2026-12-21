@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, Context, ElementId, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Window, div, px,
 };
 use magatzem_core::{
     CountingUnit, ItemKind, StockStatus, StockThresholds, WorkspacePermissions, WorkspaceRole,
@@ -13,9 +15,9 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn,
-    is_paste_shortcut, read_clipboard_sanitized, render_banner, render_button,
-    render_embedded_search_bar, render_empty_state_with_action, render_feedback_banner,
+    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, TextInput,
+    TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_banner, render_button, render_empty_state_with_action, render_feedback_banner,
     render_filter_chip, render_kpi_tile, render_page_header, render_section_panel,
     render_status_badge, render_stepper_button, render_table_columns_header,
     render_table_scroll_wrap, render_table_shell, render_tech_tag, table_min_width_px,
@@ -44,6 +46,27 @@ pub type ConflictDiscardHandler =
 
 /// Callback invoked when the operator clicks `Reintentar subida` on failed media.
 pub type MediaRetryHandler = Arc<dyn Fn(Uuid, &mut Window, &mut App) + Send + Sync>;
+
+/// Credentials submitted from the inline native sign-in form.
+///
+/// Implements a manual [`fmt::Debug`] so passwords are never leaked in logs or panics.
+#[derive(Clone, PartialEq, Eq)]
+pub struct NativeLoginRequest {
+    pub identifier: String,
+    pub password: String,
+}
+
+impl fmt::Debug for NativeLoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeLoginRequest")
+            .field("identifier", &self.identifier)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// Callback invoked when the operator submits username/email + password inline.
+pub type NativeLoginHandler = Arc<dyn Fn(NativeLoginRequest, &mut Window, &mut App) + Send + Sync>;
 
 /// Callback invoked when the operator initiates goauthentik OIDC PKCE sign-in.
 pub type AuthStartHandler = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
@@ -234,12 +257,18 @@ pub struct DashboardFilterState {
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.FontFeatures.html
 pub struct DailyDashboardView {
     focus_handle: FocusHandle,
+    search_input: Entity<TextInput>,
+    auth_identifier_input: Entity<TextInput>,
+    auth_password_input: Entity<TextInput>,
+    pending_search_focus: bool,
+    pending_auth_focus: bool,
     data: DashboardData,
     filters: DashboardFilterState,
     filters_expanded: bool,
     focus_target: FocusTarget,
     auth_prompt_visible: bool,
     auth_waiting_browser: bool,
+    auth_submitting: bool,
     auth_error: Option<SharedString>,
     workspace_choices: Vec<WorkspaceOptionViewModel>,
     reconciling_ids: HashSet<Uuid>,
@@ -247,10 +276,12 @@ pub struct DailyDashboardView {
     fatal_error: Option<SharedString>,
     feedback_banner: Option<SharedString>,
     on_adjust: Option<QuickAdjustHandler>,
+    on_toast: Option<ToastSink>,
     on_hid_key: Option<HidKeyHandler>,
     on_retry_conflict: Option<ConflictRetryHandler>,
     on_discard_conflict: Option<ConflictDiscardHandler>,
     on_retry_failed_media: Option<MediaRetryHandler>,
+    on_native_login: Option<NativeLoginHandler>,
     on_auth_start: Option<AuthStartHandler>,
     on_auth_cancel: Option<AuthCancelHandler>,
     on_workspace_select: Option<WorkspaceSelectHandler>,
@@ -261,14 +292,126 @@ impl DailyDashboardView {
     /// Creates a new Daily Status Dashboard view with initial data.
     #[must_use]
     pub fn new(data: DashboardData, cx: &mut Context<Self>) -> Self {
+        let weak_change = cx.weak_entity();
+        let weak_clear = cx.weak_entity();
+        let weak_focus = cx.weak_entity();
+        let search_input = cx.new(|cx| {
+            TextInput::new(
+                "search-filter-box",
+                "Buscar por nombre, SKU, código o ubicación (teclea o escanea)...",
+                cx,
+            )
+            .with_debug_selector("search-filter-box")
+            .with_style(TextInputStyle::Search {
+                embedded: true,
+                show_hid_badge: true,
+            })
+            .on_focus(move |_window, cx| {
+                let weak = weak_focus.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.focus_target = FocusTarget::Search;
+                        cx.notify();
+                    });
+                });
+            })
+            .on_change(move |_text, _window, cx| {
+                let weak = weak_change.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let current = this.search_input.read(cx).value().to_string();
+                        this.filters.search_query = current;
+                        cx.notify();
+                    });
+                });
+            })
+            .on_clear(move |_window, cx| {
+                let weak = weak_clear.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let current = this.search_input.read(cx).value().to_string();
+                        this.filters.search_query = current;
+                        if this.filters.search_query.is_empty() {
+                            this.feedback_banner = None;
+                        }
+                        cx.notify();
+                    });
+                });
+            })
+        });
+
+        let weak_id_focus = cx.weak_entity();
+        let weak_id_submit = cx.weak_entity();
+        let auth_identifier_input = cx.new(|cx| {
+            TextInput::new("auth-identifier-input", "operador@almacen.local", cx)
+                .with_label("Usuario o correo")
+                .with_debug_selector("auth-identifier-input")
+                .on_focus(move |_window, cx| {
+                    let weak = weak_id_focus.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.auth_prompt_visible {
+                                this.focus_target = FocusTarget::AuthPanel;
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .on_submit(move |_text, window, cx| {
+                    let weak = weak_id_submit.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let pw_focus = this.auth_password_input.focus_handle(cx);
+                            this.focus_target = FocusTarget::AuthPanel;
+                            window.focus(&pw_focus, cx);
+                            cx.notify();
+                        });
+                    });
+                })
+        });
+
+        let weak_pw_focus = cx.weak_entity();
+        let weak_pw_submit = cx.weak_entity();
+        let auth_password_input = cx.new(|cx| {
+            TextInput::new("auth-password-input", "Ingresa tu contraseña", cx)
+                .with_label("Contraseña")
+                .with_debug_selector("auth-password-input")
+                .with_masked(true)
+                .on_focus(move |_window, cx| {
+                    let weak = weak_pw_focus.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.auth_prompt_visible {
+                                this.focus_target = FocusTarget::AuthPanel;
+                                cx.notify();
+                            }
+                        });
+                    });
+                })
+                .on_submit(move |_text, window, cx| {
+                    let weak = weak_pw_submit.clone();
+                    window.defer(cx, move |window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.trigger_native_login(window, cx);
+                        });
+                    });
+                })
+        });
+
         Self {
             focus_handle: cx.focus_handle(),
+            search_input,
+            auth_identifier_input,
+            auth_password_input,
+            pending_search_focus: false,
+            pending_auth_focus: false,
             data,
             filters: DashboardFilterState::default(),
             filters_expanded: false,
             focus_target: FocusTarget::Search,
             auth_prompt_visible: false,
             auth_waiting_browser: false,
+            auth_submitting: false,
             auth_error: None,
             workspace_choices: Vec::new(),
             reconciling_ids: HashSet::new(),
@@ -276,15 +419,23 @@ impl DailyDashboardView {
             fatal_error: None,
             feedback_banner: None,
             on_adjust: None,
+            on_toast: None,
             on_hid_key: None,
             on_retry_conflict: None,
             on_discard_conflict: None,
             on_retry_failed_media: None,
+            on_native_login: None,
             on_auth_start: None,
             on_auth_cancel: None,
             on_workspace_select: None,
             on_open_item: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
     }
 
     /// Attaches the asynchronous `-1`/`+1` adjustment handler.
@@ -319,6 +470,13 @@ impl DailyDashboardView {
     #[must_use]
     pub fn with_on_retry_failed_media(mut self, handler: MediaRetryHandler) -> Self {
         self.on_retry_failed_media = Some(handler);
+        self
+    }
+
+    /// Attaches the handler invoked when submitting inline native credentials.
+    #[must_use]
+    pub fn with_on_native_login(mut self, handler: NativeLoginHandler) -> Self {
+        self.on_native_login = Some(handler);
         self
     }
 
@@ -375,24 +533,32 @@ impl DailyDashboardView {
         }
     }
 
-    /// Shows the goauthentik session panel (with optional Spanish reason/message).
+    /// Shows the sign-in panel (with optional Spanish reason/message).
     pub fn show_auth_prompt(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
-        self.auth_error = message;
+        self.auth_submitting = false;
+        self.auth_error = normalize_feedback_message(message);
         self.workspace_choices.clear();
         self.focus_target = FocusTarget::AuthPanel;
+        self.pending_search_focus = false;
+        self.pending_auth_focus = true;
         cx.notify();
     }
 
-    /// Hides the goauthentik session panel and returns focus to search/HID scanning.
+    /// Hides the sign-in panel, clears any entered password, and returns focus to search/HID scanning.
     pub fn hide_auth_prompt(&mut self, cx: &mut Context<Self>) {
         self.auth_prompt_visible = false;
         self.auth_waiting_browser = false;
+        self.auth_submitting = false;
         self.auth_error = None;
         self.workspace_choices.clear();
+        self.auth_password_input
+            .update(cx, |input, cx| input.set_value("", None, cx));
         self.focus_target = FocusTarget::Search;
+        self.pending_auth_focus = false;
+        self.pending_search_focus = true;
         cx.notify();
     }
 
@@ -401,11 +567,14 @@ impl DailyDashboardView {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = waiting;
+        self.auth_submitting = false;
         if waiting {
             self.auth_error = None;
             self.workspace_choices.clear();
         }
         self.focus_target = FocusTarget::AuthPanel;
+        self.pending_search_focus = false;
+        self.pending_auth_focus = true;
         cx.notify();
     }
 
@@ -418,18 +587,24 @@ impl DailyDashboardView {
         self.loading = false;
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
+        self.auth_submitting = false;
         self.auth_error = None;
         self.workspace_choices = choices;
         self.focus_target = FocusTarget::AuthPanel;
+        self.pending_search_focus = false;
+        self.pending_auth_focus = true;
         cx.notify();
     }
 
-    /// Updates an authentication error while keeping the goauthentik panel interactive.
+    /// Updates an authentication error while keeping the sign-in panel interactive.
     pub fn set_auth_error(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.auth_prompt_visible = true;
         self.auth_waiting_browser = false;
-        self.auth_error = message;
+        self.auth_submitting = false;
+        self.auth_error = normalize_feedback_message(message);
         self.focus_target = FocusTarget::AuthPanel;
+        self.pending_search_focus = false;
+        self.pending_auth_focus = true;
         cx.notify();
     }
 
@@ -442,6 +617,13 @@ impl DailyDashboardView {
         };
         if self.focus_target != next {
             self.focus_target = next;
+            if next == FocusTarget::Search {
+                self.pending_search_focus = true;
+                self.pending_auth_focus = false;
+            } else {
+                self.pending_auth_focus = true;
+                self.pending_search_focus = false;
+            }
             cx.notify();
         }
     }
@@ -466,6 +648,50 @@ impl DailyDashboardView {
     #[must_use]
     pub const fn auth_waiting_browser(&self) -> bool {
         self.auth_waiting_browser
+    }
+
+    /// Returns whether a native credential sign-in request is currently in flight.
+    #[must_use]
+    pub const fn auth_submitting(&self) -> bool {
+        self.auth_submitting
+    }
+
+    /// Returns the length of the current masked password field (never exposing its characters).
+    #[must_use]
+    pub fn auth_password_len(&self, cx: &App) -> usize {
+        self.auth_password_input.read(cx).value().len()
+    }
+
+    /// Validates and submits the inline native login credentials.
+    pub fn trigger_native_login(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.auth_submitting || self.auth_waiting_browser || !self.workspace_choices.is_empty() {
+            return false;
+        }
+        let identifier = self.auth_identifier_input.read(cx).value().trim().to_string();
+        let password = self.auth_password_input.read(cx).value().to_string();
+        if identifier.is_empty() {
+            self.auth_error = Some("Ingresa tu usuario o correo electrónico.".into());
+            let fh = self.auth_identifier_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return false;
+        }
+        if password.is_empty() {
+            self.auth_error = Some("Ingresa tu contraseña.".into());
+            let fh = self.auth_password_input.focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return false;
+        }
+        self.auth_submitting = true;
+        self.auth_error = None;
+        self.focus_target = FocusTarget::AuthPanel;
+        cx.notify();
+
+        if let Some(handler) = self.on_native_login.clone() {
+            handler(NativeLoginRequest { identifier, password }, window, cx);
+        }
+        true
     }
 
     /// Returns active workspace choices awaiting operator selection.
@@ -590,7 +816,7 @@ impl DailyDashboardView {
     /// Sets or clears a fatal startup error banner (preserved across Escape / scans).
     pub fn set_fatal_error(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.loading = false;
-        self.fatal_error = message;
+        self.fatal_error = normalize_feedback_message(message);
         cx.notify();
     }
 
@@ -602,13 +828,25 @@ impl DailyDashboardView {
 
     /// Sets or clears a visible feedback/error banner.
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback_banner = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback_banner = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
     /// Updates the text search query (SKU, barcode, name, category, or location).
     pub fn set_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
-        self.filters.search_query = query.into();
+        let q = query.into();
+        self.filters.search_query = q.clone();
+        self.search_input
+            .update(cx, |input, cx| input.set_value(q, None, cx));
         cx.notify();
     }
 
@@ -738,16 +976,18 @@ impl DailyDashboardView {
         cx: &mut Context<Self>,
     ) -> bool {
         if qty_delta != -1 && qty_delta != 1 {
-            self.feedback_banner =
-                Some("Solo se permiten ajustes rápidos de -1 o +1 desde el tablero.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Solo se permiten ajustes rápidos de -1 o +1 desde el tablero.".into()),
+                cx,
+            );
             return false;
         }
 
         let Some(location_id) = location_id else {
-            self.feedback_banner =
-                Some("Asigna una ubicación al artículo antes de registrar movimientos.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Asigna una ubicación al artículo antes de registrar movimientos.".into()),
+                cx,
+            );
             return false;
         };
 
@@ -757,37 +997,45 @@ impl DailyDashboardView {
             .iter()
             .position(|r| r.item_id == item_id && r.location_id == Some(location_id))
         else {
-            self.feedback_banner = Some("Artículo o ubicación no encontrado en el tablero.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Artículo o ubicación no encontrado en el tablero.".into()),
+                cx,
+            );
             return false;
         };
 
         if qty_delta > 0 && self.data.rows[target_idx].item_kind == ItemKind::ExpirableConsumable {
-            self.feedback_banner = Some(
-                "Los consumibles caducables requieren lote y fecha de caducidad para ingresos (+1)."
-                    .into(),
+            self.set_feedback(
+                Some(
+                    "Los consumibles caducables requieren lote y fecha de caducidad para ingresos (+1)."
+                        .into(),
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
 
         let current_folded = i64::from(self.data.rows[target_idx].folded_qty);
         let next_folded_i64 = current_folded + i64::from(qty_delta);
         if next_folded_i64 < 0 {
-            self.feedback_banner = Some(
-                format!(
-                    "Saldo insuficiente en '{}': no puede quedar por debajo de 0.",
-                    self.data.rows[target_idx].name
-                )
-                .into(),
+            self.set_feedback(
+                Some(
+                    format!(
+                        "Saldo insuficiente en '{}': no puede quedar por debajo de 0.",
+                        self.data.rows[target_idx].name
+                    )
+                    .into(),
+                ),
+                cx,
             );
-            cx.notify();
             return false;
         }
 
         if next_folded_i64 > i64::from(magatzem_core::MAX_BASE_QTY) {
-            self.feedback_banner = Some("El ajuste excede el límite máximo entero permitido.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("El ajuste excede el límite máximo entero permitido.".into()),
+                cx,
+            );
             return false;
         }
 
@@ -838,7 +1086,17 @@ impl DailyDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.focus_target() != FocusTarget::Search {
+        let auth_input_focused = self.auth_prompt_visible
+            && (self.auth_identifier_input.read(cx).is_focused(window)
+                || self.auth_password_input.read(cx).is_focused(window));
+        if auth_input_focused {
+            self.focus_target = FocusTarget::AuthPanel;
+            self.handle_auth_panel_key_down(event, window, cx);
+            return;
+        }
+        if self.search_input.read(cx).is_focused(window) {
+            self.focus_target = FocusTarget::Search;
+        } else if self.focus_target() != FocusTarget::Search {
             self.handle_auth_panel_key_down(event, window, cx);
             return;
         }
@@ -846,45 +1104,21 @@ impl DailyDashboardView {
         if let Some(hid) = &self.on_hid_key
             && let Some(scanned) = hid(event)
         {
-            self.filters.search_query = scanned;
+            self.filters.search_query = scanned.clone();
+            self.search_input
+                .update(cx, |input, cx| input.set_value(scanned, Some(window), cx));
             self.feedback_banner = None;
+            cx.stop_propagation();
             cx.notify();
-            return;
-        }
-
-        if is_paste_shortcut(event) {
-            if let Some(pasted) = read_clipboard_sanitized(cx, |_| true) {
-                self.filters.search_query.push_str(&pasted);
-                self.feedback_banner = None;
-                cx.notify();
-            }
-            return;
-        }
-
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if self.filters.search_query.pop().is_some() {
-                cx.notify();
-            }
             return;
         }
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.filters.search_query.clear();
+            self.search_input
+                .update(cx, |input, cx| input.set_value("", Some(window), cx));
             self.feedback_banner = None;
-            cx.notify();
-            return;
-        }
-
-        if let Some(ch) = single_printable_char(event.keystroke.key_char.as_deref()) {
-            self.filters.search_query.push(ch);
+            cx.stop_propagation();
             cx.notify();
         }
     }
@@ -895,8 +1129,32 @@ impl DailyDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key.eq_ignore_ascii_case("tab")
+            && !self.auth_waiting_browser
+            && self.workspace_choices.is_empty()
+        {
+            let id_focused = self.auth_identifier_input.read(cx).is_focused(window);
+            let next = if event.keystroke.modifiers.shift {
+                if id_focused {
+                    self.auth_password_input.focus_handle(cx)
+                } else {
+                    self.auth_identifier_input.focus_handle(cx)
+                }
+            } else if id_focused {
+                self.auth_password_input.focus_handle(cx)
+            } else {
+                self.auth_identifier_input.focus_handle(cx)
+            };
+            window.focus(&next, cx);
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if event.keystroke.key.eq_ignore_ascii_case("enter") {
-            if !self.auth_waiting_browser && self.workspace_choices.is_empty() {
+            let input_focused = self.auth_identifier_input.read(cx).is_focused(window)
+                || self.auth_password_input.read(cx).is_focused(window);
+            if !input_focused && !self.auth_waiting_browser && self.workspace_choices.is_empty() {
                 self.trigger_start_auth(window, cx);
             }
             return;
@@ -908,6 +1166,7 @@ impl DailyDashboardView {
             } else {
                 self.set_focus_target(FocusTarget::Search, cx);
             }
+            cx.stop_propagation();
         }
     }
 
@@ -917,7 +1176,7 @@ impl DailyDashboardView {
         } else if self.auth_waiting_browser {
             "Completa el acceso en tu navegador"
         } else {
-            "Autenticación segura vía goauthentik (PKCE)"
+            "Ingresa con tus credenciales o continúa vía navegador (SSO)"
         };
 
         let mut body = div().flex().flex_col().gap_3();
@@ -991,20 +1250,53 @@ impl DailyDashboardView {
                     )),
             );
         } else {
+            let submit_label = if self.auth_submitting {
+                "Verificando…"
+            } else {
+                "Iniciar sesión"
+            };
             body = body.child(
-                div().flex().items_center().gap_2().child(render_button(
-                    p,
-                    "auth-start-btn",
-                    Some("auth-start-btn".to_string()),
-                    "Iniciar sesión con Authentik",
-                    Some(IconName::Key),
-                    ButtonVariant::Primary,
-                    ButtonSize::Md,
-                    false,
-                    cx.listener(|this, _, window, cx| {
-                        this.trigger_start_auth(window, cx);
-                    }),
-                )),
+                div()
+                    .w_full()
+                    .max_w(px(420.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.auth_identifier_input.clone())
+                    .child(self.auth_password_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(render_button(
+                                p,
+                                "auth-login-submit-btn",
+                                Some("auth-login-submit-btn".to_string()),
+                                submit_label,
+                                Some(IconName::Key),
+                                ButtonVariant::Primary,
+                                ButtonSize::Md,
+                                self.auth_submitting,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_native_login(window, cx);
+                                }),
+                            ))
+                            .child(render_button(
+                                p,
+                                "auth-start-btn",
+                                Some("auth-start-btn".to_string()),
+                                "Continuar en navegador (SSO)",
+                                Some(IconName::ArrowRight),
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                self.auth_submitting,
+                                cx.listener(|this, _, window, cx| {
+                                    this.trigger_start_auth(window, cx);
+                                }),
+                            )),
+                    ),
             );
         }
 
@@ -1012,7 +1304,7 @@ impl DailyDashboardView {
             p,
             "auth-panel",
             Some("auth-panel".to_string()),
-            "Sesión con Authentik",
+            "Iniciar sesión",
             Some(hint.into()),
             None,
             body.into_any_element(),
@@ -1224,8 +1516,6 @@ impl DailyDashboardView {
             ));
         }
 
-        let search_focused =
-            self.focus_target() == FocusTarget::Search && !self.auth_prompt_visible;
         let container_border = p.border_subtle;
         let active_kind_label = self.filters.item_kind.map(|k| match k {
             ItemKind::Consumable => "Tipo: Consumibles",
@@ -1347,20 +1637,7 @@ impl DailyDashboardView {
                         .child(loc_row),
                 )
             })
-            .child(render_embedded_search_bar(
-                p,
-                "search-filter-box",
-                &self.filters.search_query,
-                "Buscar por nombre, SKU, código o ubicación (teclea o escanea)...",
-                search_focused,
-                cx.listener(|this, _, window, cx| {
-                    this.set_focus_target(FocusTarget::Search, cx);
-                    this.focus_handle.focus(window, cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.set_search_query("", cx);
-                }),
-            ))
+            .child(self.search_input.clone())
     }
 
     fn render_row(
@@ -1568,13 +1845,37 @@ impl DailyDashboardView {
 }
 
 impl Focusable for DailyDashboardView {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.focus_target() == FocusTarget::Search {
+            self.search_input.focus_handle(cx)
+        } else {
+            self.focus_handle.clone()
+        }
     }
 }
 
 impl Render for DailyDashboardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_search_focus {
+            self.pending_search_focus = false;
+            let fh = self.search_input.focus_handle(cx);
+            window.focus(&fh, cx);
+        } else if self.pending_auth_focus {
+            self.pending_auth_focus = false;
+            let show_native_form = self.auth_prompt_visible
+                && !self.auth_waiting_browser
+                && self.workspace_choices.is_empty();
+            let fh = if show_native_form {
+                if self.auth_password_input.read(cx).is_focused(window) {
+                    self.auth_password_input.focus_handle(cx)
+                } else {
+                    self.auth_identifier_input.focus_handle(cx)
+                }
+            } else {
+                self.focus_handle.clone()
+            };
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
         let filtered = self.filtered_rows();
         let show_actionable_review = self.filters.alert_filter == AlertFilter::PendingReview
@@ -1618,8 +1919,10 @@ impl Render for DailyDashboardView {
                     ButtonVariant::Secondary,
                     ButtonSize::Sm,
                     false,
-                    cx.listener(|this, _, _, cx| {
+                    cx.listener(|this, _, window, cx| {
                         this.filters = DashboardFilterState::default();
+                        this.search_input
+                            .update(cx, |input, cx| input.set_value("", Some(window), cx));
                         cx.notify();
                     }),
                 )
@@ -1709,19 +2012,12 @@ impl Render for DailyDashboardView {
                     notice,
                 ))
             })
-            .when_some(self.feedback_banner.clone(), |root, msg| {
-                root.child(render_feedback_banner(p, None, msg))
+            .when(self.on_toast.is_none(), |root| {
+                root.when_some(self.feedback_banner.clone(), |root2, msg| {
+                    root2.child(render_feedback_banner(p, None, msg))
+                })
             })
             .child(table)
-    }
-}
-
-fn single_printable_char(key_char: Option<&str>) -> Option<char> {
-    let text = key_char?;
-    let mut chars = text.chars();
-    match (chars.next(), chars.next()) {
-        (Some(ch), None) if !ch.is_control() => Some(ch),
-        _ => None,
     }
 }
 

@@ -5,7 +5,7 @@
 
 ## T01: Componente `TextInput` con `EntityInputHandler` (caret, flechas, selección, IME/tildes, contraseña)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Crear un componente de entrada de texto con estado en `magatzem-ui` que implemente `gpui::EntityInputHandler` y `window.handle_input` sobre `gpui = "=0.3.0"`, soportando parpadeo del cursor (`F06`), navegación con flechas/Home/End (`F12`), composición nativa de tildes/dead keys en Windows (`F11`), selección de texto + `Ctrl+A/C/X/V` (`F07`) y modo enmascarado para contraseñas (`F02`).
 
@@ -31,7 +31,7 @@
 
 ## T02: Migrar las 8 vistas a `TextInput` y habilitar texto seleccionable en fichas/tablas
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Reemplazar los buffers `String` planos y los 8 métodos duplicados `handle_key_down` en las vistas de `magatzem-ui` por entidades `TextInput`, y habilitar selección/copia en textos clave de lectura (SKU, códigos, notas, incidencias, `F07`).
 
@@ -60,7 +60,7 @@
 
 ## T03: Capa global de Modales cubriendo sidebar (`F04`) y sistema global de Toasts flotantes (`F16`, `F28`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Elevar el montaje de los modales activos al nivel raíz de `DesktopRootView` para que el scrim oscuro cubra también la barra lateral izquierda (`F04`), e implementar un sistema global de notificaciones **Toast** flotantes con autocierre y descarte manual, filtrando mensajes vacíos/blancos para eliminar los banners inline molestos y el banner rojo vacío (`F16`, `F28`, `F15`).
 
@@ -88,7 +88,7 @@
 
 ## T04: Componentes reutilizables `SearchableCombobox` (`F10`) y `TablePagination` (`F22`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Crear el componente `SearchableCombobox` (input buscable con menú desplegable filtrado en overlay, `F10`) y el componente `TablePagination` (paginador reutilizable con límite por defecto de **20 ítems por página** y selector configurable, `F22`).
 
@@ -122,7 +122,7 @@
 
 ## T05: Vendoring `contracts/api-v1/`, migración SQLite `0005` y projector
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Sincronizar `contracts/api-v1/` desde `magatzem-api` (incluyendo `/v1/auth/*`, `/v1/categories`, `level`/`position`, `discrepancyIncidentId`, `resolutionNote`), actualizar DTOs en `magatzem-core`/`magatzem-sync`, y crear la migración SQLite `0005_categories_locations_incidents.sql` junto con las actualizaciones en `projector.rs` y `queries.rs`.
 
@@ -151,7 +151,7 @@
 
 ## T06: Cliente `magatzem-sync` para `/v1/auth/{login,refresh,logout}`, `event: revoked` en SSE y limpieza segura
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Implementar en `magatzem-sync` las llamadas a `POST /v1/auth/login`, `POST /v1/auth/refresh` y `POST /v1/auth/logout`, consolidar el almacenamiento fragmentado en `KeyringSessionStore`, gestionar `event: revoked` en `sse.rs` para disparar refresco antes de marcar expiración, y registrar el motivo exacto de fallo de sesión en `sync_worker.rs` (`F01`, `F02`).
 
@@ -180,7 +180,7 @@
 
 ## T07: Pantalla de Login nativo integrada en `magatzem-desktop` / `magatzem-ui` sin navegador externo
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Crear la vista de inicio de sesión nativa dentro de la aplicación (usuario/correo + contraseña enmascarada con `TextInput`) conectada a `SyncWorkerCommand::LoginWithCredentials`, eliminando la apertura obligatoria del navegador externo para el flujo principal (`F02`).
 
@@ -206,8 +206,8 @@
 ---
 
 ## C02: After T05-T07
-- [ ] `cargo test -p magatzem-storage -p magatzem-sync -p magatzem-ui --locked` pasa
-- [ ] Login nativo y renovación automática de token verificados sin navegador externo
+- [x] `cargo test -p magatzem-storage -p magatzem-sync -p magatzem-ui --locked` pasa
+- [x] Login nativo y renovación automática de token verificados sin navegador externo
 - [ ] User review is complete
 
 ---

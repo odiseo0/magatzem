@@ -2,19 +2,19 @@
 //! and outbox wire envelopes. No I/O or `Storage` locking happens here.
 
 use magatzem_storage::{
-    BatchProjection, ClaimedOutboxOperation, CycleCountAbcScope, CycleCountProjection,
-    CycleCountStatus, IncidentProjection, ItemProjection, ItemUomProjection, LocationProjection,
-    MovementProjection, RestockOrderItemProjection, RestockOrderProjection, RestockOrderStatus,
-    RfidTagProjection, SnapshotProjection, StockBalanceProjection, SupplierProjection,
-    SyncChangeEntity, WorkspaceContextProjection,
+    BatchProjection, CategoryProjection, ClaimedOutboxOperation, CycleCountAbcScope,
+    CycleCountProjection, CycleCountStatus, IncidentProjection, ItemProjection, ItemUomProjection,
+    LocationProjection, MovementProjection, RestockOrderItemProjection, RestockOrderProjection,
+    RestockOrderStatus, RfidTagProjection, SnapshotProjection, StockBalanceProjection,
+    SupplierProjection, SyncChangeEntity, WorkspaceContextProjection,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use crate::contracts::{
-    BatchDto, CycleCountAbcScopeDto, CycleCountDto, CycleCountStatusDto, IncidentDto, ItemDto,
-    ItemUomDto, LocationDto, MovementDto, RestockOrderDto, RestockOrderItemDto,
+    BatchDto, CategoryDto, CycleCountAbcScopeDto, CycleCountDto, CycleCountStatusDto, IncidentDto,
+    ItemDto, ItemUomDto, LocationDto, MovementDto, RestockOrderDto, RestockOrderItemDto,
     RestockOrderStatusDto, RfidTagDto, StockBalanceDto, SupplierDto, SyncChangeKindDto,
     SyncChangeLogDto, SyncOperationEnvelope, SyncSnapshotResponse, WorkspaceCurrentDto,
 };
@@ -65,6 +65,12 @@ pub fn map_snapshot(resp: SyncSnapshotResponse) -> SyncResult<SnapshotProjection
     for dto in resp.locations {
         ensure_workspace(ws_id, dto.workspace_id, "location")?;
         locations.push(map_location(dto)?);
+    }
+
+    let mut categories = Vec::with_capacity(resp.categories.len());
+    for dto in resp.categories {
+        ensure_workspace(ws_id, dto.workspace_id, "category")?;
+        categories.push(map_category(dto));
     }
 
     let mut suppliers = Vec::with_capacity(resp.suppliers.len());
@@ -138,6 +144,7 @@ pub fn map_snapshot(resp: SyncSnapshotResponse) -> SyncResult<SnapshotProjection
         cursor: resp.cursor,
         snapshot_at: resp.generated_at,
         locations,
+        categories,
         suppliers,
         items,
         item_uoms,
@@ -180,6 +187,14 @@ pub fn map_change_log(
         }
         ("location" | "locations", SyncChangeKindDto::Delete) => {
             Ok(Some(SyncChangeEntity::DeleteLocation { id: entity_id }))
+        }
+        ("category" | "categories", SyncChangeKindDto::Upsert) => {
+            let dto: CategoryDto = decode_payload(payload, &entity)?;
+            ensure_workspace(expected_workspace_id, dto.workspace_id, &entity)?;
+            Ok(Some(SyncChangeEntity::UpsertCategory(map_category(dto))))
+        }
+        ("category" | "categories", SyncChangeKindDto::Delete) => {
+            Ok(Some(SyncChangeEntity::DeleteCategory { id: entity_id }))
         }
         ("supplier" | "suppliers", SyncChangeKindDto::Upsert) => {
             let dto: SupplierDto = decode_payload(payload, &entity)?;
@@ -578,6 +593,18 @@ fn map_cycle_count(dto: CycleCountDto) -> CycleCountProjection {
     }
 }
 
+fn map_category(dto: CategoryDto) -> CategoryProjection {
+    CategoryProjection {
+        id: dto.id,
+        workspace_id: dto.workspace_id,
+        name: dto.name,
+        status: dto.status,
+        version: dto.version,
+        created_at: dto.created_at,
+        updated_at: dto.updated_at,
+    }
+}
+
 fn map_incident(dto: IncidentDto) -> IncidentProjection {
     IncidentProjection {
         id: dto.id,
@@ -591,6 +618,7 @@ fn map_incident(dto: IncidentDto) -> IncidentProjection {
         unknown_epc: dto.unknown_epc,
         photo_media_id: dto.photo_media_id,
         notes: dto.notes,
+        resolution_note: dto.resolution_note,
         status: dto.status,
         actor_user_id: dto.actor_user_id,
         resolved_by_user_id: dto.resolved_by_user_id,
@@ -664,6 +692,15 @@ mod tests {
                 map_y: Some("-3.25".to_string()),
                 status: EntityStatus::Active,
                 version: 1,
+                updated_at: ts.clone(),
+            }],
+            categories: vec![CategoryDto {
+                id: Uuid::now_v7(),
+                workspace_id: ws_id,
+                name: "EPP".to_string(),
+                status: EntityStatus::Active,
+                version: 1,
+                created_at: ts.clone(),
                 updated_at: ts.clone(),
             }],
             suppliers: vec![SupplierDto {
@@ -836,6 +873,7 @@ mod tests {
                 unknown_epc: None,
                 photo_media_id: None,
                 notes: Some("Leve".to_string()),
+                resolution_note: Some("Sustituido".to_string()),
                 status: IncidentStatus::Open,
                 actor_user_id: None,
                 resolved_by_user_id: None,
@@ -849,6 +887,8 @@ mod tests {
         assert_eq!(projected.locations[0].map_x, Some(12.5));
         assert_eq!(projected.locations[0].map_y, Some(-3.25));
         assert_eq!(projected.locations.len(), 1);
+        assert_eq!(projected.categories.len(), 1);
+        assert_eq!(projected.categories[0].name, "EPP");
         assert_eq!(projected.suppliers.len(), 1);
         assert_eq!(projected.items.len(), 1);
         assert_eq!(projected.item_uoms.len(), 1);
@@ -860,6 +900,10 @@ mod tests {
         assert_eq!(projected.restock_order_items.len(), 1);
         assert_eq!(projected.cycle_counts.len(), 1);
         assert_eq!(projected.incidents.len(), 1);
+        assert_eq!(
+            projected.incidents[0].resolution_note.as_deref(),
+            Some("Sustituido")
+        );
 
         let mut bad_snap = snap;
         bad_snap.locations[0].workspace_id = Uuid::now_v7();

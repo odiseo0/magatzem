@@ -142,10 +142,15 @@ async fn incidents_view_lists_all_items_preserves_draft_on_error_and_ignores_bar
     view.update(&mut cx, |v, cx| {
         v.set_focus_field(IncidentFocusField::Notes, cx);
     });
+    cx.run_until_parked();
     for ch in ["F", "a", "l", "t", "a"] {
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                PlatformInput::KeyDown(key_event(ch, Some(ch), Modifiers::none())),
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: ch.to_string(),
+                    key_char: Some(ch.to_string()),
+                },
                 cx,
             );
         })
@@ -172,6 +177,7 @@ async fn incidents_view_lists_all_items_preserves_draft_on_error_and_ignores_bar
         );
     })
     .unwrap();
+    cx.run_until_parked();
     view.read_with(&cx, |v, _| {
         assert_eq!(v.focus_field(), IncidentFocusField::ItemFilter);
     });
@@ -181,6 +187,7 @@ async fn incidents_view_lists_all_items_preserves_draft_on_error_and_ignores_bar
         cx.write_to_clipboard(ClipboardItem::new_string(" stock\nurgente".to_string()));
     });
     view.update(&mut cx, |v, cx| v.set_focus_field(IncidentFocusField::Notes, cx));
+    cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
         window.dispatch_event(
             PlatformInput::KeyDown(key_event("v", None, Modifiers::control())),
@@ -188,6 +195,7 @@ async fn incidents_view_lists_all_items_preserves_draft_on_error_and_ignores_bar
         );
     })
     .unwrap();
+    cx.run_until_parked();
     view.read_with(&cx, |v, _| {
         assert_eq!(v.draft_notes(), "Falta stock urgente");
     });
@@ -329,15 +337,21 @@ async fn item_detail_view_opens_transfer_batch_and_quarantine_modals(
     view.update(&mut cx, |v, cx| {
         v.set_focus_field(ItemDetailFocusField::TransferReason, cx);
     });
+    cx.run_until_parked();
     for ch in ["U", "r", "g"] {
         cx.update_window(window.into(), |_, window, cx| {
-            window.dispatch_event(
-                PlatformInput::KeyDown(key_event(ch, Some(ch), Modifiers::none())),
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: ch.to_string(),
+                    key_char: Some(ch.to_string()),
+                },
                 cx,
             );
         })
         .unwrap();
     }
+    cx.run_until_parked();
     view.update_in(&mut cx, |v, window, cx| {
         assert!(v.submit_transfer(window, cx));
         assert_eq!(v.active_modal(), None);
@@ -358,4 +372,127 @@ async fn item_detail_view_opens_transfer_batch_and_quarantine_modals(
         assert_eq!(v.active_modal(), None);
         assert_eq!(v.feedback(), None);
     });
+}
+
+#[gpui::test]
+async fn incidents_notes_text_input_handles_spanish_accents_select_all_and_arrows(
+    cx: &mut gpui::TestAppContext,
+) {
+    let data = IncidentsData {
+        permissions: WorkspacePermissions::owner_all(),
+        items: vec![],
+        locations: vec![],
+        incidents: vec![],
+    };
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| IncidentsView::new(data, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut cx).unwrap();
+
+    view.update(&mut cx, |v, cx| v.open_create_modal(cx));
+    cx.run_until_parked();
+
+    for ch in "Apareció daño en cañería".chars() {
+        let s = ch.to_string();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::none(),
+                    key: s.clone(),
+                    key_char: Some(s),
+                },
+                cx,
+            );
+        })
+        .unwrap();
+    }
+    cx.run_until_parked();
+    view.read_with(&cx, |v, _| {
+        assert_eq!(v.draft_notes(), "Apareció daño en cañería");
+    });
+
+    // Home + Left/Right + Ctrl+A replace all via native TextInput selection.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.dispatch_event(
+            PlatformInput::KeyDown(key_event("a", None, Modifiers::control())),
+            cx,
+        );
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: "O".to_string(),
+                key_char: Some("O".to_string()),
+            },
+            cx,
+        );
+        window.dispatch_keystroke(
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: "K".to_string(),
+                key_char: Some("K".to_string()),
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(&cx, |v, _| {
+        assert_eq!(v.draft_notes(), "OK");
+    });
+}
+
+#[gpui::test]
+async fn incidents_unknown_epc_is_copyable_and_writes_clipboard(cx: &mut gpui::TestAppContext) {
+    let inc_id = Uuid::now_v7();
+    let data = IncidentsData {
+        permissions: WorkspacePermissions::owner_all(),
+        items: vec![],
+        locations: vec![],
+        incidents: vec![IncidentVm {
+            id: inc_id,
+            kind: IncidentKindVm::UnknownRfidTag,
+            item_name: None,
+            location_name: Some("Muelle".to_string()),
+            notes: None,
+            status: IncidentStatusVm::Open,
+            photo_media_id: None,
+            unknown_epc: Some("E280117000000201".to_string()),
+            created_at: "2026-12-21T10:00:00Z".to_string(),
+        }],
+    };
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| IncidentsView::new(data, cx))
+            })
+        })
+        .await
+        .unwrap();
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    let copy_sel: &'static str = Box::leak(format!("inc-notes-{inc_id}-copy").into_boxed_str());
+    let btn_bounds = cx
+        .debug_bounds(copy_sel)
+        .expect("unknown_epc row must render copy button when notes are empty");
+    let win_bounds = cx.update(|window, _| window.bounds());
+    let btn = btn_bounds.center();
+    cx.simulate_click(btn, Modifiers::none());
+    cx.run_until_parked();
+
+    let copied = cx.update(|_window, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    let fb = view.read_with(&cx, |v, _| v.feedback().map(str::to_string));
+    assert_eq!(
+        copied.as_deref(),
+        Some("E280117000000201"),
+        "win={win_bounds:?} btn={btn_bounds:?} fb={fb:?}"
+    );
+    assert_eq!(fb.as_deref(), Some("EPC copiado al portapapeles."));
 }

@@ -38,11 +38,12 @@ pub use outbox::{
     StockDeltaIntent,
 };
 pub use projector::{
-    BatchProjection, CycleCountAbcScope, CycleCountProjection, CycleCountStatus, EntityStatus,
-    IncidentProjection, IncidentStatus, IncidentType, ItemProjection, ItemUomProjection,
-    LocationProjection, MovementProjection, RestockOrderItemProjection, RestockOrderProjection,
-    RestockOrderStatus, RfidTagProjection, SnapshotProjection, StockBalanceProjection,
-    SupplierProjection, SyncChangeEntity, SyncReceiptResolution, WorkspaceContextProjection,
+    BatchProjection, CategoryProjection, CycleCountAbcScope, CycleCountProjection,
+    CycleCountStatus, EntityStatus, IncidentProjection, IncidentStatus, IncidentType,
+    ItemProjection, ItemUomProjection, LocationProjection, MovementProjection,
+    RestockOrderItemProjection, RestockOrderProjection, RestockOrderStatus, RfidTagProjection,
+    SnapshotProjection, StockBalanceProjection, SupplierProjection, SyncChangeEntity,
+    SyncReceiptResolution, WorkspaceContextProjection,
 };
 pub use queries::{
     AlertSummary, CycleCountItemRow, DashboardBundle, DashboardItemRow, DashboardQuery,

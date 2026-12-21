@@ -36,6 +36,34 @@
       "conflictNotes": "Requiere expectedVersion; devuelve VERSION_CONFLICT ante desfase de versión."
     },
     {
+      "action": "CreateCategory",
+      "mode": "offline_and_online",
+      "implementedInPhase": 2,
+      "syncBatchSupported": true,
+      "requiredPermissions": [
+        "inventory_manage"
+      ],
+      "requiredScopes": [
+        "inventory:manage"
+      ],
+      "payloadSchemaRef": "schemas.json#/$defs/SyncCreateCategoryPayload",
+      "conflictNotes": "Valida unicidad case-insensitive lower(btrim(name)) por workspace."
+    },
+    {
+      "action": "UpdateCategory",
+      "mode": "offline_and_online",
+      "implementedInPhase": 2,
+      "syncBatchSupported": true,
+      "requiredPermissions": [
+        "inventory_manage"
+      ],
+      "requiredScopes": [
+        "inventory:manage"
+      ],
+      "payloadSchemaRef": "schemas.json#/$defs/SyncUpdateCategoryPayload",
+      "conflictNotes": "Requiere expectedVersion; renombrar propaga el cambio a los artículos del workspace en la misma transacción."
+    },
+    {
       "action": "CreateSupplier",
       "mode": "offline_and_online",
       "implementedInPhase": 1,

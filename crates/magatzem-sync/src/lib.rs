@@ -12,7 +12,7 @@ pub mod reconcile;
 pub mod session_store;
 pub mod sse;
 
-pub use auth::{AuthManager, TokenRefreshRequest, TokenRefresher};
+pub use auth::{AuthManager, TokenRefreshRequest, TokenRefreshTarget, TokenRefresher};
 pub use oidc::{
     LoopbackCallbackListener, OidcFlowConfig, PkceChallenge, PreparedOidcLogin, build_authorize_url,
     discover_oidc, exchange_authorization_code, pkce_s256_challenge, refresh_oidc_token,
@@ -37,7 +37,7 @@ pub use reconcile::{
 };
 pub use session_store::{
     DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, InMemorySessionStore, KeyringSessionStore,
-    SessionStore, StoredSession,
+    SessionAuthMode, SessionStore, StoredSession,
 };
 pub use sse::{BackoffPolicy, SseClient, SseConfig, SseEvent, SseExitReason, SseFrame, SseParser, StopSignal};
 use serde::{Deserialize, Serialize};

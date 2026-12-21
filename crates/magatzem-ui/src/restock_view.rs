@@ -2,9 +2,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, ClipboardItem, Context, ElementId, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::whatsapp::{
     RestockOrderLine, SupplierRestockGroup, UomPackDisplay, format_whatsapp_order,
@@ -13,12 +13,13 @@ use magatzem_core::{CountingUnit, WorkspacePermissions};
 use uuid::Uuid;
 
 use crate::components::{
-    ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, render_button,
-    render_empty_state, render_feedback_banner, render_kpi_tile, render_modal, render_page_header,
-    render_section_panel, render_section_panel_flush, render_segmented_tab, render_status_badge,
-    render_table_columns_header, render_table_scroll_wrap, render_tech_tag, table_min_width_px,
+    ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn, TextInput,
+    TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_button, render_empty_state, render_feedback_banner, render_kpi_tile, render_modal,
+    render_page_header, render_section_panel, render_section_panel_flush, render_segmented_tab,
+    render_status_badge, render_table_columns_header, render_table_scroll_wrap, render_tech_tag,
+    table_min_width_px,
 };
-use crate::components::render_numeric_input;
 use crate::dashboard::unit_label_es;
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
 use crate::icons::IconName;
@@ -171,9 +172,13 @@ pub struct RestockView {
     focus_handle: FocusHandle,
     data: RestockData,
     focus_field: RestockFocusField,
+    line_qty_inputs: Vec<Vec<Entity<TextInput>>>,
+    pending_focus: bool,
     printable_preview: Option<String>,
     show_preview_modal: bool,
+    host_renders_modals: bool,
     feedback: Option<SharedString>,
+    on_toast: Option<ToastSink>,
     on_save_order: Option<SaveRestockOrderHandler>,
     on_send_order: Option<SendRestockOrderHandler>,
     on_open_receiving: Option<OpenReceivingOrderHandler>,
@@ -182,17 +187,187 @@ pub struct RestockView {
 impl RestockView {
     #[must_use]
     pub fn new(data: RestockData, cx: &mut Context<Self>) -> Self {
-        Self {
+        let mut view = Self {
             focus_handle: cx.focus_handle(),
             data,
             focus_field: RestockFocusField::None,
+            line_qty_inputs: Vec::new(),
+            pending_focus: false,
             printable_preview: None,
             show_preview_modal: false,
+            host_renders_modals: false,
             feedback: None,
+            on_toast: None,
             on_save_order: None,
             on_send_order: None,
             on_open_receiving: None,
+        };
+        view.rebuild_line_inputs(cx);
+        view
+    }
+
+    fn rebuild_line_inputs(&mut self, cx: &mut Context<Self>) {
+        self.line_qty_inputs = self
+            .data
+            .suggestion_groups
+            .iter()
+            .enumerate()
+            .map(|(g_idx, group)| {
+                group
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(l_idx, line)| {
+                        let weak = cx.weak_entity();
+                        let initial = line.suggested_qty_text.clone();
+                        let id = ElementId::Name(format!("restock-qty-{g_idx}-{l_idx}").into());
+                        let selector = format!("restock-qty-{g_idx}-{l_idx}");
+                        cx.new(|cx| {
+                            let input_id = cx.entity_id();
+                            TextInput::new(id, "0", cx)
+                                .with_debug_selector(selector)
+                                .with_style(TextInputStyle::Numeric)
+                                .with_filter(InputFilter::Integer)
+                                .with_initial_value(initial)
+                                .on_change(move |_text, _window, cx| {
+                                    let weak = weak.clone();
+                                    cx.defer(move |cx| {
+                                        let _ = weak.update(cx, |this, cx| {
+                                            if let Some(inp) = this
+                                                .line_qty_inputs
+                                                .get(g_idx)
+                                                .and_then(|v| v.get(l_idx))
+                                                .filter(|e| e.entity_id() == input_id)
+                                            {
+                                                let val = inp.read(cx).value().to_string();
+                                                if let Some(g) =
+                                                    this.data.suggestion_groups.get_mut(g_idx)
+                                                    && let Some(l) = g.items.get_mut(l_idx)
+                                                {
+                                                    l.suggested_qty_text = val;
+                                                    cx.notify();
+                                                }
+                                            }
+                                        });
+                                    });
+                                })
+                        })
+                    })
+                    .collect()
+            })
+            .collect();
+    }
+
+    fn flush_group_inputs(&mut self, group_idx: usize, cx: &App) {
+        if let (Some(group), Some(inputs)) = (
+            self.data.suggestion_groups.get_mut(group_idx),
+            self.line_qty_inputs.get(group_idx),
+        ) {
+            for (line, inp) in group.items.iter_mut().zip(inputs.iter()) {
+                line.suggested_qty_text = inp.read(cx).value().to_string();
+            }
         }
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
+        self.on_toast = Some(sink);
+        self
+    }
+
+    /// Renders the currently open preview modal for host-level mounting.
+    pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = active_palette(cx);
+        let modal_el = self.render_preview_modal(p, cx)?;
+        Some(
+            div()
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(modal_el)
+                .into_any_element(),
+        )
+    }
+
+    fn render_preview_modal(
+        &self,
+        p: WarehousePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.show_preview_modal {
+            return None;
+        }
+        let txt = self.printable_preview.clone()?;
+        let txt_copy = txt.clone();
+        let body = div()
+            .p_3()
+            .rounded_sm()
+            .border_1()
+            .border_color(p.border_subtle)
+            .bg(p.elevated_bg)
+            .font_family(FONT_UI)
+            .font_features(tabular_nums())
+            .text_size(px(TYPE_CAPTION))
+            .line_height(px(20.0))
+            .text_color(p.text_primary)
+            .child(txt)
+            .into_any_element();
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(render_button(
+                p,
+                "restock-preview-copy",
+                None,
+                "Copiar texto",
+                Some(IconName::Copy),
+                ButtonVariant::Primary,
+                ButtonSize::Md,
+                false,
+                cx.listener(move |this, _, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(txt_copy.clone()));
+                    this.show_preview_modal = false;
+                    this.set_feedback(Some("Pedido copiado al portapapeles.".into()), cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "restock-preview-close",
+                None,
+                "Cerrar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_preview_modal(cx);
+                }),
+            ))
+            .into_any_element();
+
+        Some(
+            render_modal(
+                p,
+                "restock-printable-preview",
+                Some("restock-printable-preview".to_string()),
+                "Vista previa imprimible",
+                Some("Texto listo para enviar por WhatsApp, correo o imprimir.".into()),
+                560.0,
+                body,
+                footer,
+                cx.listener(|this, _, _, cx| {
+                    this.close_preview_modal(cx);
+                }),
+            )
+            .into_any_element(),
+        )
     }
 
     #[must_use]
@@ -216,11 +391,21 @@ impl RestockView {
     pub fn replace_data(&mut self, data: RestockData, cx: &mut Context<Self>) {
         self.data = data;
         self.focus_field = RestockFocusField::None;
+        self.rebuild_line_inputs(cx);
         cx.notify();
     }
 
     pub fn set_feedback(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
-        self.feedback = message;
+        let normalized = normalize_feedback_message(message);
+        self.feedback = normalized.clone();
+        if let Some(msg) = normalized {
+            emit_toast_deferred(
+                self.on_toast.as_ref(),
+                infer_toast_tone(msg.as_ref()),
+                msg.as_ref(),
+                cx,
+            );
+        }
         cx.notify();
     }
 
@@ -271,7 +456,14 @@ impl RestockView {
         if let Some(group) = self.data.suggestion_groups.get_mut(group_idx)
             && let Some(line) = group.items.get_mut(line_idx)
         {
-            line.suggested_qty_text = qty_text;
+            line.suggested_qty_text = qty_text.clone();
+            if let Some(inp) = self
+                .line_qty_inputs
+                .get(group_idx)
+                .and_then(|v| v.get(line_idx))
+            {
+                inp.update(cx, |i, cx| i.set_value(qty_text, None, cx));
+            }
             cx.notify();
         }
     }
@@ -314,30 +506,40 @@ impl RestockView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.flush_group_inputs(group_idx, cx);
         let Some(text) = self.build_whatsapp_text(group_idx) else {
-            self.feedback = Some("Incluye al menos un artículo con cantidad > 0 para copiar.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Incluye al menos un artículo con cantidad > 0 para copiar.".into()),
+                cx,
+            );
             return false;
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         self.printable_preview = Some(text);
-        self.feedback = Some("Pedido copiado al portapapeles para WhatsApp.".into());
-        cx.notify();
+        self.set_feedback(Some("Pedido copiado al portapapeles para WhatsApp.".into()), cx);
         true
     }
 
     pub fn toggle_printable_preview(&mut self, group_idx: usize, cx: &mut Context<Self>) {
         if self.show_preview_modal {
             self.show_preview_modal = false;
-        } else if let Some(txt) = self.build_whatsapp_text(group_idx) {
-            self.printable_preview = Some(txt);
-            self.show_preview_modal = true;
-            self.focus_field = RestockFocusField::None;
-            self.feedback = None;
+            cx.notify();
         } else {
-            self.feedback = Some("Incluye al menos un artículo con cantidad > 0 para previsualizar.".into());
+            self.flush_group_inputs(group_idx, cx);
+            if let Some(txt) = self.build_whatsapp_text(group_idx) {
+                self.printable_preview = Some(txt);
+                self.show_preview_modal = true;
+                self.focus_field = RestockFocusField::None;
+                self.pending_focus = true;
+                self.feedback = None;
+                cx.notify();
+            } else {
+                self.set_feedback(
+                    Some("Incluye al menos un artículo con cantidad > 0 para previsualizar.".into()),
+                    cx,
+                );
+            }
         }
-        cx.notify();
     }
 
     pub fn submit_draft_for_group(
@@ -347,21 +549,25 @@ impl RestockView {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback =
-                Some("Sin permiso 'inventory_manage' para crear borradores de reposición.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para crear borradores de reposición.".into()),
+                cx,
+            );
             return false;
         }
+        self.flush_group_inputs(group_idx, cx);
         let Some(group) = self.data.suggestion_groups.get(group_idx) else {
             return false;
         };
         let mut lines = Vec::new();
         for it in &group.items {
             let Ok(qty) = it.suggested_qty_text.trim().parse::<u32>() else {
-                self.feedback = Some(
-                    format!("Cantidad inválida para '{}': usa un entero.", it.item_name).into(),
+                self.set_feedback(
+                    Some(
+                        format!("Cantidad inválida para '{}': usa un entero.", it.item_name).into(),
+                    ),
+                    cx,
                 );
-                cx.notify();
                 return false;
             };
             if qty > 0 {
@@ -375,8 +581,10 @@ impl RestockView {
             }
         }
         if lines.is_empty() {
-            self.feedback = Some("Selecciona al menos una cantidad > 0 para guardar borrador.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Selecciona al menos una cantidad > 0 para guardar borrador.".into()),
+                cx,
+            );
             return false;
         }
         let req = SaveRestockOrderRequest {
@@ -400,9 +608,10 @@ impl RestockView {
         cx: &mut Context<Self>,
     ) -> bool {
         if !self.data.permissions.can_manage() {
-            self.feedback =
-                Some("Sin permiso 'inventory_manage' para marcar órdenes como enviadas.".into());
-            cx.notify();
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para marcar órdenes como enviadas.".into()),
+                cx,
+            );
             return false;
         }
         self.feedback = None;
@@ -434,55 +643,19 @@ impl RestockView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             if self.show_preview_modal {
                 self.close_preview_modal(cx);
-                return;
-            }
-            self.focus_field = RestockFocusField::None;
-            cx.notify();
-            return;
-        }
-        if self.show_preview_modal {
-            return;
-        }
-        let RestockFocusField::LineQty {
-            group_idx,
-            line_idx,
-        } = self.focus_field
-        else {
-            return;
-        };
-        if event.keystroke.key.eq_ignore_ascii_case("backspace") {
-            if let Some(g) = self.data.suggestion_groups.get_mut(group_idx)
-                && let Some(l) = g.items.get_mut(line_idx)
-                && l.suggested_qty_text.pop().is_some()
-            {
+            } else {
+                self.focus_field = RestockFocusField::None;
+                let fh = self.focus_handle.clone();
+                window.focus(&fh, cx);
                 cx.notify();
             }
-            return;
-        }
-        if (event.keystroke.modifiers.control
-            || event.keystroke.modifiers.alt
-            || event.keystroke.modifiers.platform)
-            && !event.prefer_character_input
-        {
-            return;
-        }
-        if let Some(text) = event.keystroke.key_char.as_deref()
-            && !text.is_empty()
-            && text.chars().all(|c| c.is_ascii_digit())
-            && let Some(g) = self.data.suggestion_groups.get_mut(group_idx)
-            && let Some(l) = g.items.get_mut(line_idx)
-        {
-            if l.suggested_qty_text == "0" {
-                l.suggested_qty_text.clear();
-            }
-            l.suggested_qty_text.push_str(text);
-            cx.notify();
+            cx.stop_propagation();
         }
     }
 
@@ -561,7 +734,12 @@ impl Focusable for RestockView {
 }
 
 impl Render for RestockView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.pending_focus {
+            self.pending_focus = false;
+            let fh = self.focus_handle.clone();
+            window.focus(&fh, cx);
+        }
         let p = active_palette(cx);
 
         let suggested_items_total: usize = self
@@ -666,13 +844,6 @@ impl Render for RestockView {
                     .child(render_table_columns_header(p, &sug_cols));
                 let total_lines = group.items.len();
                 for (l_idx, line) in group.items.iter().enumerate() {
-                    let focused = matches!(
-                        self.focus_field,
-                        RestockFocusField::LineQty {
-                            group_idx,
-                            line_idx
-                        } if group_idx == g_idx && line_idx == l_idx
-                    );
                     let unit_text = unit_label_es(line.base_unit, line.par_level);
                     lines_table = lines_table.child(
                         div()
@@ -765,23 +936,13 @@ impl Render for RestockView {
                                     .items_center()
                                     .justify_end()
                                     .gap_2()
-                                    .child(render_numeric_input(
-                                        p,
-                                        ElementId::Name(
-                                            format!("restock-qty-{g_idx}-{l_idx}").into(),
-                                        ),
-                                        None,
-                                        &line.suggested_qty_text,
-                                        focused,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.focus_field = RestockFocusField::LineQty {
-                                                group_idx: g_idx,
-                                                line_idx: l_idx,
-                                            };
-                                            this.focus_handle.focus(window, cx);
-                                            cx.notify();
-                                        }),
-                                    ))
+                                    .when_some(
+                                        self.line_qty_inputs
+                                            .get(g_idx)
+                                            .and_then(|v| v.get(l_idx))
+                                            .cloned(),
+                                        |el, inp| el.child(inp),
+                                    )
                                     .child(
                                         div()
                                             .font_family(FONT_UI)
@@ -1069,74 +1230,10 @@ impl Render for RestockView {
             }
         }
 
-        let preview_modal = if self.show_preview_modal {
-            self.printable_preview.clone().map(|txt| {
-                let txt_copy = txt.clone();
-                let body = div()
-                    .p_3()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.elevated_bg)
-                    .font_family(FONT_UI)
-                    .font_features(tabular_nums())
-                    .text_size(px(TYPE_CAPTION))
-                    .line_height(px(20.0))
-                    .text_color(p.text_primary)
-                    .child(txt)
-                    .into_any_element();
-                let footer = div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(render_button(
-                        p,
-                        "restock-preview-copy",
-                        None,
-                        "Copiar texto",
-                        Some(IconName::Copy),
-                        ButtonVariant::Primary,
-                        ButtonSize::Md,
-                        false,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(txt_copy.clone()));
-                            this.feedback = Some("Pedido copiado al portapapeles.".into());
-                            this.show_preview_modal = false;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(render_button(
-                        p,
-                        "restock-preview-close",
-                        None,
-                        "Cerrar",
-                        Some(IconName::X),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Md,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_preview_modal(cx);
-                        }),
-                    ))
-                    .into_any_element();
-
-                render_modal(
-                    p,
-                    "restock-printable-preview",
-                    Some("restock-printable-preview".to_string()),
-                    "Vista previa imprimible",
-                    Some("Texto listo para enviar por WhatsApp, correo o imprimir.".into()),
-                    560.0,
-                    body,
-                    footer,
-                    cx.listener(|this, _, _, cx| {
-                        this.close_preview_modal(cx);
-                    }),
-                )
-                .into_any_element()
-            })
-        } else {
+        let preview_modal = if self.host_renders_modals {
             None
+        } else {
+            self.render_preview_modal(p, cx)
         };
 
         div()
@@ -1167,8 +1264,10 @@ impl Render for RestockView {
                     ))
                     .child(self.render_workflow_guide(p))
                     .child(kpi_strip)
-                    .when_some(self.feedback.clone(), |el, msg| {
-                        el.child(render_feedback_banner(p, None, msg))
+                    .when(self.on_toast.is_none(), |el| {
+                        el.when_some(self.feedback.clone(), |el2, msg| {
+                            el2.child(render_feedback_banner(p, None, msg))
+                        })
                     })
                     .child(cards)
                     .child(render_section_panel_flush(

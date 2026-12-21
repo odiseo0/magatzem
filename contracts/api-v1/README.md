@@ -9,7 +9,7 @@
 - `openapi.json` — Especificación OpenAPI 3.1.0 de todas las rutas, parámetros y esquemas REST/Sync v1.
 - `schemas.json` — Definiciones JSON Schema (`$defs`) de DTOs, enums, `DecimalCoord`, analítica, RBAC, Media y recibos.
 - `error-codes.json` — Catálogo de `ErrorCode` HTTP/Sync (`12` códigos + fallback `INTERNAL_ERROR`).
-- `sync-operations.json` — Límites de lote y catálogo de las `24` acciones de sincronización (`19` acciones offline batch Fase 1 + Fase 2 y `5` acciones `online_only`).
+- `sync-operations.json` — Límites de lote y catálogo de las `26` acciones de sincronización (`21` acciones offline batch Fase 1 + Fase 2, incluyendo `CreateCategory` y `UpdateCategory`, y `5` acciones `online_only`).
 
 ## Frontera de Propiedad (Sin Monorepo)
 
