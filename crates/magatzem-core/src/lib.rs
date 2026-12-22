@@ -1,11 +1,19 @@
 //! Pure offline-first warehouse domain rules and API v1 contract types for `magatzem`.
 
+pub mod catalog_codes;
 pub mod cycle_count;
 pub mod fefo;
 pub mod stock;
 pub mod types;
 pub mod uom;
 pub mod whatsapp;
+
+pub use catalog_codes::{
+    LocationHierarchyNode, build_location_index, ean13_check_digit, format_location_breadcrumb,
+    format_location_breadcrumb_with_index, generate_internal_barcode, generate_item_sku,
+    location_type_prefix, normalize_decimal_money, sort_locations_as_tree, suggest_location_code,
+    suggested_child_location_type,
+};
 
 pub use cycle_count::{
     CycleCountError, CycleCountEvaluation, CycleCountResolution, evaluate_cycle_count_line,

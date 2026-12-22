@@ -15,6 +15,8 @@ pub const META_DEVICE_ID: &str = "device_id";
 pub const META_LAST_SSE_EVENT_ID: &str = "last_sse_event_id";
 /// Key in `local_meta` binding this SQLite store to a single authoritative remote workspace.
 pub const META_BOUND_WORKSPACE_ID: &str = "bound_workspace_id";
+/// Key in `local_meta` storing the user's preferred table page size (`20`, `50`, or `100`).
+pub const META_TABLE_PAGE_SIZE: &str = "table_page_size";
 
 const BUSY_TIMEOUT_MS: i64 = 5000;
 // SQLite maps `synchronous = NORMAL` to integer code `1` in PRAGMA synchronous queries.
@@ -195,7 +197,7 @@ impl Storage {
 
 fn validate_mutable_meta_key(key: &str) -> StorageResult<()> {
     match key {
-        META_LAST_SSE_EVENT_ID => Ok(()),
+        META_LAST_SSE_EVENT_ID | META_TABLE_PAGE_SIZE => Ok(()),
         META_DEVICE_ID | META_BOUND_WORKSPACE_ID => Err(StorageError::InvalidInput {
             message: format!(
                 "local_meta key '{key}' is managed exclusively by dedicated storage helpers"
@@ -203,7 +205,7 @@ fn validate_mutable_meta_key(key: &str) -> StorageResult<()> {
         }),
         _ => Err(StorageError::InvalidInput {
             message: format!(
-                "local_meta key '{key}' is not in the non-secret allowlist (device_id, last_sse_event_id, bound_workspace_id)"
+                "local_meta key '{key}' is not in the non-secret allowlist (device_id, last_sse_event_id, bound_workspace_id, table_page_size)"
             ),
         }),
     }

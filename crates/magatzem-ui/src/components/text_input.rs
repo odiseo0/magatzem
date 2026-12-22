@@ -312,6 +312,18 @@ impl TextInput {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Selects the entire current text so the next typed character replaces it cleanly.
+    pub fn select_all(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.marked_range = None;
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        if let Some(w) = window {
+            self.reset_blink(w, cx);
+            w.notify_text_selection_changed(&self.focus_handle);
+        }
+        cx.notify();
+    }
+
     fn truncate_to_max_len(&self, s: &str) -> String {
         match self.max_len {
             Some(max_chars) => s.chars().take(max_chars).collect(),
@@ -358,6 +370,15 @@ impl TextInput {
         } else {
             self.content.clone()
         }
+    }
+
+    /// Stops any active caret blink timer (for example, when this input is unmounted/hidden).
+    pub fn stop_blink(&mut self) {
+        self.was_focused = false;
+        self.caret_visible = false;
+        self.blink_epoch = self.blink_epoch.wrapping_add(1);
+        self._blink_task = None;
+        self.is_selecting = false;
     }
 
     fn sync_focus_blink(&mut self, focused: bool, cx: &mut Context<Self>) {

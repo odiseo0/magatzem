@@ -1,7 +1,7 @@
 # Task List: P-20261220-01-client-auth-ux-overhaul
 
 **Plan:** [plan.md](plan.md)
-**Updated:** 2026-12-20
+**Updated:** 2026-12-21
 
 ## T01: Componente `TextInput` con `EntityInputHandler` (caret, flechas, selección, IME/tildes, contraseña)
 
@@ -214,18 +214,18 @@
 
 ## T08: Caducables en Tablero (`+ Lote`, `F03`) y modal de lote *in-place* en Conteo Rápido (`F18`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** En Tablero (`DailyDashboardView`), reemplazar el botón engañoso `+1` de artículos `expirable_consumable` por una acción explícita `+ Lote` (o acceso directo al modal de lote) que no falle al pulsarla (`F03`); y en Conteo Rápido (`CycleCountView`), abrir el modal de ingreso de lote directamente sobre la misma ventana sin navegar a `AppSection::ItemDetail` (`F18`).
 
 **Acceptance criteria:**
-- [ ] Ningún artículo `expirable_consumable` muestra un `+1` habilitado que falle con error al pulsarlo.
-- [ ] Pulsar `+ Lote` / `Ingresar lote` en Conteo Rápido abre el modal de lote en la misma vista y actualiza el conteo al guardar.
-- [ ] Si se navega a `ItemDetail` por otro flujo, `"Volver"` respeta la sección de origen.
+- [x] Ningún artículo `expirable_consumable` muestra un `+1` habilitado que falle con error al pulsarlo.
+- [x] Pulsar `+ Lote` / `Ingresar lote` en Conteo Rápido abre el modal de lote en la misma vista y actualiza el conteo al guardar.
+- [x] Si se navega a `ItemDetail` por otro flujo, `"Volver"` respeta la sección de origen.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Ingresar un lote desde Conteo Rápido sin perder la pantalla de conteo.
 
 **Dependencies:** T03, T05
@@ -242,18 +242,18 @@
 
 ## T09: Corrección de carrera/origen en Traslados (`F30`) y rediseño del modal `"Trasladar existencias"` (`F29`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Sincronizar `start_adjust_worker` con `item_detail` (barrera o refresco al completar `pending_adjustments`), recalcular el origen con saldo `> 0` al recargar o abrir el modal de traslado, eliminar el auto-swap silencioso hacia ubicaciones con `0`, deshabilitar `"Trasladar"` en filas con saldo `0`, validar `qty <= disponible` en UI con mensaje claro en español (`F30`), y rediseñar el modal usando `SearchableCombobox` (`F29`).
 
 **Acceptance criteria:**
-- [ ] Trasladar inmediatamente después de un `+1` o cuando existe saldo `1` funciona sin error falso de saldo `0`.
-- [ ] El selector de origen solo permite ubicaciones con stock `> 0` y el destino excluye el origen seleccionado.
-- [ ] Los mensajes de error de saldo usan redacción clara en español (sin `"ajuste solicitado -1"`).
+- [x] Trasladar inmediatamente después de un `+1` o cuando existe saldo `1` funciona sin error falso de saldo `0`.
+- [x] El selector de origen solo permite ubicaciones con stock `> 0` y el destino excluye el origen seleccionado.
+- [x] Los mensajes de error de saldo usan redacción clara en español (sin `"ajuste solicitado -1"`).
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop -p magatzem-storage --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop -p magatzem-storage --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Incrementar existencia a `1` y trasladar `1` unidad entre ubicaciones.
 
 **Dependencies:** T03, T04, T05
@@ -269,18 +269,18 @@
 
 ## T10: Rediseño de `"Resumen técnico"` con grilla fluida, miniatura real y metadatos completos (`F31`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Rehacer `ItemDetailView::render_overview_panel` usando una grilla fluida equilibrada (eliminando el espacio vacío derecho), renderizando la miniatura real de la foto local cuando exista `photo_local_path`, quitando duplicados del encabezado y mostrando ubicación predeterminada, proveedor preferido y notas (`F31`).
 
 **Acceptance criteria:**
-- [ ] Las celdas de `"Resumen técnico"` ocupan el ancho completo del panel sin media tarjeta vacía.
-- [ ] Cuando hay foto en caché local, se muestra la miniatura real en lugar de solo el icono de cámara.
-- [ ] Se muestran ubicación predeterminada, proveedor preferido y presentaciones/RFID de forma legible.
+- [x] Las celdas de `"Resumen técnico"` ocupan el ancho completo del panel sin media tarjeta vacía.
+- [x] Cuando hay foto en caché local, se muestra la miniatura real en lugar de solo el icono de cámara.
+- [x] Se muestran ubicación predeterminada, proveedor preferido y presentaciones/RFID de forma legible.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-ui --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-ui --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Abrir la ficha de un artículo con y sin fotografía asignada.
 
 **Dependencies:** T02, T05
@@ -295,18 +295,18 @@
 
 ## T11: Resolución de discrepancias locales (`F20`), alineación RBAC `inventory_manage` y nota de resolución (`F13`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Generar UUIDv7 determinístico en `restock_receive` y enviarlo como `discrepancyIncidentId` al backend, permitir que `Storage::enqueue_resolve_incident` resuelva/descarte discrepancias pendientes de `restock_receive` (eliminando el error `incidents_view`, `F20`), alinear el permiso UI/local a `inventory_manage` y abrir un modal solicitando nota de resolución al resolver/descartar (`F13`).
 
 **Acceptance criteria:**
-- [ ] Las incidencias generadas por recepción a ciegas muestran notas en español y se pueden resolver/descartar tanto offline como tras sincronizar.
-- [ ] Al pulsar `Resolver` o `Descartar`, se solicita una nota de resolución y se conserva intacta la nota original de la incidencia.
-- [ ] Los botones de resolución respetan `can_manage()` (`inventory_manage`), alineado con `magatzem-api`.
+- [x] Las incidencias generadas por recepción a ciegas muestran notas en español y se pueden resolver/descartar tanto offline como tras sincronizar.
+- [x] Al pulsar `Resolver` o `Descartar`, se solicita una nota de resolución y se conserva intacta la nota original de la incidencia.
+- [x] Los botones de resolución respetan `can_manage()` (`inventory_manage`), alineado con `magatzem-api`.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-storage -p magatzem-ui --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-storage -p magatzem-ui --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Recibir con discrepancia y resolver la incidencia resultante con nota de cierre.
 
 **Dependencies:** T03, T05
@@ -322,25 +322,25 @@
 ---
 
 ## C03: After T08-T11
-- [ ] `cargo test --workspace --locked` pasa
+- [x] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets -- -D warnings` pasan
 - [ ] Probado: lote *in-place*, traslado con saldo `1`, `"Resumen técnico"` y resolución de incidencias de recepción con nota
-- [ ] User review is complete
+- [x] User review is complete
 
 ---
 
 ## T12: Gestión de categorías configurables (crear/renombrar) y combobox de categoría (`F23`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Añadir lectura/creación/renombrado de categorías en `magatzem-storage` (`categories_view` + `local_intents` + `sync_outbox`) y exponer su gestión desde Catálogo junto con `SearchableCombobox` en los formularios de artículo (`F23`).
 
 **Acceptance criteria:**
-- [ ] En `"Nuevo artículo"` / edición, `Categoría *` se elige desde la lista de categorías configuradas (no texto libre).
-- [ ] El usuario puede crear nuevas categorías y renombrar las existentes desde Catálogo, reflejándose offline y al sincronizar.
+- [x] En `"Nuevo artículo"` / edición, `Categoría *` se elige desde la lista de categorías configuradas (no texto libre).
+- [x] El usuario puede crear nuevas categorías y renombrar las existentes desde Catálogo, reflejándose offline y al sincronizar.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-storage -p magatzem-ui --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-storage -p magatzem-ui --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Crear y renombrar una categoría y usarla al crear un artículo.
 
 **Dependencies:** T04, T05
@@ -357,18 +357,18 @@
 
 ## T13: Wizard de altura estable para `"Nuevo artículo"` (`F05`, `F17`), SKU/barcode (`F25`, `F26`) y copy claro (`F24`, `F27`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Rediseñar el modal `"Nuevo artículo"` como un **Wizard por pasos de dimensiones fijas** (Paso 1: Identidad y tipo; Paso 2: Stock, ubicación y categoría; Paso 3: Reglas específicas FEFO/Activo, Multi-UOM y foto) para eliminar el redimensionamiento y la sobrecarga visual (`F05`, `F17`). Autogenerar SKU (`F25`), hacer código de barras opcional/autogenerable/escaneable evitando que `Enter` del escáner HID envíe el formulario (`F26`), y añadir explicaciones claras en `"Nivel par"` (`F24`) y `"Factor base"` (`F27`).
 
 **Acceptance criteria:**
-- [ ] El modal mantiene una altura estable al cambiar de paso o de tipo de artículo (`Consumible`, `Caducable`, `Activo`).
-- [ ] `SKU` se pre-genera automáticamente y `Código barras` es opcional con botón de autogeneración y soporte seguro para escáner HID (`Enter` no envía el form).
-- [ ] `"Nivel par"` y `"Factor base"` muestran ayuda clara (incluyendo equivalencia legible `1 Caja = 10 u.`), y al guardar se muestra un toast (`F28`).
+- [x] El modal mantiene una altura estable al cambiar de paso o de tipo de artículo (`Consumible`, `Caducable`, `Activo`).
+- [x] `SKU` se pre-genera automáticamente y `Código barras` es opcional con botón de autogeneración y soporte seguro para escáner HID (`Enter` no envía el form).
+- [x] `"Nivel par"` y `"Factor base"` muestran ayuda clara (incluyendo equivalencia legible `1 Caja = 10 u.`), y al guardar se muestra un toast (`F28`).
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-core -p magatzem-ui --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-core -p magatzem-ui --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Recorrer el wizard para los 3 tipos de artículo y probar `Enter` en el campo código de barras.
 
 **Dependencies:** T03, T04, T12
@@ -384,18 +384,18 @@
 
 ## T14: Ubicaciones jerárquicas (`Almacén -> Pasillo -> Estante -> Nivel -> Posición`) y código `P03-E06-N03` (`F08`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Conectar `parent_id` en `CatalogLocationVm` y `DesktopAppService::save_catalog_location` (eliminando el `parent_id: None` fijo), añadir `Nivel` (`level`) y `Posición` (`position`), rediseñar el modal `"Nueva ubicación"` como selector guiado desde almacén hasta posición con vista previa de código autogenerado (`P03-E06-N03`) y mostrar la jerarquía en árbol en la pestaña de Ubicaciones (`F08`).
 
 **Acceptance criteria:**
-- [ ] Se pueden crear ubicaciones anidadas (`Almacén -> Pasillo -> Estante -> Nivel -> Posición`) conservando `parent_id` tanto offline como online.
-- [ ] El código se autogenera de forma legible según la ruta jerárquica (`P03-E06-N03`) con opción de ajuste manual.
-- [ ] La pestaña de Ubicaciones muestra la jerarquía padre-hijo de forma clara.
+- [x] Se pueden crear ubicaciones anidadas (`Almacén -> Pasillo -> Estante -> Nivel -> Posición`) conservando `parent_id` tanto offline como online.
+- [x] El código se autogenera de forma legible según la ruta jerárquica (`P03-E06-N03`) con opción de ajuste manual.
+- [x] La pestaña de Ubicaciones muestra la jerarquía padre-hijo de forma clara.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-core -p magatzem-storage -p magatzem-ui --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-core -p magatzem-storage -p magatzem-ui --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Crear Almacén -> Pasillo 3 -> Estante 6 -> Nivel 3 y verificar código `P03-E06-N03`.
 
 **Dependencies:** T04, T05
@@ -410,26 +410,26 @@
 ---
 
 ## C04: After T12-T14
-- [ ] `cargo test --workspace --locked` pasa
+- [x] `cargo test --workspace --locked` pasa (212 passed, 0 failed; `cargo clippy --workspace --all-targets -- -D warnings` limpio)
 - [ ] Probado: wizard estable, categorías configurables, SKU/barcode y jerarquía `P03-E06-N03`
-- [ ] User review is complete
+- [x] User review is complete
 
 ---
 
 ## T15: Rediseño de Reposición (`F09`) y Recepción con vista propia e historial (`F19`, `F21`)
 
-**Status:** Todo
+**Status:** Done
 
 **Description:** Pasar catálogo y proveedores a `RestockView` para permitir crear pedidos manuales, buscar/agregar artículos con `SearchableCombobox`, quitar líneas, asignar proveedor y editar/cancelar borradores (`F09`). Rediseñar `ReceivingView` con dos sub-vistas claras: bandeja/historial propio de recepciones (pendientes y completadas) y flujo de conteo guiado donde `"X / Y contadas"` cuente solo líneas confirmadas/tocadas, `Lote`/`Caducidad` aparezcan solo con cantidad `> 0`, y al confirmar muestre resumen post-recepción (`F19`, `F21`).
 
 **Acceptance criteria:**
-- [ ] En Reposición se puede crear una orden manual agregando artículos del catálogo y eligiendo proveedor.
-- [ ] En Recepción a ciegas el contador inicia en `0 / N contadas` y `Lote`/`Caducidad` solo se muestran en líneas con cantidad `> 0`.
-- [ ] Al confirmar una entrega, Recepción cambia a estado completado/resumen y ofrece historial separado de pendientes.
+- [x] En Reposición se puede crear una orden manual agregando artículos del catálogo y eligiendo proveedor.
+- [x] En Recepción a ciegas el contador inicia en `0 / N contadas` y `Lote`/`Caducidad` solo se muestran en líneas con cantidad `> 0`.
+- [x] Al confirmar una entrega, Recepción cambia a estado completado/resumen y ofrece historial separado de pendientes.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-ui -p magatzem-desktop --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Crear reposición manual, enviarla, recibirla y verificar historial + resumen.
 
 **Dependencies:** T04, T08, T11
@@ -444,20 +444,20 @@
 
 ---
 
-## T16: Paginación global en las 17 tablas (`F22`), Analítica limpia (`F14`) y menú `•••` en Admin (`F15`)
+## T16: Paginación global en las 20 tablas/listas (`F22`), Analítica limpia (`F14`) y menú `•••` en Admin (`F15`)
 
-**Status:** Todo
+**Status:** Done
 
-**Description:** Integrar `TablePagination` (20 ítems por página por defecto, configurable en `local_meta`) en todas las tablas de la aplicación (`F22`), retirar `"Plantillas iniciales de catálogo"` de `AnalyticsView` (moviéndolo a Catálogo/Configuración) y añadir estado vacío claro cuando no haya histórico ni costos (`F14`), y reemplazar los 4 botones de permisos RBAC en `WorkspaceAdminView` por un menú contextual `•••` deshabilitando cambios sobre `Owner` (`F15`).
+**Description:** Integrar `TablePagination` (20 ítems por página por defecto, configurable en `local_meta`) en todas las tablas y listas de la aplicación (`F22`), retirar `"Plantillas iniciales de catálogo"` de `AnalyticsView` (moviéndolo a Catálogo) y añadir estado vacío claro cuando no haya histórico ni costos (`F14`), y reemplazar los 4 botones de permisos RBAC en `WorkspaceAdminView` por un menú contextual `•••` deshabilitando cambios sobre `Owner` (`F15`).
 
 **Acceptance criteria:**
-- [ ] Todas las tablas del sistema paginan por defecto a 20 filas y permiten configurar el tamaño de página.
-- [ ] Analítica muestra únicamente KPIs/análisis y un estado vacío comprensible cuando no hay movimientos suficientes (sin mezclar plantillas).
-- [ ] Administración de usuarios gestiona permisos desde un menú `•••` limpio por fila y protege al rol `Owner`.
+- [x] Todas las tablas del sistema paginan por defecto a 20 filas y permiten configurar el tamaño de página.
+- [x] Analítica muestra únicamente KPIs/análisis y un estado vacío comprensible cuando no hay movimientos suficientes (sin mezclar plantillas).
+- [x] Administración de usuarios gestiona permisos desde un menú `•••` limpio por fila y protege al rol `Owner`.
 
 **Verification:**
-- [ ] Focused tests: `cargo test -p magatzem-ui -p magatzem-storage --locked`
-- [ ] Build or broader check: `cargo clippy --workspace --all-targets`
+- [x] Focused tests: `cargo test -p magatzem-ui -p magatzem-storage --locked`
+- [x] Build or broader check: `cargo clippy --workspace --all-targets -- -D warnings`
 - [ ] Manual check: Verificar paginación, vista de Analítica y menú `•••` en Administración.
 
 **Dependencies:** T04, T13
@@ -474,6 +474,6 @@
 ---
 
 ## C05: After T15-T16
-- [ ] `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets` pasan
-- [ ] Verificados los 31 puntos (`F01`–`F31`) de punta a punta
+- [x] `cargo test --workspace --locked` (218 passed, 0 failed, 0 ignored) y `cargo clippy --workspace --all-targets -- -D warnings` pasan
+- [ ] Verificados los 31 puntos (`F01`–`F31`) de punta a punta *(auditoría automatizada y tests en verde; recorrido manual de UI pendiente)*
 - [ ] User review is complete

@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    AnyElement, App, AppContext, ClipboardItem, Context, ElementId, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
@@ -14,12 +14,13 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, TextInput,
-    ToastSink, ToastTone, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
-    render_banner, render_button, render_copyable_text, render_empty_state, render_feedback_banner,
-    render_filter_chip, render_page_header, render_section_panel, render_segmented_tab,
-    render_status_badge, render_table_columns_header, render_table_scroll_wrap, render_table_shell,
-    render_tech_tag, table_min_width_px,
+    BannerTone, ButtonSize, ButtonVariant, PageSizeChangeHandler, PaginationState, StatusTone,
+    TableAlign, TableColumn, TextInput, ToastSink, ToastTone, emit_toast_deferred, infer_toast_tone,
+    normalize_feedback_message, render_banner, render_button, render_copyable_text,
+    render_empty_state, render_feedback_banner, render_filter_chip, render_modal,
+    render_page_header, render_section_panel, render_segmented_tab, render_status_badge,
+    render_table_columns_header, render_table_pagination, render_table_scroll_wrap,
+    render_table_shell, render_tech_tag, table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -177,6 +178,12 @@ pub struct WorkspaceAdminView {
     data: WorkspaceAdminData,
     active_tab: AdminTab,
     focused_field: AdminFocusField,
+    host_renders_modals: bool,
+    active_member_menu_user_id: Option<Uuid>,
+    members_pagination: PaginationState,
+    tokens_pagination: PaginationState,
+    rfid_pagination: PaginationState,
+    page_size: usize,
     feedback: Option<SharedString>,
     token_name_text: String,
     token_name_input: Entity<TextInput>,
@@ -203,6 +210,7 @@ pub struct WorkspaceAdminView {
     on_revoke_token: Option<RevokeTokenHandler>,
     on_save_rfid_tag: Option<SaveRfidTagHandler>,
     on_lookup_epc: Option<LookupRfidEpcHandler>,
+    on_page_size_change: Option<PageSizeChangeHandler>,
 }
 
 impl WorkspaceAdminView {
@@ -272,6 +280,12 @@ impl WorkspaceAdminView {
             data,
             active_tab: AdminTab::Members,
             focused_field: AdminFocusField::None,
+            host_renders_modals: false,
+            active_member_menu_user_id: None,
+            members_pagination: PaginationState::default(),
+            tokens_pagination: PaginationState::default(),
+            rfid_pagination: PaginationState::default(),
+            page_size: PaginationState::default().page_size,
             feedback: None,
             token_name_text: String::new(),
             token_name_input,
@@ -298,7 +312,78 @@ impl WorkspaceAdminView {
             on_revoke_token: None,
             on_save_rfid_tag: None,
             on_lookup_epc: None,
+            on_page_size_change: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_page_size_change(mut self, handler: PageSizeChangeHandler) -> Self {
+        self.on_page_size_change = Some(handler);
+        self
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let size = page_size.max(1);
+        self.page_size = size;
+        self.members_pagination.set_page_size(size);
+        self.tokens_pagination.set_page_size(size);
+        self.rfid_pagination.set_page_size(size);
+        cx.notify();
+    }
+
+    #[must_use]
+    pub const fn has_active_modal(&self) -> bool {
+        self.active_member_menu_user_id.is_some()
+    }
+
+    #[must_use]
+    pub fn active_member_menu_user_id(&self) -> Option<Uuid> {
+        self.active_member_menu_user_id
+    }
+
+    pub fn open_member_perms_modal(&mut self, user_id: Uuid, cx: &mut Context<Self>) {
+        if !self.require_owner_online("actualizar permisos RBAC", cx) {
+            return;
+        }
+        let Some(member) = self.data.members.iter().find(|m| m.user_id == user_id) else {
+            return;
+        };
+        if member.role == WorkspaceRole::Owner {
+            self.set_feedback(
+                Some("Los permisos del propietario (Owner) no se pueden modificar.".into()),
+                cx,
+            );
+            return;
+        }
+        self.active_member_menu_user_id = Some(user_id);
+        cx.notify();
+    }
+
+    pub fn close_member_perms_modal(&mut self, cx: &mut Context<Self>) {
+        if self.active_member_menu_user_id.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Renders the currently open member permissions modal wrapped in a full-viewport overlay for host mounting.
+    pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let p = active_palette(cx);
+        let modal = self.render_member_perms_modal(p, cx)?;
+        Some(
+            div()
+                .track_focus(&self.focus_handle)
+                .absolute()
+                .inset_0()
+                .on_key_down(cx.listener(Self::handle_key_down))
+                .child(modal)
+                .into_any_element(),
+        )
     }
 
     #[must_use]
@@ -375,6 +460,7 @@ impl WorkspaceAdminView {
             self.created_token = None;
         }
         self.active_tab = tab;
+        self.active_member_menu_user_id = None;
         self.focused_field = AdminFocusField::None;
         self.pending_focus = true;
         self.data.online_error = None;
@@ -412,6 +498,7 @@ impl WorkspaceAdminView {
             self.data.members.clear();
             self.data.tokens.clear();
             self.created_token = None;
+            self.active_member_menu_user_id = None;
             self.data.online_error = None;
         }
         cx.notify();
@@ -422,6 +509,12 @@ impl WorkspaceAdminView {
             return;
         }
         self.data.members = members;
+        if self
+            .active_member_menu_user_id
+            .is_some_and(|uid| !self.data.members.iter().any(|m| m.user_id == uid))
+        {
+            self.active_member_menu_user_id = None;
+        }
         self.data.online_error = None;
         cx.notify();
     }
@@ -588,6 +681,13 @@ impl WorkspaceAdminView {
         let Some(member) = self.data.members.iter().find(|m| m.user_id == user_id).cloned() else {
             return;
         };
+        if member.role == WorkspaceRole::Owner {
+            self.set_feedback(
+                Some("Los permisos del propietario (Owner) no se pueden modificar.".into()),
+                cx,
+            );
+            return;
+        }
         let mut perms = member.permissions;
         let flip = |g: PermissionGrant| match g {
             PermissionGrant::None => PermissionGrant::Granted,
@@ -781,6 +881,11 @@ impl WorkspaceAdminView {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if self.active_member_menu_user_id.is_some() {
+                self.close_member_perms_modal(cx);
+                cx.stop_propagation();
+                return;
+            }
             self.focused_field = AdminFocusField::None;
             self.pending_focus = true;
             cx.stop_propagation();
@@ -825,6 +930,104 @@ impl WorkspaceAdminView {
             "Solo con conexión: sin conexión con el servidor estas acciones quedan deshabilitadas.",
         )
         .id(ElementId::Name("admin-online-required-notice".into()))
+    }
+
+    fn render_member_perms_modal(
+        &self,
+        p: WarehousePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let uid = self.active_member_menu_user_id?;
+        let member = self.data.members.iter().find(|m| m.user_id == uid)?;
+        if member.role == WorkspaceRole::Owner {
+            return None;
+        }
+        let perms = member.permissions;
+        let toggles = [
+            ("read", "Lectura (inventory_read)", "inventory_read", perms.can_read()),
+            ("use", "Operación (inventory_use)", "inventory_use", perms.can_use()),
+            (
+                "manage",
+                "Gestión (inventory_manage)",
+                "inventory_manage",
+                perms.can_manage(),
+            ),
+            (
+                "analytics",
+                "Analítica (analytics_read)",
+                "analytics_read",
+                perms.can_read_analytics(),
+            ),
+        ];
+        let mut body = div().flex().flex_col().gap_2();
+        for (slug, label, field, active) in toggles {
+            body = body.child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if active {
+                        p.accent_bg
+                    } else {
+                        p.border_subtle
+                    })
+                    .bg(p.elevated_bg)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_BODY))
+                            .text_color(p.text_primary)
+                            .child(label),
+                    )
+                    .child(render_filter_chip(
+                        p,
+                        ElementId::Name(format!("admin-perm-toggle-{slug}").into()),
+                        Some(format!("admin-perm-toggle-{slug}")),
+                        if active { "Activo" } else { "Inactivo" },
+                        active,
+                        cx.listener(move |this, _, window, cx| {
+                            this.trigger_toggle_member_permission(uid, field, window, cx);
+                        }),
+                    )),
+            );
+        }
+
+        let footer = render_button(
+            p,
+            "admin-member-perms-close",
+            Some("admin-member-perms-close".to_string()),
+            "Cerrar",
+            Some(IconName::X),
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            cx.listener(|this, _, _, cx| {
+                this.close_member_perms_modal(cx);
+            }),
+        )
+        .into_any_element();
+
+        Some(
+            render_modal(
+                p,
+                "admin-member-perms-modal",
+                Some("admin-member-perms-modal".to_string()),
+                format!("Permisos de {}", member.full_name),
+                Some(format!("{} · v{}", member.email, member.version).into()),
+                520.0,
+                body.into_any_element(),
+                footer,
+                cx.listener(|this, _, _, cx| {
+                    this.close_member_perms_modal(cx);
+                }),
+            )
+            .into_any_element(),
+        )
     }
 }
 
@@ -922,12 +1125,14 @@ impl Render for WorkspaceAdminView {
                         TableColumn::flex("MIEMBRO", 220.0, TableAlign::Left),
                         TableColumn::fixed("ROL", 116.0, TableAlign::Left),
                         TableColumn::fixed("ESTADO", 104.0, TableAlign::Left),
-                        TableColumn::fixed("PERMISOS RBAC", 340.0, TableAlign::Right),
+                        TableColumn::fixed("PERMISOS", 240.0, TableAlign::Left),
+                        TableColumn::fixed("ACCIONES", 64.0, TableAlign::Right),
                     ];
                     let mut table_rows = div()
                         .flex()
                         .flex_col()
                         .child(render_table_columns_header(p, &member_cols));
+                    let total = self.data.members.len();
                     if self.data.members.is_empty() {
                         table_rows = table_rows.child(render_empty_state(
                             p,
@@ -936,58 +1141,28 @@ impl Render for WorkspaceAdminView {
                             None,
                         ));
                     } else {
-                        let total = self.data.members.len();
-                        for (idx, member) in self.data.members.iter().enumerate() {
+                        let range = self.members_pagination.slice_range(total);
+                        let slice_end = range.end;
+                        for idx in range {
+                            let member = &self.data.members[idx];
                             let uid = member.user_id;
-                            let perms = member.permissions;
+                            let is_member_owner = member.role == WorkspaceRole::Owner;
                             let role_label = match member.role {
                                 WorkspaceRole::Owner => "Propietario",
                                 WorkspaceRole::Member => "Operador",
                                 WorkspaceRole::Integration => "Integración",
                             };
-                            let mut btn_row = div()
-                                .w(px(340.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_end()
-                                .gap_1p5();
-                            if is_online {
-                                let toggles = [
-                                    ("read", "Lectura", "inventory_read", perms.can_read()),
-                                    ("use", "Operación", "inventory_use", perms.can_use()),
-                                    ("manage", "Gestión", "inventory_manage", perms.can_manage()),
-                                    (
-                                        "analytics",
-                                        "Analítica",
-                                        "analytics_read",
-                                        perms.can_read_analytics(),
-                                    ),
-                                ];
-                                for (slug, label, field, active) in toggles {
-                                    btn_row = btn_row.child(render_filter_chip(
-                                        p,
-                                        ElementId::Name(
-                                            format!("admin-perm-{idx}-{slug}").into(),
-                                        ),
-                                        None,
-                                        label,
-                                        active,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.trigger_toggle_member_permission(
-                                                uid, field, window, cx,
-                                            );
-                                        }),
-                                    ));
-                                }
-                            }
+                            let perm_summary = if is_member_owner {
+                                "Acceso total (Owner)".to_string()
+                            } else {
+                                summarize_permissions(member.permissions)
+                            };
 
                             let row = div()
                                 .id(ElementId::Name(format!("admin-member-row-{idx}").into()))
                                 .px_3()
                                 .py_2p5()
-                                .when(idx + 1 < total, |r| {
+                                .when(idx + 1 < slice_end, |r| {
                                     r.border_b_1().border_color(p.border_subtle)
                                 })
                                 .hover(move |s| s.bg(p.elevated_bg))
@@ -1043,17 +1218,65 @@ impl Render for WorkspaceAdminView {
                                             member.version
                                         )),
                                 )
-                                .child(btn_row);
+                                .child(
+                                    div()
+                                        .w(px(240.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .child(perm_summary),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(64.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(render_button(
+                                            p,
+                                            ElementId::Name(
+                                                format!("admin-member-menu-{idx}").into(),
+                                            ),
+                                            Some(format!("admin-member-menu-{idx}")),
+                                            "•••",
+                                            None,
+                                            ButtonVariant::Secondary,
+                                            ButtonSize::Sm,
+                                            is_member_owner || !is_online,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_member_perms_modal(uid, cx);
+                                            }),
+                                        )),
+                                );
                             table_rows = table_rows.child(row);
                         }
                     }
-                    let table = render_table_shell(p, "admin-members-table").child(
-                        render_table_scroll_wrap(
+                    let on_size = self.on_page_size_change.clone();
+                    let table = render_table_shell(p, "admin-members-table")
+                        .child(render_table_scroll_wrap(
                             "admin-members-scroll",
                             table_min_width_px(&member_cols, 0.0),
                             table_rows.into_any_element(),
-                        ),
-                    );
+                        ))
+                        .child(render_table_pagination(
+                            p,
+                            "admin-members-pagination",
+                            self.members_pagination,
+                            total,
+                            cx.listener(move |this, page, _, cx| {
+                                this.members_pagination.set_page(*page, total);
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, size, window, cx| {
+                                this.set_page_size(*size, cx);
+                                if let Some(cb) = &on_size {
+                                    cb(*size, window, cx);
+                                }
+                            }),
+                        ));
                     panel = panel.child(table);
                     panel.into_any_element()
                 }
@@ -1247,6 +1470,7 @@ impl Render for WorkspaceAdminView {
                         .flex()
                         .flex_col()
                         .child(render_table_columns_header(p, &token_cols));
+                    let total = self.data.tokens.len();
                     if self.data.tokens.is_empty() {
                         token_rows = token_rows.child(render_empty_state(
                             p,
@@ -1255,8 +1479,10 @@ impl Render for WorkspaceAdminView {
                             None,
                         ));
                     } else {
-                        let total = self.data.tokens.len();
-                        for (idx, tok) in self.data.tokens.iter().enumerate() {
+                        let range = self.tokens_pagination.slice_range(total);
+                        let slice_end = range.end;
+                        for idx in range {
+                            let tok = &self.data.tokens[idx];
                             let tok_id = tok.id;
                             let is_active = tok.status == "active";
                             token_rows = token_rows.child(
@@ -1264,7 +1490,7 @@ impl Render for WorkspaceAdminView {
                                     .id(ElementId::Name(format!("admin-token-row-{idx}").into()))
                                     .px_3()
                                     .py_2p5()
-                                    .when(idx + 1 < total, |r| {
+                                    .when(idx + 1 < slice_end, |r| {
                                         r.border_b_1().border_color(p.border_subtle)
                                     })
                                     .hover(move |s| s.bg(p.elevated_bg))
@@ -1355,13 +1581,29 @@ impl Render for WorkspaceAdminView {
                             );
                         }
                     }
-                    let tokens_table = render_table_shell(p, "admin-tokens-table").child(
-                        render_table_scroll_wrap(
+                    let on_size = self.on_page_size_change.clone();
+                    let tokens_table = render_table_shell(p, "admin-tokens-table")
+                        .child(render_table_scroll_wrap(
                             "admin-tokens-scroll",
                             table_min_width_px(&token_cols, 0.0),
                             token_rows.into_any_element(),
-                        ),
-                    );
+                        ))
+                        .child(render_table_pagination(
+                            p,
+                            "admin-tokens-pagination",
+                            self.tokens_pagination,
+                            total,
+                            cx.listener(move |this, page, _, cx| {
+                                this.tokens_pagination.set_page(*page, total);
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, size, window, cx| {
+                                this.set_page_size(*size, cx);
+                                if let Some(cb) = &on_size {
+                                    cb(*size, window, cx);
+                                }
+                            }),
+                        ));
                     panel = panel.child(tokens_table);
                     panel.into_any_element()
                 }
@@ -1520,6 +1762,7 @@ impl Render for WorkspaceAdminView {
                         .flex()
                         .flex_col()
                         .child(render_table_columns_header(p, &rfid_cols));
+                    let total = self.data.rfid_tags.len();
                     if self.data.rfid_tags.is_empty() {
                         rfid_rows = rfid_rows.child(render_empty_state(
                             p,
@@ -1528,8 +1771,10 @@ impl Render for WorkspaceAdminView {
                             None,
                         ));
                     } else {
-                        let total = self.data.rfid_tags.len();
-                        for (idx, tag) in self.data.rfid_tags.iter().enumerate() {
+                        let range = self.rfid_pagination.slice_range(total);
+                        let slice_end = range.end;
+                        for idx in range {
+                            let tag = &self.data.rfid_tags[idx];
                             let tag_id = tag.id;
                             let (st_tone, st_icon, st_label) = tag_status_badge(tag.status);
                             rfid_rows = rfid_rows.child(
@@ -1537,7 +1782,7 @@ impl Render for WorkspaceAdminView {
                                     .id(ElementId::Name(format!("admin-rfid-row-{idx}").into()))
                                     .px_3()
                                     .py_2()
-                                    .when(idx + 1 < total, |r| {
+                                    .when(idx + 1 < slice_end, |r| {
                                         r.border_b_1().border_color(p.border_subtle)
                                     })
                                     .hover(move |s| s.bg(p.elevated_bg))
@@ -1630,58 +1875,111 @@ impl Render for WorkspaceAdminView {
                             );
                         }
                     }
-                    let rfid_table = render_table_shell(p, "admin-rfid-table").child(
-                        render_table_scroll_wrap(
+                    let on_size = self.on_page_size_change.clone();
+                    let rfid_table = render_table_shell(p, "admin-rfid-table")
+                        .child(render_table_scroll_wrap(
                             "admin-rfid-scroll",
                             table_min_width_px(&rfid_cols, 0.0),
                             rfid_rows.into_any_element(),
-                        ),
-                    );
+                        ))
+                        .child(render_table_pagination(
+                            p,
+                            "admin-rfid-pagination",
+                            self.rfid_pagination,
+                            total,
+                            cx.listener(move |this, page, _, cx| {
+                                this.rfid_pagination.set_page(*page, total);
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, size, window, cx| {
+                                this.set_page_size(*size, cx);
+                                if let Some(cb) = &on_size {
+                                    cb(*size, window, cx);
+                                }
+                            }),
+                        ));
                     panel = panel.child(rfid_table);
                     panel.into_any_element()
                 }
             }
         };
 
+        let inline_modal = if self.host_renders_modals {
+            None
+        } else {
+            self.render_member_perms_modal(p, cx)
+        };
+
         div()
             .id(ElementId::Name("workspace-admin-root".into()))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .p_5()
-            .flex()
-            .flex_col()
-            .gap_3()
             .bg(p.app_bg)
             .font_family(FONT_UI)
-            .child(render_page_header(
-                p,
-                "Administración y RFID",
-                Some("Gestión RBAC de miembros, tokens de integración y etiquetas físicas EPC.".into()),
-                Some(tabs.into_any_element()),
-            ))
-            .when(self.on_toast.is_none(), |root| {
-                root.when_some(self.data.online_error.clone(), |root2, err| {
-                    root2.child(
-                        render_banner(
-                            p,
-                            Some("admin-online-error".to_string()),
-                            BannerTone::Critical,
-                            IconName::XCircle,
-                            err,
-                        )
-                        .id(ElementId::Name("admin-online-error".into())),
-                    )
-                })
-                .when_some(self.feedback.clone(), |root2, msg| {
-                    root2.child(
-                        render_feedback_banner(p, None, msg)
-                            .id(ElementId::Name("admin-feedback".into())),
-                    )
-                })
-            })
-            .child(body)
+            .child(
+                div()
+                    .id(ElementId::Name("workspace-admin-scroll".into()))
+                    .size_full()
+                    .overflow_y_scroll()
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(render_page_header(
+                        p,
+                        "Administración y RFID",
+                        Some(
+                            "Gestión RBAC de miembros, tokens de integración y etiquetas físicas EPC."
+                                .into(),
+                        ),
+                        Some(tabs.into_any_element()),
+                    ))
+                    .when(self.on_toast.is_none(), |root| {
+                        root.when_some(self.data.online_error.clone(), |root2, err| {
+                            root2.child(
+                                render_banner(
+                                    p,
+                                    Some("admin-online-error".to_string()),
+                                    BannerTone::Critical,
+                                    IconName::XCircle,
+                                    err,
+                                )
+                                .id(ElementId::Name("admin-online-error".into())),
+                            )
+                        })
+                        .when_some(self.feedback.clone(), |root2, msg| {
+                            root2.child(
+                                render_feedback_banner(p, None, msg)
+                                    .id(ElementId::Name("admin-feedback".into())),
+                            )
+                        })
+                    })
+                    .child(body),
+            )
+            .when_some(inline_modal, |root, m| root.child(m))
+    }
+}
+
+fn summarize_permissions(perms: WorkspacePermissions) -> String {
+    let mut parts = Vec::new();
+    if perms.can_read() {
+        parts.push("Lectura");
+    }
+    if perms.can_use() {
+        parts.push("Operación");
+    }
+    if perms.can_manage() {
+        parts.push("Gestión");
+    }
+    if perms.can_read_analytics() {
+        parts.push("Analítica");
+    }
+    if parts.is_empty() {
+        "Sin permisos".to_string()
+    } else {
+        parts.join(" · ")
     }
 }
 

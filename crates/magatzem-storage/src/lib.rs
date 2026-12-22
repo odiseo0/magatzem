@@ -10,26 +10,28 @@ pub mod projector;
 pub mod queries;
 
 pub use db::{
-    META_BOUND_WORKSPACE_ID, META_DEVICE_ID, META_LAST_SSE_EVENT_ID, PragmaStatus, Storage,
+    META_BOUND_WORKSPACE_ID, META_DEVICE_ID, META_LAST_SSE_EVENT_ID, META_TABLE_PAGE_SIZE,
+    PragmaStatus, Storage,
 };
 pub use error::{StorageError, StorageResult};
 pub use media_queue::{MediaCacheRecord, MediaPurpose, MediaUploadStatus, OfflineMediaInput};
 pub use ops_outbox::{
-    ApplyStarterTemplatePayload, BatchStatusIntent, CreateIncidentPayload, CreateItemPayload,
-    CreateLocationPayload, CreateSupplierPayload, CycleCountLineDelta, CycleCountLineInputPayload,
-    EnqueueBatchTransitionInput, EnqueueCreateIncidentInput, EnqueueCreateItemInput,
-    EnqueueCreateLocationInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
-    EnqueueReceiveRestockLineInput, EnqueueReceiveRestockOrderInput, EnqueueRegisterRfidTagInput,
-    EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput, EnqueueSendRestockOrderInput,
-    EnqueueSubmitCycleCountInput, EnqueueUpdateItemInput, EnqueueUpdateLocationInput,
+    ApplyStarterTemplatePayload, BatchStatusIntent, CreateCategoryPayload, CreateIncidentPayload,
+    CreateItemPayload, CreateLocationPayload, CreateSupplierPayload, CycleCountLineDelta,
+    CycleCountLineInputPayload, EnqueueBatchTransitionInput, EnqueueCreateCategoryInput,
+    EnqueueCreateIncidentInput, EnqueueCreateItemInput, EnqueueCreateLocationInput,
+    EnqueueCreateSupplierInput, EnqueueCycleCountLineInput, EnqueueReceiveRestockLineInput,
+    EnqueueReceiveRestockOrderInput, EnqueueRegisterRfidTagInput, EnqueueResolveIncidentInput,
+    EnqueueRestockOrderItemInput, EnqueueSendRestockOrderInput, EnqueueSubmitCycleCountInput,
+    EnqueueUpdateCategoryInput, EnqueueUpdateItemInput, EnqueueUpdateLocationInput,
     EnqueueUpdateRfidTagInput, EnqueueUpdateSupplierInput, EnqueueUpsertItemUomInput,
     EnqueueUpsertRestockOrderInput, EnqueuedEntityOperation, EntityUpsertIntent, ItemIntentRecord,
     ItemUomIntentRecord, ItemUomWritePayload, QuarantineBatchPayload,
     ReceiveRestockLineInputPayload, ReceiveRestockOrderPayload, RegisterRfidTagPayload,
     ReleaseBatchPayload, ResolveIncidentPayload, RestockOrderItemInputPayload,
-    SendRestockOrderPayload, StarterTemplateProfile, SubmitCycleCountPayload, UpdateItemPayload,
-    UpdateLocationPayload, UpdateRfidTagPayload, UpdateSupplierPayload, UpsertItemUomPayload,
-    UpsertRestockOrderPayload,
+    SendRestockOrderPayload, StarterTemplateProfile, SubmitCycleCountPayload,
+    UpdateCategoryPayload, UpdateItemPayload, UpdateLocationPayload, UpdateRfidTagPayload,
+    UpdateSupplierPayload, UpsertItemUomPayload, UpsertRestockOrderPayload, double_option,
 };
 pub use outbox::{
     ClaimedOutboxOperation, DiscardDependentsPolicy, DiscardedConflictReport,

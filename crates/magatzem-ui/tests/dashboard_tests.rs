@@ -7,10 +7,11 @@ use magatzem_core::{
     WorkspaceRole,
 };
 use magatzem_ui::{
-    AlertFilter, ConflictDiscardRequest, DailyDashboardView, DashboardAlertCounts, DashboardData,
-    DashboardLocationOption, DashboardRowViewModel, FailedMediaViewModel, FocusTarget,
-    PendingReviewViewModel, QUICK_ACTION_MIN_PX, QuickAdjustRequest, WorkspaceOptionViewModel,
-    conflict_badge, failed_media_badge, status_badge, tabular_nums,
+    AlertFilter, BatchIntakeRequest, ConflictDiscardRequest, DailyDashboardView,
+    DashboardAlertCounts, DashboardData, DashboardLocationOption, DashboardRowViewModel,
+    FailedMediaViewModel, FocusTarget, PendingReviewViewModel, QUICK_ACTION_MIN_PX,
+    QuickAdjustRequest, WorkspaceOptionViewModel, conflict_badge, failed_media_badge,
+    status_badge, tabular_nums,
 };
 use uuid::Uuid;
 
@@ -903,4 +904,73 @@ async fn native_login_form_masks_password_validates_blank_and_submits_without_br
         assert_eq!(dash.auth_password_len(cx), 0);
         assert!(!dash.auth_submitting());
     });
+}
+
+#[gpui::test]
+async fn t08_expirable_row_renders_add_batch_button_and_submits_in_place(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (_loc_a, loc_b, _item_gloves, _item_drill, data) = sample_dashboard_data(0);
+    let item_alcohol = data.rows[1].item_id;
+    let submitted: Arc<Mutex<Vec<BatchIntakeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let submitted_cb = Arc::clone(&submitted);
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    DailyDashboardView::new(data, cx).with_on_batch_intake(Arc::new(
+                        move |req, _, _| {
+                            submitted_cb.lock().unwrap().push(req);
+                        },
+                    ))
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    let plus_sel: &'static str =
+        Box::leak(format!("row-{item_alcohol}-{loc_b}-plus").into_boxed_str());
+    let add_batch_sel: &'static str =
+        Box::leak(format!("row-{item_alcohol}-{loc_b}-add-batch").into_boxed_str());
+    assert!(
+        cx.debug_bounds(plus_sel).is_none(),
+        "ExpirableConsumable must NOT render misleading +1 button"
+    );
+    let btn_center = cx
+        .debug_bounds(add_batch_sel)
+        .expect("ExpirableConsumable must render + Lote button")
+        .center();
+    cx.simulate_click(btn_center, Modifiers::none());
+    cx.run_until_parked();
+
+    view.read_with(&cx, |dash, cx| {
+        assert!(dash.is_batch_intake_modal_open(cx));
+        assert!(dash.feedback_banner().is_none());
+    });
+    assert!(cx.debug_bounds("in-place-batch-modal").is_some());
+
+    // Fill fields and submit in-place.
+    let batch_modal = view.read_with(&cx, |dash, _| dash.batch_intake_modal().clone());
+    batch_modal.update_in(&mut cx, |m, window, cx| {
+        m.set_draft_fields("LOT-2027-A", "2027-08-15", "4", "Reposición rápida", cx);
+        assert!(m.submit(window, cx));
+    });
+    cx.run_until_parked();
+
+    view.read_with(&cx, |dash, cx| {
+        assert!(!dash.is_batch_intake_modal_open(cx));
+    });
+    let sent = submitted.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].item_id, item_alcohol);
+    assert_eq!(sent[0].location_id, loc_b);
+    assert_eq!(sent[0].batch_code, "LOT-2027-A");
+    assert_eq!(sent[0].expires_at, "2027-08-15");
+    assert_eq!(sent[0].qty, 4);
 }

@@ -1238,6 +1238,7 @@ async fn e2e_desktop_v1_authentik_four_moments_media_conflicts_analytics_rbac_rf
     wait_until(&mut cx, Duration::from_secs(5), |cx| {
         recv.read_with(cx, |v, _| !v.data().orders.is_empty())
     });
+    assert!(cx.debug_bounds("recv-progress-counter").is_some());
     assert!(cx.debug_bounds("recv-expected-qty-0").is_none());
     recv.update_in(&mut cx, |v, window, cx| {
         v.set_line_values(0, "5".to_string(), None, None, cx);
@@ -1280,6 +1281,7 @@ async fn e2e_desktop_v1_authentik_four_moments_media_conflicts_analytics_rbac_rf
         std::thread::sleep(Duration::from_millis(10));
     }
     cx.run_until_parked();
+    assert!(cx.debug_bounds("recv-completed-summary").is_some());
     assert!(cx.debug_bounds("recv-expected-qty-0").is_some());
 
     // 7. Online-only Analítica (4 KPIs + partial costCoveragePct warning + ABC + ROP).

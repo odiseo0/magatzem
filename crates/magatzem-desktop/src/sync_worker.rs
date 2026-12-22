@@ -544,6 +544,7 @@ struct WorkerRuntime {
     stop_signal: StopSignal,
     authenticated: bool,
     permission_revoked: bool,
+    sse_permission_paused: bool,
     auth_prompted: bool,
     native_login_enabled: bool,
     auth_config_checked: bool,
@@ -586,6 +587,7 @@ fn run_worker_loop(
         stop_signal,
         authenticated: false,
         permission_revoked: false,
+        sse_permission_paused: false,
         auth_prompted: false,
         native_login_enabled: true,
         auth_config_checked: false,
@@ -627,6 +629,7 @@ fn run_worker_loop(
                 }
                 if permission_revoked {
                     runtime.permission_revoked = true;
+                    runtime.sse_permission_paused = true;
                     runtime.stop_sse_thread();
                     runtime.perform_sync_cycle(true);
                 }
@@ -638,6 +641,7 @@ fn run_worker_loop(
             NextWorkerEvent::Command(command) => match command {
                 SyncWorkerCommand::Shutdown => break,
                 SyncWorkerCommand::TriggerSync => {
+                    runtime.sse_permission_paused = false;
                     runtime.perform_sync_cycle(false);
                     next_poll_at = Instant::now() + runtime.config.poll_interval;
                 }
@@ -724,6 +728,7 @@ fn run_worker_loop(
             },
             NextWorkerEvent::PollDue => {
                 if runtime.authenticated && !runtime.permission_revoked {
+                    runtime.sse_permission_paused = false;
                     runtime.perform_sync_cycle(false);
                 }
                 next_poll_at = Instant::now() + runtime.config.poll_interval;
@@ -943,6 +948,7 @@ impl WorkerRuntime {
                 }
                 self.authenticated = true;
                 self.permission_revoked = false;
+                self.sse_permission_paused = false;
                 self.auth_prompted = false;
                 self.perform_sync_cycle(true);
                 if self.authenticated && self.workspace_id.is_none() && !self.awaiting_workspace_choice {
@@ -1011,6 +1017,7 @@ impl WorkerRuntime {
     fn handle_select_workspace(&mut self, workspace_id: Uuid) {
         self.workspace_id = Some(workspace_id);
         self.awaiting_workspace_choice = false;
+        self.sse_permission_paused = false;
         let _ = self
             .engine
             .http_client()
@@ -1034,6 +1041,7 @@ impl WorkerRuntime {
         self.stop_login_thread();
         self.authenticated = false;
         self.awaiting_workspace_choice = false;
+        self.sse_permission_paused = false;
         self.stop_sse_thread();
         let _ = self.engine.http_client().logout();
         self.emit_auth_required(None);
@@ -1461,6 +1469,7 @@ impl WorkerRuntime {
 
         let desired_ws = if self.authenticated
             && !self.permission_revoked
+            && !self.sse_permission_paused
             && !sse_unsupported
             && !self.stop_signal.is_stopped()
         {

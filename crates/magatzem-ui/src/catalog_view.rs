@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -8,20 +9,29 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, px,
 };
 use magatzem_core::{
-    AssetStatus, CountingUnit, ItemKind, LocationRole, LocationType, UomUsageRole,
-    WorkspacePermissions, WorkspaceRole,
+    AssetStatus, CountingUnit, ItemKind, LocationHierarchyNode, LocationRole, LocationType,
+    UomUsageRole, WorkspacePermissions, WorkspaceRole, build_location_index,
+    format_location_breadcrumb_with_index, generate_internal_barcode, generate_item_sku,
+    normalize_decimal_money, sort_locations_as_tree, suggest_location_code,
+    suggested_child_location_type,
 };
 use uuid::Uuid;
 
+use crate::components::combobox::fold_spanish_diacritics;
+
+use crate::analytics_view::{ApplyStarterTemplateHandler, StarterTemplateProfileVm};
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn,
-    TextInput, TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone,
-    normalize_feedback_message, render_banner, render_button, render_copyable_text,
-    render_empty_state, render_empty_state_with_action, render_feedback_banner, render_filter_chip,
-    render_kpi_tile, render_modal, render_page_header, render_segmented_tab, render_status_badge,
-    render_table_columns_header, render_table_scroll_wrap, render_table_shell, render_tech_tag,
+    BannerTone, ButtonSize, ButtonVariant, ComboboxOption, InputFilter, PageSizeChangeHandler,
+    PaginationState, SearchableCombobox, StatusTone, TableAlign, TableColumn, TextInput,
+    TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
+    render_banner, render_button, render_copyable_text, render_empty_state,
+    render_empty_state_with_action, render_feedback_banner, render_filter_chip,
+    render_fixed_height_modal, render_kpi_tile, render_modal, render_page_header,
+    render_segmented_tab, render_status_badge, render_table_columns_header,
+    render_table_pagination, render_table_scroll_wrap, render_table_shell, render_tech_tag,
     table_min_width_px,
 };
+use crate::dashboard::unit_label_es;
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
 use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, active_palette, tabular_nums};
@@ -31,6 +41,7 @@ use crate::theme::{TYPE_BODY, TYPE_CAPTION, WarehousePalette, active_palette, ta
 pub enum CatalogTab {
     #[default]
     Items,
+    Categories,
     Locations,
     Suppliers,
 }
@@ -39,8 +50,19 @@ pub enum CatalogTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CatalogModal {
     Item,
+    Category,
     Location,
     Supplier,
+    StarterTemplates,
+}
+
+/// Step index inside the fixed-height `"Nuevo artículo"` / `"Editar artículo"` wizard (`F05`, `F17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ItemWizardStep {
+    #[default]
+    Identity,
+    StockAndCategory,
+    RulesMediaAndUom,
 }
 
 /// Active form field receiving typed characters in [`CatalogView`], preventing HID scanner
@@ -53,14 +75,19 @@ pub enum CatalogFocusField {
     ItemName,
     ItemSku,
     ItemBarcode,
-    ItemCategory,
     ItemMinStock,
     ItemParLevel,
+    ItemOrderingCost,
+    ItemHoldingCostAnnual,
+    ItemUnitCost,
+    ItemSalePrice,
+    ItemCurrency,
     ItemMaintenanceDate,
     ItemMaintenanceNotes,
     UomCode,
     UomLabel,
     UomFactor,
+    CategoryName,
     LocationName,
     LocationCode,
     SupplierName,
@@ -69,6 +96,14 @@ pub enum CatalogFocusField {
     SupplierEmail,
     SupplierLeadTime,
     SupplierNotes,
+}
+
+/// Pure UI view model for a workspace-managed category (`F23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogCategoryVm {
+    pub id: Uuid,
+    pub name: String,
+    pub version: i64,
 }
 
 /// Pure UI view model for a Multi-UOM pack row.
@@ -100,6 +135,11 @@ pub struct CatalogItemVm {
     pub asset_status: Option<AssetStatus>,
     pub maintenance_notes: Option<String>,
     pub next_maintenance_date: Option<String>,
+    pub ordering_cost: Option<String>,
+    pub holding_cost_annual: Option<String>,
+    pub last_unit_cost: Option<String>,
+    pub last_sale_price: Option<String>,
+    pub currency: Option<String>,
     pub version: i64,
     pub uoms: Vec<CatalogItemUomVm>,
 }
@@ -108,6 +148,7 @@ pub struct CatalogItemVm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogLocationVm {
     pub id: Uuid,
+    pub parent_id: Option<Uuid>,
     pub name: String,
     pub code: String,
     pub location_type: LocationType,
@@ -133,7 +174,9 @@ pub struct CatalogSupplierVm {
 pub struct CatalogData {
     pub role: WorkspaceRole,
     pub permissions: WorkspacePermissions,
+    pub default_currency: String,
     pub items: Vec<CatalogItemVm>,
+    pub categories: Vec<CatalogCategoryVm>,
     pub locations: Vec<CatalogLocationVm>,
     pub suppliers: Vec<CatalogSupplierVm>,
 }
@@ -143,7 +186,9 @@ impl Default for CatalogData {
         Self {
             role: WorkspaceRole::Member,
             permissions: WorkspacePermissions::none(),
+            default_currency: "EUR".to_string(),
             items: Vec::new(),
+            categories: Vec::new(),
             locations: Vec::new(),
             suppliers: Vec::new(),
         }
@@ -169,7 +214,20 @@ pub struct CatalogSaveItemRequest {
     pub asset_status: Option<AssetStatus>,
     pub maintenance_notes: Option<String>,
     pub next_maintenance_date: Option<String>,
+    pub ordering_cost: Option<String>,
+    pub holding_cost_annual: Option<String>,
+    pub last_unit_cost: Option<String>,
+    pub last_sale_price: Option<String>,
+    pub currency: Option<String>,
     pub uoms: Vec<CatalogItemUomVm>,
+}
+
+/// Request emitted when creating or renaming a workspace category (`F23`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogSaveCategoryRequest {
+    pub existing_category_id: Option<Uuid>,
+    pub expected_version: Option<i64>,
+    pub name: String,
 }
 
 /// Request emitted when creating or updating a warehouse location.
@@ -177,6 +235,7 @@ pub struct CatalogSaveItemRequest {
 pub struct CatalogSaveLocationRequest {
     pub existing_location_id: Option<Uuid>,
     pub expected_version: Option<i64>,
+    pub parent_id: Option<Uuid>,
     pub name: String,
     pub code: String,
     pub location_type: LocationType,
@@ -198,6 +257,8 @@ pub struct CatalogSaveSupplierRequest {
 
 pub type SaveCatalogItemHandler =
     Arc<dyn Fn(CatalogSaveItemRequest, &mut Window, &mut App) + Send + Sync>;
+pub type SaveCatalogCategoryHandler =
+    Arc<dyn Fn(CatalogSaveCategoryRequest, &mut Window, &mut App) + Send + Sync>;
 pub type SaveCatalogLocationHandler =
     Arc<dyn Fn(CatalogSaveLocationRequest, &mut Window, &mut App) + Send + Sync>;
 pub type SaveCatalogSupplierHandler =
@@ -219,6 +280,11 @@ struct ItemDraft {
     base_unit: CountingUnit,
     min_stock: String,
     par_level: String,
+    ordering_cost: String,
+    holding_cost_annual: String,
+    last_unit_cost: String,
+    last_sale_price: String,
+    currency: String,
     preferred_supplier_id: Option<Uuid>,
     default_location_id: Option<Uuid>,
     asset_status: AssetStatus,
@@ -246,6 +312,11 @@ impl Default for ItemDraft {
             base_unit: CountingUnit::Unit,
             min_stock: "1".to_string(),
             par_level: "5".to_string(),
+            ordering_cost: String::new(),
+            holding_cost_annual: String::new(),
+            last_unit_cost: String::new(),
+            last_sale_price: String::new(),
+            currency: String::new(),
             preferred_supplier_id: None,
             default_location_id: None,
             asset_status: AssetStatus::Operational,
@@ -260,10 +331,18 @@ impl Default for ItemDraft {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct CategoryDraft {
+    editing_id: Option<Uuid>,
+    expected_version: Option<i64>,
+    name: String,
+}
+
 #[derive(Debug, Clone)]
 struct LocationDraft {
     editing_id: Option<Uuid>,
     expected_version: Option<i64>,
+    parent_id: Option<Uuid>,
     name: String,
     code: String,
     location_type: LocationType,
@@ -275,10 +354,11 @@ impl Default for LocationDraft {
         Self {
             editing_id: None,
             expected_version: None,
+            parent_id: None,
             name: String::new(),
             code: String::new(),
-            location_type: LocationType::Rack,
-            location_role: LocationRole::PickFace,
+            location_type: LocationType::Warehouse,
+            location_role: LocationRole::Reserve,
         }
     }
 }
@@ -297,8 +377,16 @@ struct SupplierDraft {
 
 #[derive(Debug, Clone)]
 enum PendingCatalogSubmit {
-    Item(Box<ItemDraft>),
-    Location(LocationDraft),
+    Item {
+        draft: Box<ItemDraft>,
+        wizard_step: ItemWizardStep,
+        sku_auto: bool,
+    },
+    Category(CategoryDraft),
+    Location {
+        draft: LocationDraft,
+        code_auto: bool,
+    },
     Supplier(SupplierDraft),
 }
 
@@ -307,14 +395,19 @@ struct CatalogInputs {
     item_name: Entity<TextInput>,
     item_sku: Entity<TextInput>,
     item_barcode: Entity<TextInput>,
-    item_category: Entity<TextInput>,
     item_min_stock: Entity<TextInput>,
     item_par_level: Entity<TextInput>,
+    item_ordering_cost: Entity<TextInput>,
+    item_holding_cost_annual: Entity<TextInput>,
+    item_unit_cost: Entity<TextInput>,
+    item_sale_price: Entity<TextInput>,
+    item_currency: Entity<TextInput>,
     item_maintenance_date: Entity<TextInput>,
     item_maintenance_notes: Entity<TextInput>,
     uom_code: Entity<TextInput>,
     uom_label: Entity<TextInput>,
     uom_factor: Entity<TextInput>,
+    category_name: Entity<TextInput>,
     location_name: Entity<TextInput>,
     location_code: Entity<TextInput>,
     supplier_name: Entity<TextInput>,
@@ -323,9 +416,13 @@ struct CatalogInputs {
     supplier_email: Entity<TextInput>,
     supplier_lead_time: Entity<TextInput>,
     supplier_notes: Entity<TextInput>,
+    item_category_combobox: Entity<SearchableCombobox>,
+    item_location_combobox: Entity<SearchableCombobox>,
+    item_supplier_combobox: Entity<SearchableCombobox>,
+    loc_parent_combobox: Entity<SearchableCombobox>,
 }
 
-/// Adaptive Catalog, Locations, Multi-UOM, and Suppliers workspace view with modal forms and multi-column tables.
+/// Adaptive Catalog, Categories, Hierarchical Locations, Multi-UOM, and Suppliers workspace view.
 pub struct CatalogView {
     focus_handle: FocusHandle,
     inputs: CatalogInputs,
@@ -333,20 +430,32 @@ pub struct CatalogView {
     data: CatalogData,
     active_tab: CatalogTab,
     active_modal: Option<CatalogModal>,
+    item_wizard_step: ItemWizardStep,
+    item_sku_auto: bool,
+    location_code_auto: bool,
     host_renders_modals: bool,
+    items_pagination: PaginationState,
+    categories_pagination: PaginationState,
+    locations_pagination: PaginationState,
+    suppliers_pagination: PaginationState,
+    page_size: usize,
     search_query: String,
     focus_field: CatalogFocusField,
     item_draft: ItemDraft,
+    category_draft: CategoryDraft,
     location_draft: LocationDraft,
     supplier_draft: SupplierDraft,
     pending_submit: Option<PendingCatalogSubmit>,
     feedback: Option<SharedString>,
     on_toast: Option<ToastSink>,
     on_save_item: Option<SaveCatalogItemHandler>,
+    on_save_category: Option<SaveCatalogCategoryHandler>,
     on_save_location: Option<SaveCatalogLocationHandler>,
     on_save_supplier: Option<SaveCatalogSupplierHandler>,
     on_pick_photo: Option<PickItemPhotoHandler>,
     on_open_item: Option<OpenItemFromCatalogHandler>,
+    on_apply_template: Option<ApplyStarterTemplateHandler>,
+    on_page_size_change: Option<PageSizeChangeHandler>,
 }
 
 impl CatalogView {
@@ -358,7 +467,7 @@ impl CatalogView {
                           initial: &'static str,
                           filter: InputFilter,
                           max_len: Option<usize>,
-                          sync: fn(&mut CatalogView, &App),
+                          sync: fn(&mut CatalogView, &mut Context<CatalogView>),
                           cx: &mut Context<Self>| {
             let weak = cx.weak_entity();
             cx.new(|cx| {
@@ -401,6 +510,7 @@ impl CatalogView {
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.search_query = this.inputs.search.read(cx).value().to_string();
+                        this.reset_all_pages();
                         cx.notify();
                     });
                 });
@@ -410,13 +520,108 @@ impl CatalogView {
                 cx.defer(move |cx| {
                     let _ = weak.update(cx, |this, cx| {
                         this.search_query = this.inputs.search.read(cx).value().to_string();
+                        this.reset_all_pages();
                         cx.notify();
                     });
                 });
             })
         });
 
+        let root_focus_handle = cx.focus_handle();
+        let weak_cat_cb = cx.weak_entity();
+        let restore_cat_fh = root_focus_handle.clone();
+        let item_category_combobox = cx.new(|cx| {
+            SearchableCombobox::new("item-category-combobox", "Selecciona categoría...", cx)
+                .with_label("Categoría *")
+                .with_restore_focus(restore_cat_fh)
+                .on_select(move |_, _, cx| {
+                    let weak = weak_cat_cb.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if let Some(sel) = this
+                                .inputs
+                                .item_category_combobox
+                                .read(cx)
+                                .selected_id()
+                                .map(|s| s.to_string())
+                            {
+                                this.set_item_category(sel, cx);
+                            }
+                        });
+                    });
+                })
+        });
+        let weak_loc_cb = cx.weak_entity();
+        let restore_loc_fh = root_focus_handle.clone();
+        let item_location_combobox = cx.new(|cx| {
+            SearchableCombobox::new("item-location-combobox", "Sin ubicación predeterminada", cx)
+                .with_label("Ubicación predeterminada")
+                .with_empty_option("Sin ubicación")
+                .with_restore_focus(restore_loc_fh)
+                .on_select(move |_, _, cx| {
+                    let weak = weak_loc_cb.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let parsed = this
+                                .inputs
+                                .item_location_combobox
+                                .read(cx)
+                                .selected_id()
+                                .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                            this.set_item_default_location(parsed, cx);
+                        });
+                    });
+                })
+        });
+        let weak_sup_cb = cx.weak_entity();
+        let restore_sup_fh = root_focus_handle.clone();
+        let item_supplier_combobox = cx.new(|cx| {
+            SearchableCombobox::new("item-supplier-combobox", "Sin proveedor preferido", cx)
+                .with_label("Proveedor preferido")
+                .with_empty_option("Sin proveedor")
+                .with_restore_focus(restore_sup_fh)
+                .on_select(move |_, _, cx| {
+                    let weak = weak_sup_cb.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let parsed = this
+                                .inputs
+                                .item_supplier_combobox
+                                .read(cx)
+                                .selected_id()
+                                .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                            this.set_item_preferred_supplier(parsed, cx);
+                        });
+                    });
+                })
+        });
+        let weak_parent_cb = cx.weak_entity();
+        let restore_parent_fh = root_focus_handle.clone();
+        let loc_parent_combobox = cx.new(|cx| {
+            SearchableCombobox::new("loc-parent-combobox", "Sin padre (nivel raíz)", cx)
+                .with_label("Ubicación padre (opcional)")
+                .with_empty_option("Raíz (sin padre)")
+                .with_restore_focus(restore_parent_fh)
+                .on_select(move |_, _, cx| {
+                    let weak = weak_parent_cb.clone();
+                    cx.defer(move |cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            let parsed = this
+                                .inputs
+                                .loc_parent_combobox
+                                .read(cx)
+                                .selected_id()
+                                .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                            this.set_location_parent(parsed, cx);
+                        });
+                    });
+                })
+        });
+
         let phone_code_filter = InputFilter::Custom(Rc::new(|c| c.is_ascii_digit() || c == '+'));
+        let money_filter =
+            InputFilter::Custom(Rc::new(|c| c.is_ascii_digit() || c == '.' || c == ','));
+        let currency_filter = InputFilter::Custom(Rc::new(|c| c.is_ascii_alphabetic()));
         let inputs = CatalogInputs {
             search,
             item_name: make_field(
@@ -426,37 +631,33 @@ impl CatalogView {
                 "",
                 InputFilter::Any,
                 None,
-                |v, cx| v.item_draft.name = v.inputs.item_name.read(cx).value().to_string(),
+                |v, cx| {
+                    v.item_draft.name = v.inputs.item_name.read(cx).value().to_string();
+                    v.maybe_refresh_auto_sku(cx);
+                },
                 cx,
             ),
             item_sku: make_field(
                 "item-field-sku",
-                "SKU",
+                "SKU (autogenerable)",
                 "GUA-01",
                 "",
-                InputFilter::Any,
-                None,
-                |v, cx| v.item_draft.sku = v.inputs.item_sku.read(cx).value().to_string(),
+                InputFilter::Code,
+                Some(64),
+                |v, cx| {
+                    v.item_sku_auto = false;
+                    v.item_draft.sku = v.inputs.item_sku.read(cx).value().to_string();
+                },
                 cx,
             ),
             item_barcode: make_field(
                 "item-field-barcode",
-                "Código barras",
-                "84100000",
+                "Código de barras (opcional / escaneable)",
+                "Escanea o genera EAN-13",
                 "",
                 InputFilter::Any,
-                None,
+                Some(128),
                 |v, cx| v.item_draft.barcode = v.inputs.item_barcode.read(cx).value().to_string(),
-                cx,
-            ),
-            item_category: make_field(
-                "item-field-category",
-                "Categoría *",
-                "General",
-                "General",
-                InputFilter::Any,
-                None,
-                |v, cx| v.item_draft.category = v.inputs.item_category.read(cx).value().to_string(),
                 cx,
             ),
             item_min_stock: make_field(
@@ -473,13 +674,92 @@ impl CatalogView {
             ),
             item_par_level: make_field(
                 "item-field-par",
-                "Nivel par",
+                "Nivel par (stock objetivo)",
                 "5",
                 "5",
                 InputFilter::Integer,
                 None,
                 |v, cx| {
                     v.item_draft.par_level = v.inputs.item_par_level.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_ordering_cost: make_field(
+                "item-field-ordering-cost",
+                "Costo por pedido (EOQ)",
+                "Ej. 25.00",
+                "",
+                money_filter.clone(),
+                Some(20),
+                |v, cx| {
+                    v.item_draft.ordering_cost =
+                        v.inputs.item_ordering_cost.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_holding_cost_annual: make_field(
+                "item-field-holding-cost",
+                "Costo anual mant. (EOQ > 0)",
+                "Ej. 1.20",
+                "",
+                money_filter.clone(),
+                Some(20),
+                |v, cx| {
+                    v.item_draft.holding_cost_annual = v
+                        .inputs
+                        .item_holding_cost_annual
+                        .read(cx)
+                        .value()
+                        .to_string()
+                },
+                cx,
+            ),
+            item_unit_cost: make_field(
+                "item-field-unit-cost",
+                "Costo unitario (opcional)",
+                "Ej. 4.50",
+                "",
+                money_filter.clone(),
+                Some(20),
+                |v, cx| {
+                    v.item_draft.last_unit_cost =
+                        v.inputs.item_unit_cost.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_sale_price: make_field(
+                "item-field-sale-price",
+                "Precio venta (opcional)",
+                "Ej. 7.90",
+                "",
+                money_filter,
+                Some(20),
+                |v, cx| {
+                    v.item_draft.last_sale_price =
+                        v.inputs.item_sale_price.read(cx).value().to_string()
+                },
+                cx,
+            ),
+            item_currency: make_field(
+                "item-field-currency",
+                "Moneda",
+                "EUR",
+                "",
+                currency_filter,
+                Some(3),
+                |v, cx| {
+                    let upper = v
+                        .inputs
+                        .item_currency
+                        .read(cx)
+                        .value()
+                        .to_ascii_uppercase();
+                    if v.inputs.item_currency.read(cx).value() != upper {
+                        v.inputs
+                            .item_currency
+                            .update(cx, |i, cx| i.set_value(upper.clone(), None, cx));
+                    }
+                    v.item_draft.currency = upper;
                 },
                 cx,
             ),
@@ -531,7 +811,7 @@ impl CatalogView {
             ),
             uom_factor: make_field(
                 "uom-field-factor",
-                "Factor base",
+                "Unidades por presentación (Factor base)",
                 "10",
                 "10",
                 InputFilter::Integer,
@@ -539,27 +819,41 @@ impl CatalogView {
                 |v, cx| v.item_draft.uom_factor = v.inputs.uom_factor.read(cx).value().to_string(),
                 cx,
             ),
+            category_name: make_field(
+                "cat-field-name",
+                "Nombre de la categoría *",
+                "Ej. Protección Personal (EPP)",
+                "",
+                InputFilter::Any,
+                Some(120),
+                |v, cx| {
+                    v.category_draft.name = v.inputs.category_name.read(cx).value().to_string()
+                },
+                cx,
+            ),
             location_name: make_field(
                 "loc-field-name",
                 "Nombre ubicación *",
-                "Pasillo C",
+                "Ej. Pasillo 3, Estante 6, Nivel 3",
                 "",
                 InputFilter::Any,
                 None,
                 |v, cx| {
-                    v.location_draft.name = v.inputs.location_name.read(cx).value().to_string()
+                    v.location_draft.name = v.inputs.location_name.read(cx).value().to_string();
+                    v.maybe_refresh_auto_location_code(cx);
                 },
                 cx,
             ),
             location_code: make_field(
                 "loc-field-code",
-                "Código *",
-                "PAS-C",
+                "Código jerárquico *",
+                "P03-E06-N03",
                 "",
-                InputFilter::Any,
-                None,
+                InputFilter::Code,
+                Some(64),
                 |v, cx| {
-                    v.location_draft.code = v.inputs.location_code.read(cx).value().to_string()
+                    v.location_code_auto = false;
+                    v.location_draft.code = v.inputs.location_code.read(cx).value().to_string();
                 },
                 cx,
             ),
@@ -637,30 +931,53 @@ impl CatalogView {
                 },
                 cx,
             ),
+            item_category_combobox,
+            item_location_combobox,
+            item_supplier_combobox,
+            loc_parent_combobox,
         };
 
-        Self {
-            focus_handle: cx.focus_handle(),
+        let default_cur = data.default_currency.clone();
+        inputs
+            .item_currency
+            .update(cx, |i, cx| i.set_placeholder(default_cur, cx));
+
+        let view = Self {
+            focus_handle: root_focus_handle,
             inputs,
             pending_focus: false,
             data,
             active_tab: CatalogTab::Items,
             active_modal: None,
+            item_wizard_step: ItemWizardStep::Identity,
+            item_sku_auto: false,
+            location_code_auto: false,
             host_renders_modals: false,
+            items_pagination: PaginationState::default(),
+            categories_pagination: PaginationState::default(),
+            locations_pagination: PaginationState::default(),
+            suppliers_pagination: PaginationState::default(),
+            page_size: PaginationState::default().page_size,
             search_query: String::new(),
             focus_field: CatalogFocusField::None,
             item_draft: ItemDraft::default(),
+            category_draft: CategoryDraft::default(),
             location_draft: LocationDraft::default(),
             supplier_draft: SupplierDraft::default(),
             pending_submit: None,
             feedback: None,
             on_toast: None,
             on_save_item: None,
+            on_save_category: None,
             on_save_location: None,
             on_save_supplier: None,
             on_pick_photo: None,
             on_open_item: None,
-        }
+            on_apply_template: None,
+            on_page_size_change: None,
+        };
+        view.sync_combobox_options(cx);
+        view
     }
 
     #[must_use]
@@ -675,17 +992,28 @@ impl CatalogView {
         self
     }
 
+    /// Returns `true` when any catalog modal is currently open.
+    #[must_use]
+    pub const fn has_active_modal(&self) -> bool {
+        self.active_modal.is_some()
+    }
+
     /// Renders the currently open modal wrapped in a full-viewport overlay container for host-level mounting.
     pub fn render_active_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let p = active_palette(cx);
         let modal_el = match self.active_modal {
             Some(CatalogModal::Item) => self.render_item_modal(p, cx).into_any_element(),
+            Some(CatalogModal::Category) => self.render_category_modal(p, cx).into_any_element(),
             Some(CatalogModal::Location) => self.render_location_modal(p, cx).into_any_element(),
             Some(CatalogModal::Supplier) => self.render_supplier_modal(p, cx).into_any_element(),
+            Some(CatalogModal::StarterTemplates) => self
+                .render_starter_templates_modal(p, cx)
+                .into_any_element(),
             None => return None,
         };
         Some(
             div()
+                .track_focus(&self.focus_handle)
                 .absolute()
                 .inset_0()
                 .on_key_down(cx.listener(Self::handle_key_down))
@@ -697,6 +1025,12 @@ impl CatalogView {
     #[must_use]
     pub fn with_on_save_item(mut self, handler: SaveCatalogItemHandler) -> Self {
         self.on_save_item = Some(handler);
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_save_category(mut self, handler: SaveCatalogCategoryHandler) -> Self {
+        self.on_save_category = Some(handler);
         self
     }
 
@@ -724,14 +1058,89 @@ impl CatalogView {
         self
     }
 
+    #[must_use]
+    pub fn with_on_apply_template(mut self, handler: ApplyStarterTemplateHandler) -> Self {
+        self.on_apply_template = Some(handler);
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_page_size_change(mut self, handler: PageSizeChangeHandler) -> Self {
+        self.on_page_size_change = Some(handler);
+        self
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let size = page_size.max(1);
+        self.page_size = size;
+        self.items_pagination.set_page_size(size);
+        self.categories_pagination.set_page_size(size);
+        self.locations_pagination.set_page_size(size);
+        self.suppliers_pagination.set_page_size(size);
+        cx.notify();
+    }
+
+    fn reset_all_pages(&mut self) {
+        self.items_pagination.page = 1;
+        self.categories_pagination.page = 1;
+        self.locations_pagination.page = 1;
+        self.suppliers_pagination.page = 1;
+    }
+
+    pub fn open_starter_templates_modal(&mut self, cx: &mut Context<Self>) {
+        if !self.data.permissions.can_manage() {
+            self.set_feedback(
+                Some("Requiere permiso inventory_manage para aplicar plantillas iniciales.".into()),
+                cx,
+            );
+            return;
+        }
+        self.active_modal = Some(CatalogModal::StarterTemplates);
+        self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    pub fn trigger_apply_template(
+        &mut self,
+        profile: StarterTemplateProfileVm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.data.permissions.can_manage() {
+            self.set_feedback(
+                Some("Requiere permiso inventory_manage para aplicar plantillas iniciales.".into()),
+                cx,
+            );
+            return;
+        }
+        if self.active_modal == Some(CatalogModal::StarterTemplates) {
+            self.active_modal = None;
+        }
+        if let Some(cb) = self.on_apply_template.clone() {
+            cb(profile, window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn replace_data(&mut self, data: CatalogData, cx: &mut Context<Self>) {
+        let default_cur = data.default_currency.clone();
         self.data = data;
+        self.inputs
+            .item_currency
+            .update(cx, |i, cx| i.set_placeholder(default_cur, cx));
+        self.sync_combobox_options(cx);
         cx.notify();
     }
 
     pub fn set_active_tab(&mut self, tab: CatalogTab, cx: &mut Context<Self>) {
+        if self.active_modal.is_some() {
+            self.close_modal(cx);
+        }
         if self.active_tab != tab {
             self.search_query.clear();
+            self.reset_all_pages();
             self.inputs
                 .search
                 .update(cx, |i, cx| i.set_value("", None, cx));
@@ -739,13 +1148,13 @@ impl CatalogView {
         self.active_tab = tab;
         let search_placeholder = match tab {
             CatalogTab::Items => "Buscar artículo por nombre, SKU, código o categoría...",
+            CatalogTab::Categories => "Buscar categoría por nombre...",
             CatalogTab::Locations => "Buscar ubicación por nombre o código...",
             CatalogTab::Suppliers => "Buscar proveedor por nombre, teléfono, correo o notas...",
         };
         self.inputs
             .search
             .update(cx, |i, cx| i.set_placeholder(search_placeholder, cx));
-        self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
         self.pending_focus = true;
         self.feedback = None;
@@ -755,6 +1164,7 @@ impl CatalogView {
     pub fn set_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
         let q = query.into();
         self.search_query = q.clone();
+        self.reset_all_pages();
         self.inputs
             .search
             .update(cx, |i, cx| i.set_value(q, None, cx));
@@ -771,9 +1181,44 @@ impl CatalogView {
         self.active_modal
     }
 
+    #[must_use]
+    pub const fn item_wizard_step(&self) -> ItemWizardStep {
+        self.item_wizard_step
+    }
+
+    pub fn set_item_wizard_step(&mut self, step: ItemWizardStep, cx: &mut Context<Self>) {
+        self.item_wizard_step = step;
+        self.focus_field = match step {
+            ItemWizardStep::Identity => CatalogFocusField::ItemName,
+            ItemWizardStep::StockAndCategory => CatalogFocusField::ItemMinStock,
+            ItemWizardStep::RulesMediaAndUom => {
+                if self.item_draft.item_kind == ItemKind::ReusableAsset {
+                    CatalogFocusField::ItemMaintenanceDate
+                } else {
+                    CatalogFocusField::UomCode
+                }
+            }
+        };
+        self.pending_focus = true;
+        cx.notify();
+    }
+
     pub fn open_new_item_modal(&mut self, cx: &mut Context<Self>) {
         self.active_tab = CatalogTab::Items;
-        self.item_draft = ItemDraft::default();
+        let default_cat = self
+            .data
+            .categories
+            .first()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "General".to_string());
+        self.item_draft = ItemDraft {
+            category: default_cat,
+            ..ItemDraft::default()
+        };
+        self.item_sku_auto = true;
+        self.item_draft.sku = self.compute_auto_sku();
+        self.item_wizard_step = ItemWizardStep::Identity;
+        self.sync_combobox_options(cx);
         self.sync_inputs_from_drafts(cx);
         self.active_modal = Some(CatalogModal::Item);
         self.focus_field = CatalogFocusField::ItemName;
@@ -782,9 +1227,49 @@ impl CatalogView {
         cx.notify();
     }
 
+    pub fn open_new_category_modal(&mut self, cx: &mut Context<Self>) {
+        self.active_tab = CatalogTab::Categories;
+        self.category_draft = CategoryDraft::default();
+        self.sync_inputs_from_drafts(cx);
+        self.active_modal = Some(CatalogModal::Category);
+        self.focus_field = CatalogFocusField::CategoryName;
+        self.pending_focus = true;
+        self.feedback = None;
+        cx.notify();
+    }
+
     pub fn open_new_location_modal(&mut self, cx: &mut Context<Self>) {
         self.active_tab = CatalogTab::Locations;
         self.location_draft = LocationDraft::default();
+        self.location_code_auto = true;
+        self.location_draft.code = self.compute_auto_location_code();
+        self.sync_combobox_options(cx);
+        self.sync_inputs_from_drafts(cx);
+        self.active_modal = Some(CatalogModal::Location);
+        self.focus_field = CatalogFocusField::LocationName;
+        self.pending_focus = true;
+        self.feedback = None;
+        cx.notify();
+    }
+
+    /// Opens `"Nueva ubicación"` pre-linked to `parent_id` with suggested child type & code (`F08`).
+    pub fn open_new_child_location_modal(&mut self, parent_id: Uuid, cx: &mut Context<Self>) {
+        let parent_type = self
+            .data
+            .locations
+            .iter()
+            .find(|l| l.id == parent_id)
+            .map(|l| l.location_type);
+        self.active_tab = CatalogTab::Locations;
+        self.location_draft = LocationDraft {
+            parent_id: Some(parent_id),
+            location_type: suggested_child_location_type(parent_type),
+            location_role: LocationRole::PickFace,
+            ..LocationDraft::default()
+        };
+        self.location_code_auto = true;
+        self.location_draft.code = self.compute_auto_location_code();
+        self.sync_combobox_options(cx);
         self.sync_inputs_from_drafts(cx);
         self.active_modal = Some(CatalogModal::Location);
         self.focus_field = CatalogFocusField::LocationName;
@@ -805,10 +1290,23 @@ impl CatalogView {
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.inputs.item_category_combobox.update(cx, |c, cx| c.close(cx));
+        self.inputs.item_location_combobox.update(cx, |c, cx| c.close(cx));
+        self.inputs.item_supplier_combobox.update(cx, |c, cx| c.close(cx));
+        self.inputs.loc_parent_combobox.update(cx, |c, cx| c.close(cx));
         match self.active_modal {
-            Some(CatalogModal::Item) => self.item_draft = ItemDraft::default(),
-            Some(CatalogModal::Location) => self.location_draft = LocationDraft::default(),
+            Some(CatalogModal::Item) => {
+                self.item_draft = ItemDraft::default();
+                self.item_wizard_step = ItemWizardStep::Identity;
+                self.item_sku_auto = false;
+            }
+            Some(CatalogModal::Category) => self.category_draft = CategoryDraft::default(),
+            Some(CatalogModal::Location) => {
+                self.location_draft = LocationDraft::default();
+                self.location_code_auto = false;
+            }
             Some(CatalogModal::Supplier) => self.supplier_draft = SupplierDraft::default(),
+            Some(CatalogModal::StarterTemplates) => {}
             None => {}
         }
         self.sync_inputs_from_drafts(cx);
@@ -828,15 +1326,38 @@ impl CatalogView {
     pub fn restore_failed_submission(&mut self, error: SharedString, cx: &mut Context<Self>) {
         if let Some(snap) = self.pending_submit.take() {
             match snap {
-                PendingCatalogSubmit::Item(draft) => {
+                PendingCatalogSubmit::Item {
+                    draft,
+                    wizard_step,
+                    sku_auto,
+                } => {
                     self.active_tab = CatalogTab::Items;
                     self.item_draft = *draft;
+                    self.item_sku_auto = sku_auto;
                     self.active_modal = Some(CatalogModal::Item);
-                    self.focus_field = CatalogFocusField::ItemName;
+                    self.item_wizard_step = wizard_step;
+                    self.focus_field = match wizard_step {
+                        ItemWizardStep::Identity => CatalogFocusField::ItemName,
+                        ItemWizardStep::StockAndCategory => CatalogFocusField::ItemMinStock,
+                        ItemWizardStep::RulesMediaAndUom => {
+                            if self.item_draft.item_kind == ItemKind::ReusableAsset {
+                                CatalogFocusField::ItemMaintenanceDate
+                            } else {
+                                CatalogFocusField::UomCode
+                            }
+                        }
+                    };
                 }
-                PendingCatalogSubmit::Location(draft) => {
+                PendingCatalogSubmit::Category(draft) => {
+                    self.active_tab = CatalogTab::Categories;
+                    self.category_draft = draft;
+                    self.active_modal = Some(CatalogModal::Category);
+                    self.focus_field = CatalogFocusField::CategoryName;
+                }
+                PendingCatalogSubmit::Location { draft, code_auto } => {
                     self.active_tab = CatalogTab::Locations;
                     self.location_draft = draft;
+                    self.location_code_auto = code_auto;
                     self.active_modal = Some(CatalogModal::Location);
                     self.focus_field = CatalogFocusField::LocationName;
                 }
@@ -847,6 +1368,7 @@ impl CatalogView {
                     self.focus_field = CatalogFocusField::SupplierName;
                 }
             }
+            self.sync_combobox_options(cx);
             self.sync_inputs_from_drafts(cx);
             self.pending_focus = true;
         }
@@ -859,11 +1381,41 @@ impl CatalogView {
     }
 
     #[must_use]
+    pub fn draft_item_sku(&self) -> &str {
+        &self.item_draft.sku
+    }
+
+    #[must_use]
+    pub fn draft_item_barcode(&self) -> &str {
+        &self.item_draft.barcode
+    }
+
+    #[must_use]
+    pub fn draft_item_category(&self) -> &str {
+        &self.item_draft.category
+    }
+
+    #[must_use]
     pub fn draft_item_min_stock(&self) -> &str {
         &self.item_draft.min_stock
     }
 
+    #[must_use]
+    pub fn draft_location_code(&self) -> &str {
+        &self.location_draft.code
+    }
+
+    #[must_use]
+    pub const fn draft_location_parent(&self) -> Option<Uuid> {
+        self.location_draft.parent_id
+    }
+
     pub fn set_focus_field(&mut self, field: CatalogFocusField, cx: &mut Context<Self>) {
+        if self.active_modal == Some(CatalogModal::Item)
+            && let Some(step) = wizard_step_for_field(field)
+        {
+            self.item_wizard_step = step;
+        }
         self.focus_field = field;
         self.pending_focus = true;
         cx.notify();
@@ -880,6 +1432,9 @@ impl CatalogView {
     }
 
     pub fn set_item_kind(&mut self, kind: ItemKind, cx: &mut Context<Self>) {
+        if self.item_draft.editing_id.is_some() {
+            return;
+        }
         self.item_draft.item_kind = kind;
         if kind != ItemKind::ReusableAsset {
             self.item_draft.maintenance_notes.clear();
@@ -904,13 +1459,60 @@ impl CatalogView {
         cx.notify();
     }
 
+    pub fn set_item_category(&mut self, category: impl Into<String>, cx: &mut Context<Self>) {
+        let cat = category.into();
+        let resolved = self
+            .data
+            .categories
+            .iter()
+            .find(|c| c.name.trim().to_lowercase() == cat.trim().to_lowercase())
+            .map_or(cat, |c| c.name.clone());
+        self.item_draft.category = resolved.clone();
+        self.inputs
+            .item_category_combobox
+            .update(cx, |cb, cx| cb.set_selected(Some(resolved.into()), cx));
+        self.maybe_refresh_auto_sku(cx);
+        cx.notify();
+    }
+
+    pub fn regenerate_item_sku(&mut self, cx: &mut Context<Self>) {
+        self.item_sku_auto = true;
+        let sku = self.compute_auto_sku();
+        self.item_draft.sku = sku.clone();
+        self.inputs
+            .item_sku
+            .update(cx, |i, cx| i.set_value(sku, None, cx));
+        cx.notify();
+    }
+
+    pub fn generate_item_barcode(&mut self, cx: &mut Context<Self>) {
+        let existing: Vec<&str> = self
+            .data
+            .items
+            .iter()
+            .filter_map(|it| it.barcode.as_deref())
+            .collect();
+        let code = generate_internal_barcode(Uuid::new_v4(), &existing);
+        self.item_draft.barcode = code.clone();
+        self.inputs
+            .item_barcode
+            .update(cx, |i, cx| i.set_value(code, None, cx));
+        cx.notify();
+    }
+
     pub fn set_item_default_location(&mut self, loc_id: Option<Uuid>, cx: &mut Context<Self>) {
         self.item_draft.default_location_id = loc_id;
+        self.inputs.item_location_combobox.update(cx, |cb, cx| {
+            cb.set_selected(loc_id.map(|id| SharedString::from(id.to_string())), cx)
+        });
         cx.notify();
     }
 
     pub fn set_item_preferred_supplier(&mut self, sup_id: Option<Uuid>, cx: &mut Context<Self>) {
         self.item_draft.preferred_supplier_id = sup_id;
+        self.inputs.item_supplier_combobox.update(cx, |cb, cx| {
+            cb.set_selected(sup_id.map(|id| SharedString::from(id.to_string())), cx)
+        });
         cx.notify();
     }
 
@@ -919,14 +1521,234 @@ impl CatalogView {
         cx.notify();
     }
 
+    pub fn set_location_parent(&mut self, parent_id: Option<Uuid>, cx: &mut Context<Self>) {
+        self.location_draft.parent_id = parent_id;
+        if self.location_draft.editing_id.is_none() {
+            let parent_type = parent_id.and_then(|pid| {
+                self.data
+                    .locations
+                    .iter()
+                    .find(|l| l.id == pid)
+                    .map(|l| l.location_type)
+            });
+            self.location_draft.location_type = suggested_child_location_type(parent_type);
+        }
+        self.maybe_refresh_auto_location_code(cx);
+        self.sync_combobox_options(cx);
+        cx.notify();
+    }
+
     pub fn set_location_type(&mut self, loc_type: LocationType, cx: &mut Context<Self>) {
         self.location_draft.location_type = loc_type;
+        self.maybe_refresh_auto_location_code(cx);
         cx.notify();
     }
 
     pub fn set_location_role(&mut self, loc_role: LocationRole, cx: &mut Context<Self>) {
         self.location_draft.location_role = loc_role;
         cx.notify();
+    }
+
+    pub fn regenerate_location_code(&mut self, cx: &mut Context<Self>) {
+        self.location_code_auto = true;
+        let code = self.compute_auto_location_code();
+        self.location_draft.code = code.clone();
+        self.inputs
+            .location_code
+            .update(cx, |i, cx| i.set_value(code, None, cx));
+        cx.notify();
+    }
+
+    fn compute_auto_sku(&self) -> String {
+        let existing: Vec<&str> = self
+            .data
+            .items
+            .iter()
+            .filter(|it| Some(it.id) != self.item_draft.editing_id)
+            .filter_map(|it| it.sku.as_deref())
+            .collect();
+        generate_item_sku(&self.item_draft.name, &self.item_draft.category, &existing)
+    }
+
+    fn maybe_refresh_auto_sku(&mut self, cx: &mut Context<Self>) {
+        if self.item_sku_auto && self.item_draft.editing_id.is_none() {
+            let sku = self.compute_auto_sku();
+            self.item_draft.sku = sku.clone();
+            self.inputs
+                .item_sku
+                .update(cx, |i, cx| i.set_value(sku, None, cx));
+        }
+    }
+
+    fn location_nodes(&self) -> Vec<LocationHierarchyNode> {
+        self.data
+            .locations
+            .iter()
+            .map(|l| LocationHierarchyNode {
+                id: l.id,
+                parent_id: l.parent_id,
+                name: l.name.clone(),
+                code: l.code.clone(),
+                location_type: l.location_type,
+            })
+            .collect()
+    }
+
+    fn compute_auto_location_code(&self) -> String {
+        let existing: Vec<LocationHierarchyNode> = self
+            .location_nodes()
+            .into_iter()
+            .filter(|l| Some(l.id) != self.location_draft.editing_id)
+            .collect();
+        suggest_location_code(
+            self.location_draft.parent_id,
+            self.location_draft.location_type,
+            &self.location_draft.name,
+            &existing,
+        )
+    }
+
+    fn maybe_refresh_auto_location_code(&mut self, cx: &mut Context<Self>) {
+        if self.location_code_auto && self.location_draft.editing_id.is_none() {
+            let code = self.compute_auto_location_code();
+            self.location_draft.code = code.clone();
+            self.inputs
+                .location_code
+                .update(cx, |i, cx| i.set_value(code, None, cx));
+        }
+    }
+
+    fn sync_combobox_options(&self, cx: &mut Context<Self>) {
+        let mut cat_options: Vec<ComboboxOption> = self
+            .data
+            .categories
+            .iter()
+            .map(|c| ComboboxOption::new(c.name.clone(), c.name.clone()))
+            .collect();
+        let mut seen_cats: HashSet<String> = cat_options
+            .iter()
+            .map(|o| o.id.as_ref().trim().to_lowercase())
+            .collect();
+        for item in &self.data.items {
+            let trimmed = item.category.trim();
+            if !trimmed.is_empty() && seen_cats.insert(trimmed.to_lowercase()) {
+                cat_options.push(ComboboxOption::new(trimmed.to_string(), trimmed.to_string()));
+            }
+        }
+        let current_cat = self.item_draft.category.trim();
+        let matched_cat_id = if !current_cat.is_empty() {
+            let norm = current_cat.to_lowercase();
+            cat_options
+                .iter()
+                .find(|o| o.id.as_ref().trim().to_lowercase() == norm)
+                .map(|o| o.id.clone())
+        } else {
+            None
+        };
+        let cat_selected = if let Some(id) = matched_cat_id {
+            Some(id)
+        } else if !current_cat.is_empty() {
+            let s = SharedString::from(current_cat.to_string());
+            cat_options.push(ComboboxOption::new(s.clone(), s.clone()));
+            Some(s)
+        } else {
+            if cat_options.is_empty() {
+                cat_options.push(ComboboxOption::new("General", "General"));
+            }
+            None
+        };
+        self.inputs.item_category_combobox.update(cx, |cb, cx| {
+            cb.set_options(cat_options, cx);
+            cb.set_selected(cat_selected, cx);
+        });
+
+        let nodes = self.location_nodes();
+        let node_index = build_location_index(&nodes);
+        let loc_options: Vec<ComboboxOption> = sort_locations_as_tree(
+            self.data.locations.clone(),
+            |l| l.id,
+            |l| l.parent_id,
+            |l| &l.code,
+            |l| &l.name,
+        )
+        .into_iter()
+        .map(|(l, depth)| {
+            let prefix = if depth > 0 {
+                format!("{} ", "  ".repeat(depth))
+            } else {
+                String::new()
+            };
+            ComboboxOption::new(l.id.to_string(), format!("{prefix}{}", l.name))
+                .with_subtitle(format!("{} · {}", l.code, location_type_label(l.location_type)))
+        })
+        .collect();
+        let item_loc_selected = self
+            .item_draft
+            .default_location_id
+            .map(|id| SharedString::from(id.to_string()));
+        self.inputs.item_location_combobox.update(cx, |cb, cx| {
+            cb.set_options(loc_options, cx);
+            cb.set_selected(item_loc_selected, cx);
+        });
+
+        let sup_options: Vec<ComboboxOption> = self
+            .data
+            .suppliers
+            .iter()
+            .map(|s| ComboboxOption::new(s.id.to_string(), s.name.clone()))
+            .collect();
+        let item_sup_selected = self
+            .item_draft
+            .preferred_supplier_id
+            .map(|id| SharedString::from(id.to_string()));
+        self.inputs.item_supplier_combobox.update(cx, |cb, cx| {
+            cb.set_options(sup_options, cx);
+            cb.set_selected(item_sup_selected, cx);
+        });
+
+        let mut excluded: HashSet<Uuid> = HashSet::new();
+        if let Some(editing_id) = self.location_draft.editing_id {
+            excluded.insert(editing_id);
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for loc in &self.data.locations {
+                    if let Some(pid) = loc.parent_id
+                        && excluded.contains(&pid)
+                        && excluded.insert(loc.id)
+                    {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        let parent_options: Vec<ComboboxOption> = sort_locations_as_tree(
+            self.data
+                .locations
+                .iter()
+                .filter(|l| !excluded.contains(&l.id))
+                .cloned()
+                .collect(),
+            |l| l.id,
+            |l| l.parent_id,
+            |l| &l.code,
+            |l| &l.name,
+        )
+        .into_iter()
+        .map(|(l, _depth)| {
+            let crumb = format_location_breadcrumb_with_index(l.id, &node_index);
+            ComboboxOption::new(l.id.to_string(), l.name)
+                .with_subtitle(format!("{} · {crumb}", location_type_label(l.location_type)))
+        })
+        .collect();
+        let loc_parent_selected = self
+            .location_draft
+            .parent_id
+            .map(|id| SharedString::from(id.to_string()));
+        self.inputs.loc_parent_combobox.update(cx, |cb, cx| {
+            cb.set_options(parent_options, cx);
+            cb.set_selected(loc_parent_selected, cx);
+        });
     }
 
     pub fn set_attached_photo(
@@ -1009,6 +1831,11 @@ impl CatalogView {
                 base_unit: item.base_unit,
                 min_stock: item.min_stock.to_string(),
                 par_level: item.par_level.to_string(),
+                ordering_cost: item.ordering_cost.unwrap_or_default(),
+                holding_cost_annual: item.holding_cost_annual.unwrap_or_default(),
+                last_unit_cost: item.last_unit_cost.unwrap_or_default(),
+                last_sale_price: item.last_sale_price.unwrap_or_default(),
+                currency: item.currency.unwrap_or_default(),
                 preferred_supplier_id: item.preferred_supplier_id,
                 default_location_id: item.default_location_id,
                 asset_status: item.asset_status.unwrap_or(AssetStatus::Operational),
@@ -1017,8 +1844,29 @@ impl CatalogView {
                 uoms: item.uoms,
                 ..ItemDraft::default()
             };
+            self.item_sku_auto = false;
+            self.item_wizard_step = ItemWizardStep::Identity;
             self.active_modal = Some(CatalogModal::Item);
             self.focus_field = CatalogFocusField::ItemName;
+            self.pending_focus = true;
+            self.sync_combobox_options(cx);
+            self.sync_inputs_from_drafts(cx);
+            self.feedback = None;
+            cx.notify();
+        }
+    }
+
+    /// Loads an existing category into the rename modal (`F23`).
+    pub fn edit_category(&mut self, category_id: Uuid, cx: &mut Context<Self>) {
+        if let Some(cat) = self.data.categories.iter().find(|c| c.id == category_id).cloned() {
+            self.active_tab = CatalogTab::Categories;
+            self.category_draft = CategoryDraft {
+                editing_id: Some(cat.id),
+                expected_version: Some(cat.version),
+                name: cat.name,
+            };
+            self.active_modal = Some(CatalogModal::Category);
+            self.focus_field = CatalogFocusField::CategoryName;
             self.pending_focus = true;
             self.sync_inputs_from_drafts(cx);
             self.feedback = None;
@@ -1033,14 +1881,17 @@ impl CatalogView {
             self.location_draft = LocationDraft {
                 editing_id: Some(loc.id),
                 expected_version: Some(loc.version),
+                parent_id: loc.parent_id,
                 name: loc.name,
                 code: loc.code,
                 location_type: loc.location_type,
                 location_role: loc.location_role,
             };
+            self.location_code_auto = false;
             self.active_modal = Some(CatalogModal::Location);
             self.focus_field = CatalogFocusField::LocationName;
             self.pending_focus = true;
+            self.sync_combobox_options(cx);
             self.sync_inputs_from_drafts(cx);
             self.feedback = None;
             cx.notify();
@@ -1135,6 +1986,142 @@ impl CatalogView {
         }
     }
 
+    fn validate_item_step_one(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.item_draft.name.trim().is_empty() {
+            self.item_wizard_step = ItemWizardStep::Identity;
+            self.focus_field = CatalogFocusField::ItemName;
+            self.pending_focus = true;
+            self.set_feedback(Some("El nombre del artículo es obligatorio.".into()), cx);
+            return false;
+        }
+        true
+    }
+
+    fn validate_item_step_two(&mut self, cx: &mut Context<Self>) -> Result<ValidatedItemStepTwo, ()> {
+        let category = self.item_draft.category.trim().to_string();
+        if category.is_empty() {
+            self.item_wizard_step = ItemWizardStep::StockAndCategory;
+            self.focus_field = CatalogFocusField::ItemMinStock;
+            self.pending_focus = true;
+            self.set_feedback(Some("La categoría del artículo es obligatoria.".into()), cx);
+            return Err(());
+        }
+        let Ok(min_stock) = self.item_draft.min_stock.trim().parse::<u32>() else {
+            self.item_wizard_step = ItemWizardStep::StockAndCategory;
+            self.focus_field = CatalogFocusField::ItemMinStock;
+            self.pending_focus = true;
+            self.set_feedback(Some("El stock mínimo debe ser un entero >= 0.".into()), cx);
+            return Err(());
+        };
+        let Ok(par_level) = self.item_draft.par_level.trim().parse::<u32>() else {
+            self.item_wizard_step = ItemWizardStep::StockAndCategory;
+            self.focus_field = CatalogFocusField::ItemParLevel;
+            self.pending_focus = true;
+            self.set_feedback(Some("El nivel par debe ser un entero >= mínimo.".into()), cx);
+            return Err(());
+        };
+        if par_level < min_stock {
+            self.item_wizard_step = ItemWizardStep::StockAndCategory;
+            self.focus_field = CatalogFocusField::ItemParLevel;
+            self.pending_focus = true;
+            self.set_feedback(
+                Some("El nivel par debe ser mayor o igual al stock mínimo.".into()),
+                cx,
+            );
+            return Err(());
+        }
+
+        let ordering_cost = match validate_decimal_money_ui(
+            &self.item_draft.ordering_cost,
+            "costo por pedido",
+            false,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.item_wizard_step = ItemWizardStep::StockAndCategory;
+                self.focus_field = CatalogFocusField::ItemOrderingCost;
+                self.pending_focus = true;
+                self.set_feedback(Some(msg.into()), cx);
+                return Err(());
+            }
+        };
+        let holding_cost_annual = match validate_decimal_money_ui(
+            &self.item_draft.holding_cost_annual,
+            "costo anual de mantenimiento",
+            true,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.item_wizard_step = ItemWizardStep::StockAndCategory;
+                self.focus_field = CatalogFocusField::ItemHoldingCostAnnual;
+                self.pending_focus = true;
+                self.set_feedback(Some(msg.into()), cx);
+                return Err(());
+            }
+        };
+        let last_unit_cost = match validate_decimal_money_ui(
+            &self.item_draft.last_unit_cost,
+            "costo unitario",
+            false,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.item_wizard_step = ItemWizardStep::StockAndCategory;
+                self.focus_field = CatalogFocusField::ItemUnitCost;
+                self.pending_focus = true;
+                self.set_feedback(Some(msg.into()), cx);
+                return Err(());
+            }
+        };
+        let last_sale_price = match validate_decimal_money_ui(
+            &self.item_draft.last_sale_price,
+            "precio venta",
+            false,
+        ) {
+            Ok(v) => v,
+            Err(msg) => {
+                self.item_wizard_step = ItemWizardStep::StockAndCategory;
+                self.focus_field = CatalogFocusField::ItemSalePrice;
+                self.pending_focus = true;
+                self.set_feedback(Some(msg.into()), cx);
+                return Err(());
+            }
+        };
+        let has_money = ordering_cost.is_some()
+            || holding_cost_annual.is_some()
+            || last_unit_cost.is_some()
+            || last_sale_price.is_some();
+        let currency = if has_money {
+            let cur = non_empty(&self.item_draft.currency)
+                .map(|c| c.to_ascii_uppercase())
+                .unwrap_or_else(|| self.data.default_currency.to_ascii_uppercase());
+            if cur.len() != 3 || !cur.chars().all(|c| c.is_ascii_uppercase()) {
+                self.item_wizard_step = ItemWizardStep::StockAndCategory;
+                self.focus_field = CatalogFocusField::ItemCurrency;
+                self.pending_focus = true;
+                self.set_feedback(
+                    Some(format!(
+                        "La moneda «{cur}» debe ser un código ISO-4217 de 3 letras (ej. EUR)."
+                    ).into()),
+                    cx,
+                );
+                return Err(());
+            }
+            Some(cur)
+        } else {
+            None
+        };
+        Ok(ValidatedItemStepTwo {
+            min_stock,
+            par_level,
+            ordering_cost,
+            holding_cost_annual,
+            last_unit_cost,
+            last_sale_price,
+            currency,
+        })
+    }
+
     pub fn submit_item(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.data.permissions.can_manage() {
             self.set_feedback(
@@ -1144,38 +2131,44 @@ impl CatalogView {
             return false;
         }
         self.flush_inputs_to_drafts(cx);
-        let name = self.item_draft.name.trim().to_string();
-        let category = self.item_draft.category.trim().to_string();
-        if name.is_empty() || category.is_empty() {
+        if !self.validate_item_step_one(cx) {
+            return false;
+        }
+        let Ok(step2) = self.validate_item_step_two(cx) else {
+            return false;
+        };
+        let is_asset = self.item_draft.item_kind == ItemKind::ReusableAsset;
+        if is_asset
+            && let Some(date_str) = non_empty(&self.item_draft.next_maintenance_date)
+            && !is_valid_iso_date(&date_str)
+        {
+            self.item_wizard_step = ItemWizardStep::RulesMediaAndUom;
+            self.focus_field = CatalogFocusField::ItemMaintenanceDate;
+            self.pending_focus = true;
             self.set_feedback(
-                Some("Nombre y categoría del artículo son obligatorios.".into()),
+                Some(format!(
+                    "Fecha de mantenimiento «{date_str}» inválida. Usa formato AAAA-MM-DD."
+                ).into()),
                 cx,
             );
             return false;
         }
-        let Ok(min_stock) = self.item_draft.min_stock.trim().parse::<u32>() else {
-            self.set_feedback(
-                Some("El stock mínimo debe ser un entero >= 0.".into()),
-                cx,
-            );
-            return false;
-        };
-        let Ok(par_level) = self.item_draft.par_level.trim().parse::<u32>() else {
-            self.set_feedback(
-                Some("El nivel par debe ser un entero >= mínimo.".into()),
-                cx,
-            );
-            return false;
-        };
-        if par_level < min_stock {
-            self.set_feedback(
-                Some("El nivel par debe ser mayor o igual al stock mínimo.".into()),
-                cx,
-            );
+        if (!self.item_draft.uom_code.trim().is_empty()
+            || !self.item_draft.uom_label.trim().is_empty())
+            && !self.add_draft_uom(cx)
+        {
+            self.item_wizard_step = ItemWizardStep::RulesMediaAndUom;
+            self.focus_field = if self.item_draft.uom_code.trim().is_empty() {
+                CatalogFocusField::UomCode
+            } else {
+                CatalogFocusField::UomLabel
+            };
+            self.pending_focus = true;
             return false;
         }
 
-        let is_asset = self.item_draft.item_kind == ItemKind::ReusableAsset;
+        let name = self.item_draft.name.trim().to_string();
+        let category = self.item_draft.category.trim().to_string();
         let req = CatalogSaveItemRequest {
             existing_item_id: self.item_draft.editing_id,
             expected_version: self.item_draft.expected_version,
@@ -1186,8 +2179,8 @@ impl CatalogView {
             item_kind: self.item_draft.item_kind,
             category,
             base_unit: self.item_draft.base_unit,
-            min_stock,
-            par_level,
+            min_stock: step2.min_stock,
+            par_level: step2.par_level,
             preferred_supplier_id: self.item_draft.preferred_supplier_id,
             default_location_id: self.item_draft.default_location_id,
             asset_status: is_asset.then_some(self.item_draft.asset_status),
@@ -1197,11 +2190,22 @@ impl CatalogView {
             next_maintenance_date: is_asset
                 .then(|| non_empty(&self.item_draft.next_maintenance_date))
                 .flatten(),
+            ordering_cost: step2.ordering_cost,
+            holding_cost_annual: step2.holding_cost_annual,
+            last_unit_cost: step2.last_unit_cost,
+            last_sale_price: step2.last_sale_price,
+            currency: step2.currency,
             uoms: self.item_draft.uoms.clone(),
         };
-        self.pending_submit = Some(PendingCatalogSubmit::Item(Box::new(self.item_draft.clone())));
+        self.pending_submit = Some(PendingCatalogSubmit::Item {
+            draft: Box::new(self.item_draft.clone()),
+            wizard_step: self.item_wizard_step,
+            sku_auto: self.item_sku_auto,
+        });
         self.feedback = None;
         self.item_draft = ItemDraft::default();
+        self.item_wizard_step = ItemWizardStep::Identity;
+        self.item_sku_auto = false;
         self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
@@ -1209,6 +2213,50 @@ impl CatalogView {
         cx.notify();
 
         if let Some(handler) = self.on_save_item.clone() {
+            handler(req, window, cx);
+        }
+        true
+    }
+
+    pub fn submit_category(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.data.permissions.can_manage() {
+            self.set_feedback(
+                Some("Sin permiso 'inventory_manage' para gestionar categorías.".into()),
+                cx,
+            );
+            return false;
+        }
+        self.flush_inputs_to_drafts(cx);
+        let name = self.category_draft.name.trim().to_string();
+        if name.is_empty() {
+            self.set_feedback(
+                Some("El nombre de la categoría es obligatorio.".into()),
+                cx,
+            );
+            return false;
+        }
+        if name.len() > 120 {
+            self.set_feedback(
+                Some("El nombre de la categoría no puede superar 120 bytes UTF-8.".into()),
+                cx,
+            );
+            return false;
+        }
+        let req = CatalogSaveCategoryRequest {
+            existing_category_id: self.category_draft.editing_id,
+            expected_version: self.category_draft.expected_version,
+            name,
+        };
+        self.pending_submit = Some(PendingCatalogSubmit::Category(self.category_draft.clone()));
+        self.feedback = None;
+        self.category_draft = CategoryDraft::default();
+        self.sync_inputs_from_drafts(cx);
+        self.active_modal = None;
+        self.focus_field = CatalogFocusField::None;
+        self.pending_focus = true;
+        cx.notify();
+
+        if let Some(handler) = self.on_save_category.clone() {
             handler(req, window, cx);
         }
         true
@@ -1235,14 +2283,19 @@ impl CatalogView {
         let req = CatalogSaveLocationRequest {
             existing_location_id: self.location_draft.editing_id,
             expected_version: self.location_draft.expected_version,
+            parent_id: self.location_draft.parent_id,
             name,
             code,
             location_type: self.location_draft.location_type,
             location_role: self.location_draft.location_role,
         };
-        self.pending_submit = Some(PendingCatalogSubmit::Location(self.location_draft.clone()));
+        self.pending_submit = Some(PendingCatalogSubmit::Location {
+            draft: self.location_draft.clone(),
+            code_auto: self.location_code_auto,
+        });
         self.feedback = None;
         self.location_draft = LocationDraft::default();
+        self.location_code_auto = false;
         self.sync_inputs_from_drafts(cx);
         self.active_modal = None;
         self.focus_field = CatalogFocusField::None;
@@ -1325,14 +2378,26 @@ impl CatalogView {
             .item_barcode
             .update(cx, |i, cx| i.set_value(self.item_draft.barcode.clone(), None, cx));
         self.inputs
-            .item_category
-            .update(cx, |i, cx| i.set_value(self.item_draft.category.clone(), None, cx));
-        self.inputs
             .item_min_stock
             .update(cx, |i, cx| i.set_value(self.item_draft.min_stock.clone(), None, cx));
         self.inputs
             .item_par_level
             .update(cx, |i, cx| i.set_value(self.item_draft.par_level.clone(), None, cx));
+        self.inputs.item_ordering_cost.update(cx, |i, cx| {
+            i.set_value(self.item_draft.ordering_cost.clone(), None, cx)
+        });
+        self.inputs.item_holding_cost_annual.update(cx, |i, cx| {
+            i.set_value(self.item_draft.holding_cost_annual.clone(), None, cx)
+        });
+        self.inputs
+            .item_unit_cost
+            .update(cx, |i, cx| i.set_value(self.item_draft.last_unit_cost.clone(), None, cx));
+        self.inputs
+            .item_sale_price
+            .update(cx, |i, cx| i.set_value(self.item_draft.last_sale_price.clone(), None, cx));
+        self.inputs
+            .item_currency
+            .update(cx, |i, cx| i.set_value(self.item_draft.currency.clone(), None, cx));
         self.inputs.item_maintenance_date.update(cx, |i, cx| {
             i.set_value(self.item_draft.next_maintenance_date.clone(), None, cx)
         });
@@ -1348,6 +2413,9 @@ impl CatalogView {
         self.inputs
             .uom_factor
             .update(cx, |i, cx| i.set_value(self.item_draft.uom_factor.clone(), None, cx));
+        self.inputs
+            .category_name
+            .update(cx, |i, cx| i.set_value(self.category_draft.name.clone(), None, cx));
         self.inputs.location_name.update(cx, |i, cx| {
             i.set_value(self.location_draft.name.clone(), None, cx)
         });
@@ -1379,9 +2447,46 @@ impl CatalogView {
         self.item_draft.name = self.inputs.item_name.read(cx).value().to_string();
         self.item_draft.sku = self.inputs.item_sku.read(cx).value().to_string();
         self.item_draft.barcode = self.inputs.item_barcode.read(cx).value().to_string();
-        self.item_draft.category = self.inputs.item_category.read(cx).value().to_string();
+        if let Some(cat) = self
+            .inputs
+            .item_category_combobox
+            .read(cx)
+            .selected_id()
+            .map(|s| s.to_string())
+        {
+            self.item_draft.category = cat;
+        }
+        self.item_draft.default_location_id = self
+            .inputs
+            .item_location_combobox
+            .read(cx)
+            .selected_id()
+            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+        self.item_draft.preferred_supplier_id = self
+            .inputs
+            .item_supplier_combobox
+            .read(cx)
+            .selected_id()
+            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+        self.location_draft.parent_id = self
+            .inputs
+            .loc_parent_combobox
+            .read(cx)
+            .selected_id()
+            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
         self.item_draft.min_stock = self.inputs.item_min_stock.read(cx).value().to_string();
         self.item_draft.par_level = self.inputs.item_par_level.read(cx).value().to_string();
+        self.item_draft.ordering_cost =
+            self.inputs.item_ordering_cost.read(cx).value().to_string();
+        self.item_draft.holding_cost_annual = self
+            .inputs
+            .item_holding_cost_annual
+            .read(cx)
+            .value()
+            .to_string();
+        self.item_draft.last_unit_cost = self.inputs.item_unit_cost.read(cx).value().to_string();
+        self.item_draft.last_sale_price = self.inputs.item_sale_price.read(cx).value().to_string();
+        self.item_draft.currency = self.inputs.item_currency.read(cx).value().to_ascii_uppercase();
         self.item_draft.next_maintenance_date =
             self.inputs.item_maintenance_date.read(cx).value().to_string();
         self.item_draft.maintenance_notes = self
@@ -1393,6 +2498,7 @@ impl CatalogView {
         self.item_draft.uom_code = self.inputs.uom_code.read(cx).value().to_string();
         self.item_draft.uom_label = self.inputs.uom_label.read(cx).value().to_string();
         self.item_draft.uom_factor = self.inputs.uom_factor.read(cx).value().to_string();
+        self.category_draft.name = self.inputs.category_name.read(cx).value().to_string();
         self.location_draft.name = self.inputs.location_name.read(cx).value().to_string();
         self.location_draft.code = self.inputs.location_code.read(cx).value().to_string();
         self.supplier_draft.name = self.inputs.supplier_name.read(cx).value().to_string();
@@ -1412,9 +2518,17 @@ impl CatalogView {
             CatalogFocusField::ItemName => self.inputs.item_name.focus_handle(cx),
             CatalogFocusField::ItemSku => self.inputs.item_sku.focus_handle(cx),
             CatalogFocusField::ItemBarcode => self.inputs.item_barcode.focus_handle(cx),
-            CatalogFocusField::ItemCategory => self.inputs.item_category.focus_handle(cx),
             CatalogFocusField::ItemMinStock => self.inputs.item_min_stock.focus_handle(cx),
             CatalogFocusField::ItemParLevel => self.inputs.item_par_level.focus_handle(cx),
+            CatalogFocusField::ItemOrderingCost => {
+                self.inputs.item_ordering_cost.focus_handle(cx)
+            }
+            CatalogFocusField::ItemHoldingCostAnnual => {
+                self.inputs.item_holding_cost_annual.focus_handle(cx)
+            }
+            CatalogFocusField::ItemUnitCost => self.inputs.item_unit_cost.focus_handle(cx),
+            CatalogFocusField::ItemSalePrice => self.inputs.item_sale_price.focus_handle(cx),
+            CatalogFocusField::ItemCurrency => self.inputs.item_currency.focus_handle(cx),
             CatalogFocusField::ItemMaintenanceDate => {
                 self.inputs.item_maintenance_date.focus_handle(cx)
             }
@@ -1424,6 +2538,7 @@ impl CatalogView {
             CatalogFocusField::UomCode => self.inputs.uom_code.focus_handle(cx),
             CatalogFocusField::UomLabel => self.inputs.uom_label.focus_handle(cx),
             CatalogFocusField::UomFactor => self.inputs.uom_factor.focus_handle(cx),
+            CatalogFocusField::CategoryName => self.inputs.category_name.focus_handle(cx),
             CatalogFocusField::LocationName => self.inputs.location_name.focus_handle(cx),
             CatalogFocusField::LocationCode => self.inputs.location_code.focus_handle(cx),
             CatalogFocusField::SupplierName => self.inputs.supplier_name.focus_handle(cx),
@@ -1437,15 +2552,25 @@ impl CatalogView {
         }
     }
 
-    fn focused_field_from_window(&self, window: &Window, cx: &App) -> CatalogFocusField {
+    fn focused_field_from_window(&self, window: &Window, cx: &App) -> Option<CatalogFocusField> {
         let pairs = [
             (CatalogFocusField::Search, &self.inputs.search),
             (CatalogFocusField::ItemName, &self.inputs.item_name),
             (CatalogFocusField::ItemSku, &self.inputs.item_sku),
             (CatalogFocusField::ItemBarcode, &self.inputs.item_barcode),
-            (CatalogFocusField::ItemCategory, &self.inputs.item_category),
             (CatalogFocusField::ItemMinStock, &self.inputs.item_min_stock),
             (CatalogFocusField::ItemParLevel, &self.inputs.item_par_level),
+            (
+                CatalogFocusField::ItemOrderingCost,
+                &self.inputs.item_ordering_cost,
+            ),
+            (
+                CatalogFocusField::ItemHoldingCostAnnual,
+                &self.inputs.item_holding_cost_annual,
+            ),
+            (CatalogFocusField::ItemUnitCost, &self.inputs.item_unit_cost),
+            (CatalogFocusField::ItemSalePrice, &self.inputs.item_sale_price),
+            (CatalogFocusField::ItemCurrency, &self.inputs.item_currency),
             (
                 CatalogFocusField::ItemMaintenanceDate,
                 &self.inputs.item_maintenance_date,
@@ -1457,6 +2582,7 @@ impl CatalogView {
             (CatalogFocusField::UomCode, &self.inputs.uom_code),
             (CatalogFocusField::UomLabel, &self.inputs.uom_label),
             (CatalogFocusField::UomFactor, &self.inputs.uom_factor),
+            (CatalogFocusField::CategoryName, &self.inputs.category_name),
             (CatalogFocusField::LocationName, &self.inputs.location_name),
             (CatalogFocusField::LocationCode, &self.inputs.location_code),
             (CatalogFocusField::SupplierName, &self.inputs.supplier_name),
@@ -1484,7 +2610,6 @@ impl CatalogView {
         pairs
             .into_iter()
             .find_map(|(field, ent)| ent.read(cx).is_focused(window).then_some(field))
-            .unwrap_or(self.focus_field)
     }
 
     fn handle_key_down(
@@ -1517,28 +2642,42 @@ impl CatalogView {
         if event.keystroke.key.eq_ignore_ascii_case("tab")
             && let Some(modal) = self.active_modal
         {
+            self.inputs.item_category_combobox.update(cx, |c, cx| c.close(cx));
+            self.inputs.item_location_combobox.update(cx, |c, cx| c.close(cx));
+            self.inputs.item_supplier_combobox.update(cx, |c, cx| c.close(cx));
+            self.inputs.loc_parent_combobox.update(cx, |c, cx| c.close(cx));
             let rev = event.keystroke.modifiers.shift;
             let fields: Vec<CatalogFocusField> = match modal {
-                CatalogModal::Item => {
-                    let mut v = vec![
+                CatalogModal::Item => match self.item_wizard_step {
+                    ItemWizardStep::Identity => vec![
                         CatalogFocusField::ItemName,
                         CatalogFocusField::ItemSku,
                         CatalogFocusField::ItemBarcode,
-                        CatalogFocusField::ItemCategory,
+                    ],
+                    ItemWizardStep::StockAndCategory => vec![
                         CatalogFocusField::ItemMinStock,
                         CatalogFocusField::ItemParLevel,
-                    ];
-                    if self.item_draft.item_kind == ItemKind::ReusableAsset {
-                        v.push(CatalogFocusField::ItemMaintenanceDate);
-                        v.push(CatalogFocusField::ItemMaintenanceNotes);
+                        CatalogFocusField::ItemUnitCost,
+                        CatalogFocusField::ItemSalePrice,
+                        CatalogFocusField::ItemCurrency,
+                        CatalogFocusField::ItemOrderingCost,
+                        CatalogFocusField::ItemHoldingCostAnnual,
+                    ],
+                    ItemWizardStep::RulesMediaAndUom => {
+                        let mut v = Vec::new();
+                        if self.item_draft.item_kind == ItemKind::ReusableAsset {
+                            v.push(CatalogFocusField::ItemMaintenanceDate);
+                            v.push(CatalogFocusField::ItemMaintenanceNotes);
+                        }
+                        v.extend([
+                            CatalogFocusField::UomCode,
+                            CatalogFocusField::UomLabel,
+                            CatalogFocusField::UomFactor,
+                        ]);
+                        v
                     }
-                    v.extend([
-                        CatalogFocusField::UomCode,
-                        CatalogFocusField::UomLabel,
-                        CatalogFocusField::UomFactor,
-                    ]);
-                    v
-                }
+                },
+                CatalogModal::Category => vec![CatalogFocusField::CategoryName],
                 CatalogModal::Location => vec![
                     CatalogFocusField::LocationName,
                     CatalogFocusField::LocationCode,
@@ -1551,9 +2690,10 @@ impl CatalogView {
                     CatalogFocusField::SupplierLeadTime,
                     CatalogFocusField::SupplierNotes,
                 ],
+                CatalogModal::StarterTemplates => Vec::new(),
             };
             let current = self.focused_field_from_window(window, cx);
-            let pos = fields.iter().position(|f| *f == current);
+            let pos = current.and_then(|cur| fields.iter().position(|f| *f == cur));
             self.focus_field = match pos {
                 Some(i) => {
                     let next = if rev {
@@ -1567,6 +2707,17 @@ impl CatalogView {
             };
             let fh = self.focus_handle_for_field(self.focus_field, cx);
             window.focus(&fh, cx);
+            if self.focus_field == CatalogFocusField::ItemSku && self.item_sku_auto {
+                self.inputs
+                    .item_sku
+                    .update(cx, |i, cx| i.select_all(Some(window), cx));
+            } else if self.focus_field == CatalogFocusField::LocationCode
+                && self.location_code_auto
+            {
+                self.inputs
+                    .location_code
+                    .update(cx, |i, cx| i.select_all(Some(window), cx));
+            }
             cx.stop_propagation();
             cx.notify();
             return;
@@ -1577,16 +2728,46 @@ impl CatalogView {
             let current = self.focused_field_from_window(window, cx);
             match modal {
                 CatalogModal::Item => {
-                    if matches!(
+                    if current == Some(CatalogFocusField::ItemBarcode) {
+                        // HID barcode scanners append Enter: keep the modal open and barcode intact (F26).
+                        self.item_draft.barcode =
+                            self.inputs.item_barcode.read(cx).value().to_string();
+                        self.feedback = Some(
+                            "Código de barras capturado. Pulsa «Siguiente» para continuar.".into(),
+                        );
+                        cx.notify();
+                    } else if matches!(
                         current,
-                        CatalogFocusField::UomCode
-                            | CatalogFocusField::UomLabel
-                            | CatalogFocusField::UomFactor
-                    ) {
+                        Some(
+                            CatalogFocusField::UomCode
+                                | CatalogFocusField::UomLabel
+                                | CatalogFocusField::UomFactor
+                        )
+                    ) && (!self.inputs.uom_code.read(cx).value().trim().is_empty()
+                        || !self.inputs.uom_label.read(cx).value().trim().is_empty())
+                    {
                         self.add_draft_uom(cx);
                     } else {
-                        self.submit_item(window, cx);
+                        self.flush_inputs_to_drafts(cx);
+                        match self.item_wizard_step {
+                            ItemWizardStep::Identity => {
+                                if self.validate_item_step_one(cx) {
+                                    self.set_item_wizard_step(ItemWizardStep::StockAndCategory, cx);
+                                }
+                            }
+                            ItemWizardStep::StockAndCategory => {
+                                if self.validate_item_step_two(cx).is_ok() {
+                                    self.set_item_wizard_step(ItemWizardStep::RulesMediaAndUom, cx);
+                                }
+                            }
+                            ItemWizardStep::RulesMediaAndUom => {
+                                self.submit_item(window, cx);
+                            }
+                        }
                     }
+                }
+                CatalogModal::Category => {
+                    self.submit_category(window, cx);
                 }
                 CatalogModal::Location => {
                     self.submit_location(window, cx);
@@ -1594,6 +2775,7 @@ impl CatalogView {
                 CatalogModal::Supplier => {
                     self.submit_supplier(window, cx);
                 }
+                CatalogModal::StarterTemplates => {}
             }
             cx.stop_propagation();
         }
@@ -1634,6 +2816,20 @@ impl CatalogView {
             ))
             .child(render_kpi_tile(
                 p,
+                "cat-kpi-categories",
+                None,
+                "CATEGORÍAS",
+                self.data.categories.len().to_string(),
+                Some("Familias configurables".into()),
+                IconName::SquaresFour,
+                StatusTone::Neutral,
+                self.active_tab == CatalogTab::Categories,
+                Some(Box::new(cx.listener(|this, _, _, cx| {
+                    this.set_active_tab(CatalogTab::Categories, cx);
+                }))),
+            ))
+            .child(render_kpi_tile(
+                p,
                 "cat-kpi-locations",
                 None,
                 "UBICACIONES",
@@ -1670,6 +2866,7 @@ impl CatalogView {
     ) -> impl IntoElement {
         let (cta_id, cta_label) = match self.active_tab {
             CatalogTab::Items => ("btn-new-item", "Nuevo artículo"),
+            CatalogTab::Categories => ("btn-new-category", "Nueva categoría"),
             CatalogTab::Locations => ("btn-new-location", "Nueva ubicación"),
             CatalogTab::Suppliers => ("btn-new-supplier", "Nuevo proveedor"),
         };
@@ -1684,6 +2881,20 @@ impl CatalogView {
             .when(can_manage, |row| {
                 row.child(render_button(
                     p,
+                    "btn-catalog-templates",
+                    Some("btn-catalog-templates".to_string()),
+                    "Plantillas de catálogo",
+                    Some(IconName::SquaresFour),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.open_starter_templates_modal(cx);
+                        this.focus_handle.focus(window, cx);
+                    }),
+                ))
+                .child(render_button(
+                    p,
                     cta_id,
                     Some(cta_id.to_string()),
                     cta_label,
@@ -1694,6 +2905,7 @@ impl CatalogView {
                     cx.listener(|this, _, window, cx| {
                         match this.active_tab {
                             CatalogTab::Items => this.open_new_item_modal(cx),
+                            CatalogTab::Categories => this.open_new_category_modal(cx),
                             CatalogTab::Locations => this.open_new_location_modal(cx),
                             CatalogTab::Suppliers => this.open_new_supplier_modal(cx),
                         }
@@ -1709,7 +2921,7 @@ impl CatalogView {
         can_manage: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let needle = self.search_query.trim().to_lowercase();
+        let needle = fold_spanish_diacritics(self.search_query.trim());
         let filtered: Vec<&CatalogItemVm> = self
             .data
             .items
@@ -1718,16 +2930,16 @@ impl CatalogView {
                 if needle.is_empty() {
                     return true;
                 }
-                item.name.to_lowercase().contains(&needle)
-                    || item.category.to_lowercase().contains(&needle)
+                fold_spanish_diacritics(&item.name).contains(&needle)
+                    || fold_spanish_diacritics(&item.category).contains(&needle)
                     || item
                         .sku
                         .as_deref()
-                        .is_some_and(|s| s.to_lowercase().contains(&needle))
+                        .is_some_and(|s| fold_spanish_diacritics(s).contains(&needle))
                     || item
                         .barcode
                         .as_deref()
-                        .is_some_and(|b| b.to_lowercase().contains(&needle))
+                        .is_some_and(|b| fold_spanish_diacritics(b).contains(&needle))
             })
             .collect();
 
@@ -1744,6 +2956,7 @@ impl CatalogView {
             .flex_col()
             .child(render_table_columns_header(p, &item_cols));
 
+        let total_filtered = filtered.len();
         if filtered.is_empty() {
             if self.data.items.is_empty() {
                 rows_wrap = rows_wrap.child(render_empty_state(
@@ -1777,8 +2990,9 @@ impl CatalogView {
                 ));
             }
         } else {
-            let total = filtered.len();
-            for (idx, item) in filtered.into_iter().enumerate() {
+            let range = self.items_pagination.slice_range(total_filtered);
+            let slice_len = range.len();
+            for (local_idx, item) in filtered[range].iter().copied().enumerate() {
                 let item_id = item.id;
                 let open_id = format!("catalog-open-item-{item_id}");
                 let edit_id = format!("catalog-edit-item-{item_id}");
@@ -1794,7 +3008,7 @@ impl CatalogView {
                         .id(ElementId::Name(format!("cat-item-{item_id}").into()))
                         .px_3()
                         .py_2p5()
-                        .when(idx + 1 < total, |r| {
+                        .when(local_idx + 1 < slice_len, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
@@ -1941,11 +3155,204 @@ impl CatalogView {
             }
         }
 
-        render_table_shell(p, "catalog-items-table").child(render_table_scroll_wrap(
-            "catalog-items-scroll",
-            table_min_width_px(&item_cols, 0.0),
-            rows_wrap.into_any_element(),
-        ))
+        let on_size = self.on_page_size_change.clone();
+        render_table_shell(p, "catalog-items-table")
+            .child(render_table_scroll_wrap(
+                "catalog-items-scroll",
+                table_min_width_px(&item_cols, 0.0),
+                rows_wrap.into_any_element(),
+            ))
+            .child(render_table_pagination(
+                p,
+                "catalog-items-pagination",
+                self.items_pagination,
+                total_filtered,
+                cx.listener(move |this, page, _, cx| {
+                    this.items_pagination.set_page(*page, total_filtered);
+                    cx.notify();
+                }),
+                cx.listener(move |this, size, window, cx| {
+                    this.set_page_size(*size, cx);
+                    if let Some(cb) = &on_size {
+                        cb(*size, window, cx);
+                    }
+                }),
+            ))
+    }
+
+    fn render_categories_tab(
+        &self,
+        p: WarehousePalette,
+        can_manage: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let needle = fold_spanish_diacritics(self.search_query.trim());
+        let filtered: Vec<&CatalogCategoryVm> = self
+            .data
+            .categories
+            .iter()
+            .filter(|cat| needle.is_empty() || fold_spanish_diacritics(&cat.name).contains(&needle))
+            .collect();
+
+        let cat_cols = [
+            TableColumn::flex("CATEGORÍA", 220.0, TableAlign::Left),
+            TableColumn::fixed("ARTÍCULOS", 120.0, TableAlign::Right),
+            TableColumn::fixed("VERSIÓN", 88.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 120.0, TableAlign::Right),
+        ];
+        let mut rows_wrap = div()
+            .flex()
+            .flex_col()
+            .child(render_table_columns_header(p, &cat_cols));
+
+        if filtered.is_empty() {
+            if self.data.categories.is_empty() {
+                rows_wrap = rows_wrap.child(render_empty_state(
+                    p,
+                    IconName::SquaresFour,
+                    "Sin categorías configuradas",
+                    Some(
+                        "Pulsa «Nueva categoría» para organizar los artículos del almacén.".into(),
+                    ),
+                ));
+            } else {
+                rows_wrap = rows_wrap.child(render_empty_state_with_action(
+                    p,
+                    IconName::SquaresFour,
+                    "Sin categorías que coincidan con la búsqueda",
+                    Some("Prueba otro nombre o limpia el buscador.".into()),
+                    Some(
+                        render_button(
+                            p,
+                            "cat-cats-clear-search",
+                            None,
+                            "Limpiar búsqueda",
+                            Some(IconName::X),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Sm,
+                            false,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_search_query("", cx);
+                            }),
+                        )
+                        .into_any_element(),
+                    ),
+                ));
+            }
+        } else {
+            let mut counts_by_cat: HashMap<String, usize> = HashMap::new();
+            for item in &self.data.items {
+                *counts_by_cat
+                    .entry(item.category.trim().to_lowercase())
+                    .or_insert(0) += 1;
+            }
+            let total = filtered.len();
+            let range = self.categories_pagination.slice_range(total);
+            let slice_len = range.len();
+            for (local_idx, cat) in filtered[range].iter().copied().enumerate() {
+                let cat_id = cat.id;
+                let item_count = counts_by_cat
+                    .get(&cat.name.trim().to_lowercase())
+                    .copied()
+                    .unwrap_or(0);
+                rows_wrap = rows_wrap.child(
+                    div()
+                        .id(ElementId::Name(format!("cat-category-{cat_id}").into()))
+                        .px_3()
+                        .py_2p5()
+                        .when(local_idx + 1 < slice_len, |r| {
+                            r.border_b_1().border_color(p.border_subtle)
+                        })
+                        .hover(move |s| s.bg(p.elevated_bg))
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(220.0))
+                                .truncate()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_BODY))
+                                .line_height(px(24.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(cat.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_secondary)
+                                .text_right()
+                                .child(item_count.to_string()),
+                        )
+                        .child(
+                            div()
+                                .w(px(88.0))
+                                .flex_shrink_0()
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(20.0))
+                                .text_color(p.text_muted)
+                                .text_right()
+                                .child(format!("v{}", cat.version)),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .justify_end()
+                                .when(can_manage, |acts| {
+                                    acts.child(render_button(
+                                        p,
+                                        ElementId::Name(format!("cat-edit-category-{cat_id}").into()),
+                                        Some(format!("cat-edit-category-{cat_id}")),
+                                        "Renombrar",
+                                        None,
+                                        ButtonVariant::Secondary,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.edit_category(cat_id, cx);
+                                            this.focus_handle.focus(window, cx);
+                                        }),
+                                    ))
+                                }),
+                        ),
+                );
+            }
+        }
+        let total_cats = filtered.len();
+        let on_size = self.on_page_size_change.clone();
+        render_table_shell(p, "catalog-categories-table")
+            .child(render_table_scroll_wrap(
+                "catalog-categories-scroll",
+                table_min_width_px(&cat_cols, 0.0),
+                rows_wrap.into_any_element(),
+            ))
+            .child(render_table_pagination(
+                p,
+                "catalog-categories-pagination",
+                self.categories_pagination,
+                total_cats,
+                cx.listener(move |this, page, _, cx| {
+                    this.categories_pagination.set_page(*page, total_cats);
+                    cx.notify();
+                }),
+                cx.listener(move |this, size, window, cx| {
+                    this.set_page_size(*size, cx);
+                    if let Some(cb) = &on_size {
+                        cb(*size, window, cx);
+                    }
+                }),
+            ))
     }
 
     fn render_locations_tab(
@@ -1954,40 +3361,48 @@ impl CatalogView {
         can_manage: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let needle = self.search_query.trim().to_lowercase();
-        let filtered: Vec<&CatalogLocationVm> = self
-            .data
-            .locations
-            .iter()
-            .filter(|loc| {
+        let needle = fold_spanish_diacritics(self.search_query.trim());
+        let all_nodes = self.location_nodes();
+        let node_index = build_location_index(&all_nodes);
+        let ordered = sort_locations_as_tree(
+            self.data.locations.clone(),
+            |l| l.id,
+            |l| l.parent_id,
+            |l| &l.code,
+            |l| &l.name,
+        );
+        let filtered: Vec<(CatalogLocationVm, usize)> = ordered
+            .into_iter()
+            .filter(|(loc, _)| {
                 if needle.is_empty() {
                     return true;
                 }
-                loc.name.to_lowercase().contains(&needle)
-                    || loc.code.to_lowercase().contains(&needle)
+                fold_spanish_diacritics(&loc.name).contains(&needle)
+                    || fold_spanish_diacritics(&loc.code).contains(&needle)
             })
             .collect();
 
         let loc_cols = [
-            TableColumn::flex("UBICACIÓN", 200.0, TableAlign::Left),
-            TableColumn::fixed("CÓDIGO", 148.0, TableAlign::Left),
+            TableColumn::flex("UBICACIÓN", 220.0, TableAlign::Left),
+            TableColumn::fixed("CÓDIGO", 160.0, TableAlign::Left),
             TableColumn::fixed("TIPO", 116.0, TableAlign::Left),
-            TableColumn::fixed("ROL", 116.0, TableAlign::Left),
-            TableColumn::fixed("VERSIÓN", 76.0, TableAlign::Right),
-            TableColumn::fixed("ACCIONES", 96.0, TableAlign::Right),
+            TableColumn::fixed("ROL", 112.0, TableAlign::Left),
+            TableColumn::fixed("VERSIÓN", 72.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 168.0, TableAlign::Right),
         ];
         let mut rows_wrap = div()
             .flex()
             .flex_col()
             .child(render_table_columns_header(p, &loc_cols));
 
+        let total_locs = filtered.len();
         if filtered.is_empty() {
             if self.data.locations.is_empty() {
                 rows_wrap = rows_wrap.child(render_empty_state(
                     p,
                     IconName::MapPin,
                     "Sin ubicaciones registradas",
-                    Some("Pulsa «Nueva ubicación» para definir zonas, pasillos o estanterías.".into()),
+                    Some("Pulsa «Nueva ubicación» para definir almacenes, pasillos, estantes o niveles.".into()),
                 ));
             } else {
                 rows_wrap = rows_wrap.child(render_empty_state_with_action(
@@ -2014,15 +3429,28 @@ impl CatalogView {
                 ));
             }
         } else {
-            let total = filtered.len();
-            for (idx, loc) in filtered.into_iter().enumerate() {
+            let range = self.locations_pagination.slice_range(total_locs);
+            let slice_len = range.len();
+            for (local_idx, (loc, depth)) in filtered[range].iter().enumerate() {
                 let loc_id = loc.id;
+                let effective_depth = if needle.is_empty() { *depth } else { 0 };
+                let indent_px = (effective_depth.min(6) as f32) * 18.0;
+                let display_name = if effective_depth > 0 {
+                    format!("└─ {}", loc.name)
+                } else {
+                    loc.name.clone()
+                };
+                let breadcrumb = loc
+                    .parent_id
+                    .map(|pid| format_location_breadcrumb_with_index(pid, &node_index))
+                    .filter(|b| !b.is_empty());
                 rows_wrap = rows_wrap.child(
                     div()
                         .id(ElementId::Name(format!("cat-loc-{loc_id}").into()))
+                        .debug_selector(move || format!("cat-loc-{loc_id}"))
                         .px_3()
                         .py_2p5()
-                        .when(idx + 1 < total, |r| {
+                        .when(local_idx + 1 < slice_len, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
@@ -2032,18 +3460,41 @@ impl CatalogView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
-                                .truncate()
-                                .font_family(FONT_UI)
-                                .text_size(px(TYPE_BODY))
-                                .line_height(px(24.0))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(p.text_primary)
-                                .child(loc.name.clone()),
+                                .min_w(px(220.0))
+                                .pl(px(indent_px))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
+                                        .font_weight(if effective_depth == 0 {
+                                            gpui::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui::FontWeight::MEDIUM
+                                        })
+                                        .text_color(p.text_primary)
+                                        .child(display_name),
+                                )
+                                .when_some(breadcrumb, |col, crumb| {
+                                    col.child(
+                                        div()
+                                            .truncate()
+                                            .font_family(FONT_UI)
+                                            .text_size(px(TYPE_CAPTION))
+                                            .line_height(px(16.0))
+                                            .text_color(p.text_muted)
+                                            .child(crumb),
+                                    )
+                                }),
                         )
                         .child(
                             div()
-                                .w(px(148.0))
+                                .w(px(160.0))
                                 .flex_shrink_0()
                                 .overflow_hidden()
                                 .flex()
@@ -2072,7 +3523,7 @@ impl CatalogView {
                         )
                         .child(
                             div()
-                                .w(px(116.0))
+                                .w(px(112.0))
                                 .flex_shrink_0()
                                 .font_family(FONT_UI)
                                 .text_size(px(TYPE_CAPTION))
@@ -2082,7 +3533,7 @@ impl CatalogView {
                         )
                         .child(
                             div()
-                                .w(px(76.0))
+                                .w(px(72.0))
                                 .flex_shrink_0()
                                 .font_family(FONT_UI)
                                 .font_features(tabular_nums())
@@ -2094,12 +3545,28 @@ impl CatalogView {
                         )
                         .child(
                             div()
-                                .w(px(96.0))
+                                .w(px(168.0))
                                 .flex_shrink_0()
                                 .flex()
+                                .items_center()
                                 .justify_end()
+                                .gap_1p5()
                                 .when(can_manage, |acts| {
                                     acts.child(render_button(
+                                        p,
+                                        ElementId::Name(format!("cat-add-child-loc-{loc_id}").into()),
+                                        Some(format!("cat-add-child-loc-{loc_id}")),
+                                        "+ Sub",
+                                        None,
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_new_child_location_modal(loc_id, cx);
+                                            this.focus_handle.focus(window, cx);
+                                        }),
+                                    ))
+                                    .child(render_button(
                                         p,
                                         ElementId::Name(format!("cat-edit-loc-{loc_id}").into()),
                                         None,
@@ -2118,11 +3585,29 @@ impl CatalogView {
                 );
             }
         }
-        render_table_shell(p, "catalog-locations-table").child(render_table_scroll_wrap(
-            "catalog-locations-scroll",
-            table_min_width_px(&loc_cols, 0.0),
-            rows_wrap.into_any_element(),
-        ))
+        let on_size = self.on_page_size_change.clone();
+        render_table_shell(p, "catalog-locations-table")
+            .child(render_table_scroll_wrap(
+                "catalog-locations-scroll",
+                table_min_width_px(&loc_cols, 0.0),
+                rows_wrap.into_any_element(),
+            ))
+            .child(render_table_pagination(
+                p,
+                "catalog-locations-pagination",
+                self.locations_pagination,
+                total_locs,
+                cx.listener(move |this, page, _, cx| {
+                    this.locations_pagination.set_page(*page, total_locs);
+                    cx.notify();
+                }),
+                cx.listener(move |this, size, window, cx| {
+                    this.set_page_size(*size, cx);
+                    if let Some(cb) = &on_size {
+                        cb(*size, window, cx);
+                    }
+                }),
+            ))
     }
 
     fn render_suppliers_tab(
@@ -2131,7 +3616,7 @@ impl CatalogView {
         can_manage: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let needle = self.search_query.trim().to_lowercase();
+        let needle = fold_spanish_diacritics(self.search_query.trim());
         let filtered: Vec<&CatalogSupplierVm> = self
             .data
             .suppliers
@@ -2140,19 +3625,19 @@ impl CatalogView {
                 if needle.is_empty() {
                     return true;
                 }
-                sup.name.to_lowercase().contains(&needle)
+                fold_spanish_diacritics(&sup.name).contains(&needle)
                     || sup
                         .phone
                         .as_deref()
-                        .is_some_and(|ph| ph.to_lowercase().contains(&needle))
+                        .is_some_and(|ph| fold_spanish_diacritics(ph).contains(&needle))
                     || sup
                         .email
                         .as_deref()
-                        .is_some_and(|em| em.to_lowercase().contains(&needle))
+                        .is_some_and(|em| fold_spanish_diacritics(em).contains(&needle))
                     || sup
                         .notes
                         .as_deref()
-                        .is_some_and(|nt| nt.to_lowercase().contains(&needle))
+                        .is_some_and(|nt| fold_spanish_diacritics(nt).contains(&needle))
             })
             .collect();
 
@@ -2168,6 +3653,7 @@ impl CatalogView {
             .flex_col()
             .child(render_table_columns_header(p, &sup_cols));
 
+        let total_sups = filtered.len();
         if filtered.is_empty() {
             if self.data.suppliers.is_empty() {
                 rows_wrap = rows_wrap.child(render_empty_state(
@@ -2204,8 +3690,9 @@ impl CatalogView {
                 ));
             }
         } else {
-            let total = filtered.len();
-            for (idx, sup) in filtered.into_iter().enumerate() {
+            let range = self.suppliers_pagination.slice_range(total_sups);
+            let slice_len = range.len();
+            for (local_idx, sup) in filtered[range].iter().copied().enumerate() {
                 let sup_id = sup.id;
                 let whatsapp = match (sup.phone_code.as_deref(), sup.phone.as_deref()) {
                     (Some(code), Some(phone)) => format!("{code} {phone}"),
@@ -2222,7 +3709,7 @@ impl CatalogView {
                         .id(ElementId::Name(format!("cat-sup-{sup_id}").into()))
                         .px_3()
                         .py_2p5()
-                        .when(idx + 1 < total, |r| {
+                        .when(local_idx + 1 < slice_len, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
@@ -2320,302 +3807,542 @@ impl CatalogView {
                 );
             }
         }
-        render_table_shell(p, "catalog-suppliers-table").child(render_table_scroll_wrap(
-            "catalog-suppliers-scroll",
-            table_min_width_px(&sup_cols, 0.0),
-            rows_wrap.into_any_element(),
-        ))
+        let on_size = self.on_page_size_change.clone();
+        render_table_shell(p, "catalog-suppliers-table")
+            .child(render_table_scroll_wrap(
+                "catalog-suppliers-scroll",
+                table_min_width_px(&sup_cols, 0.0),
+                rows_wrap.into_any_element(),
+            ))
+            .child(render_table_pagination(
+                p,
+                "catalog-suppliers-pagination",
+                self.suppliers_pagination,
+                total_sups,
+                cx.listener(move |this, page, _, cx| {
+                    this.suppliers_pagination.set_page(*page, total_sups);
+                    cx.notify();
+                }),
+                cx.listener(move |this, size, window, cx| {
+                    this.set_page_size(*size, cx);
+                    if let Some(cb) = &on_size {
+                        cb(*size, window, cx);
+                    }
+                }),
+            ))
     }
 
     fn render_item_modal(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let title = if self.item_draft.editing_id.is_some() {
+        let is_editing = self.item_draft.editing_id.is_some();
+        let title = if is_editing {
             "Editar artículo"
         } else {
             "Nuevo artículo"
         };
+        let step = self.item_wizard_step;
 
-        let mut kind_row = div().flex().flex_wrap().items_center().gap_2();
-        for (kind, slug, label) in [
-            (ItemKind::Consumable, "kind-consumable", "Consumible"),
+        let mut stepper = div()
+            .flex_shrink_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .pb_2()
+            .border_b_1()
+            .border_color(p.border_subtle);
+        for (target, slug, label) in [
+            (ItemWizardStep::Identity, "wizard-step-1", "1. Identidad y tipo"),
             (
-                ItemKind::ExpirableConsumable,
-                "kind-expirable",
-                "Caducable (FEFO)",
+                ItemWizardStep::StockAndCategory,
+                "wizard-step-2",
+                "2. Stock, categoría y costos",
             ),
-            (ItemKind::ReusableAsset, "kind-asset", "Activo reutilizable"),
+            (
+                ItemWizardStep::RulesMediaAndUom,
+                "wizard-step-3",
+                "3. Reglas, Multi-UOM y foto",
+            ),
         ] {
-            let active = self.item_draft.item_kind == kind;
-            kind_row = kind_row.child(render_filter_chip(
+            stepper = stepper.child(render_segmented_tab(
                 p,
                 slug,
                 Some(slug.to_string()),
                 label,
-                active,
+                None,
+                step == target,
                 cx.listener(move |this, _, _, cx| {
-                    this.set_item_kind(kind, cx);
+                    this.set_item_wizard_step(target, cx);
                 }),
             ));
         }
 
-        let mut unit_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for unit in [
-            CountingUnit::Unit,
-            CountingUnit::Box,
-            CountingUnit::Pack,
-            CountingUnit::Bottle,
-            CountingUnit::Roll,
-            CountingUnit::Set,
-            CountingUnit::Kit,
-            CountingUnit::Tray,
-        ] {
-            let active = self.item_draft.base_unit == unit;
-            unit_row = unit_row.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("item-unit-{unit:?}").into()),
-                None,
-                counting_unit_label(unit),
-                active,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_item_base_unit(unit, cx);
-                }),
-            ));
-        }
+        let step_content = match step {
+            ItemWizardStep::Identity => {
+                let kind_section = if is_editing {
+                    let (label, tone, badge_icon) = match self.item_draft.item_kind {
+                        ItemKind::Consumable => ("Consumible", StatusTone::Neutral, IconName::Cube),
+                        ItemKind::ExpirableConsumable => {
+                            ("Caducable (FEFO)", StatusTone::Warning, IconName::Clock)
+                        }
+                        ItemKind::ReusableAsset => {
+                            ("Activo reutilizable", StatusTone::Accent, IconName::Package)
+                        }
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(render_status_badge(p, tone, badge_icon, label))
+                                .child(
+                                    div()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(16.0))
+                                        .text_color(p.text_muted)
+                                        .child("El tipo de artículo no se puede modificar después de crearlo."),
+                                ),
+                        )
+                } else {
+                    let mut kind_row = div().flex().flex_wrap().items_center().gap_2();
+                    for (kind, slug, label) in [
+                        (ItemKind::Consumable, "kind-consumable", "Consumible"),
+                        (
+                            ItemKind::ExpirableConsumable,
+                            "kind-expirable",
+                            "Caducable (FEFO)",
+                        ),
+                        (ItemKind::ReusableAsset, "kind-asset", "Activo reutilizable"),
+                    ] {
+                        let active = self.item_draft.item_kind == kind;
+                        kind_row = kind_row.child(render_filter_chip(
+                            p,
+                            slug,
+                            Some(slug.to_string()),
+                            label,
+                            active,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_item_kind(kind, cx);
+                            }),
+                        ));
+                    }
+                    kind_row
+                };
 
-        let mut sup_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5()
-            .child(render_filter_chip(
-                p,
-                "item-sup-none",
-                None,
-                "Sin proveedor",
-                self.item_draft.preferred_supplier_id.is_none(),
-                cx.listener(|this, _, _, cx| {
-                    this.set_item_preferred_supplier(None, cx);
-                }),
-            ));
-        for sup in &self.data.suppliers {
-            let sid = sup.id;
-            sup_row = sup_row.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("item-sup-{sid}").into()),
-                None,
-                sup.name.clone(),
-                self.item_draft.preferred_supplier_id == Some(sid),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_item_preferred_supplier(Some(sid), cx);
-                }),
-            ));
-        }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(field_group_label(p, "Tipo de artículo"))
+                    .child(kind_section)
+                    .child(self.inputs.item_name.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .child(div().flex_1().min_w(px(220.0)).child(self.inputs.item_sku.clone()))
+                            .child(render_button(
+                                p,
+                                "btn-generate-sku",
+                                Some("btn-generate-sku".to_string()),
+                                "Regenerar SKU",
+                                None,
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.regenerate_item_sku(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(220.0))
+                                    .child(self.inputs.item_barcode.clone()),
+                            )
+                            .child(render_button(
+                                p,
+                                "btn-generate-barcode",
+                                Some("btn-generate-barcode".to_string()),
+                                "Generar código",
+                                None,
+                                ButtonVariant::Secondary,
+                                ButtonSize::Md,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.generate_item_barcode(cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(16.0))
+                            .text_color(p.text_muted)
+                            .child("Puedes escanear un código de barras con lector HID sin cerrar ni enviar el formulario."),
+                    )
+                    .into_any_element()
+            }
+            ItemWizardStep::StockAndCategory => {
+                let mut unit_row = div().flex().flex_wrap().items_center().gap_1p5();
+                for unit in [
+                    CountingUnit::Unit,
+                    CountingUnit::Box,
+                    CountingUnit::Pack,
+                    CountingUnit::Bottle,
+                    CountingUnit::Roll,
+                    CountingUnit::Set,
+                    CountingUnit::Kit,
+                    CountingUnit::Tray,
+                ] {
+                    let active = self.item_draft.base_unit == unit;
+                    unit_row = unit_row.child(render_filter_chip(
+                        p,
+                        ElementId::Name(format!("item-unit-{unit:?}").into()),
+                        None,
+                        counting_unit_label(unit),
+                        active,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_item_base_unit(unit, cx);
+                        }),
+                    ));
+                }
 
-        let mut loc_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_1p5()
-            .child(render_filter_chip(
-                p,
-                "item-loc-none",
-                None,
-                "Sin ubicación",
-                self.item_draft.default_location_id.is_none(),
-                cx.listener(|this, _, _, cx| {
-                    this.set_item_default_location(None, cx);
-                }),
-            ));
-        for loc in &self.data.locations {
-            let lid = loc.id;
-            loc_row = loc_row.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("item-loc-{lid}").into()),
-                None,
-                loc.name.clone(),
-                self.item_draft.default_location_id == Some(lid),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_item_default_location(Some(lid), cx);
-                }),
-            ));
-        }
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.inputs.item_category_combobox.clone())
+                    .child(field_group_label(p, "Unidad base de conteo"))
+                    .child(unit_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().w(px(160.0)).child(self.inputs.item_min_stock.clone()))
+                            .child(div().w(px(210.0)).child(self.inputs.item_par_level.clone())),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_UI)
+                            .text_size(px(TYPE_CAPTION))
+                            .line_height(px(16.0))
+                            .text_color(p.text_muted)
+                            .child("Nivel par = stock objetivo al reponer: al generar pedidos a proveedor se sugerirá completar hasta este nivel (siempre ≥ stock mínimo)."),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(240.0))
+                                    .child(self.inputs.item_location_combobox.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(240.0))
+                                    .child(self.inputs.item_supplier_combobox.clone()),
+                            ),
+                    )
+                    .child(field_group_label(p, "Costos (opcional, para analítica, GMROI y EOQ)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().w(px(180.0)).child(self.inputs.item_unit_cost.clone()))
+                            .child(div().w(px(180.0)).child(self.inputs.item_sale_price.clone()))
+                            .child(div().w(px(110.0)).child(self.inputs.item_currency.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(div().w(px(200.0)).child(self.inputs.item_ordering_cost.clone()))
+                            .child(
+                                div()
+                                    .w(px(220.0))
+                                    .child(self.inputs.item_holding_cost_annual.clone()),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ItemWizardStep::RulesMediaAndUom => {
+                let mut asset_status_row = div().flex().flex_wrap().items_center().gap_1p5();
+                for status in [
+                    AssetStatus::Operational,
+                    AssetStatus::Maintenance,
+                    AssetStatus::InSterilization,
+                    AssetStatus::Damaged,
+                    AssetStatus::Retired,
+                ] {
+                    asset_status_row = asset_status_row.child(render_filter_chip(
+                        p,
+                        ElementId::Name(format!("item-asset-status-{status:?}").into()),
+                        None,
+                        asset_status_label(status),
+                        self.item_draft.asset_status == status,
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_asset_status(status, cx);
+                        }),
+                    ));
+                }
 
-        let mut asset_status_row = div().flex().flex_wrap().items_center().gap_1p5();
-        for status in [
-            AssetStatus::Operational,
-            AssetStatus::Maintenance,
-            AssetStatus::InSterilization,
-            AssetStatus::Damaged,
-            AssetStatus::Retired,
-        ] {
-            asset_status_row = asset_status_row.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("item-asset-status-{status:?}").into()),
-                None,
-                asset_status_label(status),
-                self.item_draft.asset_status == status,
-                cx.listener(move |this, _, _, cx| {
-                    this.set_asset_status(status, cx);
-                }),
-            ));
-        }
+                let factor_num = self
+                    .inputs
+                    .uom_factor
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| *n > 0);
+                let label_preview = {
+                    let raw = self.inputs.uom_label.read(cx).value().trim().to_string();
+                    if raw.is_empty() {
+                        "presentación".to_string()
+                    } else {
+                        raw
+                    }
+                };
+                let equivalence_hint = factor_num.map(|f| {
+                    format!(
+                        "Equivalencia: 1 {label_preview} = {f} {}",
+                        unit_label_es(self.item_draft.base_unit, f)
+                    )
+                });
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(self.item_draft.item_kind == ItemKind::Consumable, |el| {
+                        el.child(render_banner(
+                            p,
+                            None,
+                            BannerTone::Info,
+                            IconName::Cube,
+                            "Consumible estándar: admite ajustes rápidos -1/+1 y conteos cíclicos directos sin lote.",
+                        ))
+                    })
+                    .when(
+                        self.item_draft.item_kind == ItemKind::ExpirableConsumable,
+                        |el| {
+                            el.child(render_banner(
+                                p,
+                                Some("fefo-expiry-hint".to_string()),
+                                BannerTone::Warning,
+                                IconName::Clock,
+                                "Regla FEFO activa: todo ingreso positivo exigirá código de lote y fecha de caducidad.",
+                            ))
+                        },
+                    )
+                    .when(self.item_draft.item_kind == ItemKind::ReusableAsset, |el| {
+                        el.child(
+                            div()
+                                .id("reusable-asset-fields")
+                                .debug_selector(|| "reusable-asset-fields".to_string())
+                                .p_3()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .bg(p.elevated_bg)
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(field_group_label(p, "Estado operativo del activo"))
+                                .child(asset_status_row)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .w(px(220.0))
+                                                .child(self.inputs.item_maintenance_date.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w(px(220.0))
+                                                .child(self.inputs.item_maintenance_notes.clone()),
+                                        ),
+                                ),
+                        )
+                    })
+                    .child(field_group_label(p, "Presentaciones Multi-UOM (opcional)"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_end()
+                            .gap_2()
+                            .child(div().w(px(130.0)).child(self.inputs.uom_code.clone()))
+                            .child(div().flex_1().min_w(px(150.0)).child(self.inputs.uom_label.clone()))
+                            .child(div().w(px(220.0)).child(self.inputs.uom_factor.clone()))
+                            .child(render_button(
+                                p,
+                                "btn-add-uom",
+                                Some("btn-add-uom".to_string()),
+                                "Añadir UOM",
+                                Some(IconName::Plus),
+                                ButtonVariant::Secondary,
+                                ButtonSize::Sm,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.add_draft_uom(cx);
+                                }),
+                            )),
+                    )
+                    .child({
+                        let mut role_row = div().flex().flex_wrap().items_center().gap_1p5();
+                        for (role, label) in [
+                            (UomUsageRole::Purchase, "Compra"),
+                            (UomUsageRole::Storage, "Almacenaje"),
+                            (UomUsageRole::Dispatch, "Despacho"),
+                        ] {
+                            role_row = role_row.child(render_filter_chip(
+                                p,
+                                ElementId::Name(format!("uom-role-{role:?}").into()),
+                                None,
+                                label,
+                                self.item_draft.uom_role == role,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.set_uom_role(role, cx);
+                                }),
+                            ));
+                        }
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_family(FONT_UI)
+                                    .text_size(px(TYPE_CAPTION))
+                                    .text_color(p.text_muted)
+                                    .child("Uso:"),
+                            )
+                            .child(role_row)
+                    })
+                    .when_some(equivalence_hint, |el, hint| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "uom-equivalence-hint".to_string())
+                                .font_family(FONT_UI)
+                                .font_features(tabular_nums())
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(16.0))
+                                .text_color(p.text_muted)
+                                .child(hint),
+                        )
+                    })
+                    .when(!self.item_draft.uoms.is_empty(), |el| {
+                        let mut uom_list = div().flex().flex_wrap().gap_1p5();
+                        for (u_idx, uom) in self.item_draft.uoms.iter().enumerate() {
+                            uom_list = uom_list.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(render_tech_tag(
+                                        p,
+                                        format!(
+                                            "{} · {} · 1 {} = {} {}",
+                                            uom.uom_code,
+                                            match uom.usage_role {
+                                                UomUsageRole::Purchase => "Compra",
+                                                UomUsageRole::Storage => "Almacenaje",
+                                                UomUsageRole::Dispatch => "Despacho",
+                                            },
+                                            uom.uom_label,
+                                            uom.factor_to_base,
+                                            unit_label_es(self.item_draft.base_unit, uom.factor_to_base)
+                                        ),
+                                    ))
+                                    .child(render_button(
+                                        p,
+                                        ElementId::Name(format!("btn-remove-uom-{u_idx}").into()),
+                                        None,
+                                        "Quitar",
+                                        Some(IconName::X),
+                                        ButtonVariant::Ghost,
+                                        ButtonSize::Sm,
+                                        false,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.remove_draft_uom(u_idx, cx);
+                                        }),
+                                    )),
+                            );
+                        }
+                        el.child(uom_list)
+                    })
+                    .child(
+                        div().flex().items_center().child(render_button(
+                            p,
+                            "btn-pick-item-photo",
+                            Some("btn-pick-item-photo".to_string()),
+                            self.item_draft
+                                .photo_label
+                                .clone()
+                                .unwrap_or_else(|| "Adjuntar foto del artículo".to_string()),
+                            Some(IconName::Camera),
+                            ButtonVariant::Secondary,
+                            ButtonSize::Md,
+                            false,
+                            cx.listener(|this, _, window, cx| {
+                                this.trigger_pick_photo(window, cx);
+                            }),
+                        )),
+                    )
+                    .into_any_element()
+            }
+        };
 
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
+            .child(stepper)
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
-            .child(field_group_label(p, "Tipo de artículo"))
-            .child(kind_row)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(div().flex_1().min_w(px(220.0)).child(self.inputs.item_name.clone()))
-                    .child(div().w(px(160.0)).child(self.inputs.item_sku.clone()))
-                    .child(div().w(px(170.0)).child(self.inputs.item_barcode.clone()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .child(self.inputs.item_category.clone()),
-                    )
-                    .child(div().w(px(140.0)).child(self.inputs.item_min_stock.clone()))
-                    .child(div().w(px(140.0)).child(self.inputs.item_par_level.clone())),
-            )
-            .child(field_group_label(p, "Unidad base de conteo"))
-            .child(unit_row)
-            .when(!self.data.suppliers.is_empty(), |el| {
-                el.child(field_group_label(p, "Proveedor preferido"))
-                    .child(sup_row)
-            })
-            .when(!self.data.locations.is_empty(), |el| {
-                el.child(field_group_label(p, "Ubicación predeterminada"))
-                    .child(loc_row)
-            })
-            .when(
-                self.item_draft.item_kind == ItemKind::ExpirableConsumable,
-                |el| {
-                    el.child(render_banner(
-                        p,
-                        Some("fefo-expiry-hint".to_string()),
-                        BannerTone::Warning,
-                        IconName::Clock,
-                        "Regla FEFO activa: todo ingreso positivo exigirá código de lote y fecha de caducidad.",
-                    ))
-                },
-            )
-            .when(self.item_draft.item_kind == ItemKind::ReusableAsset, |el| {
-                el.child(
-                    div()
-                        .id("reusable-asset-fields")
-                        .debug_selector(|| "reusable-asset-fields".to_string())
-                        .p_3()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .bg(p.elevated_bg)
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .child(field_group_label(p, "Estado operativo del activo"))
-                        .child(asset_status_row)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w(px(220.0))
-                                        .child(self.inputs.item_maintenance_date.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(220.0))
-                                        .child(self.inputs.item_maintenance_notes.clone()),
-                                ),
-                        ),
-                )
-            })
-            .child(field_group_label(p, "Presentaciones Multi-UOM (opcional)"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_end()
-                    .gap_2()
-                    .child(div().w(px(150.0)).child(self.inputs.uom_code.clone()))
-                    .child(div().flex_1().min_w(px(160.0)).child(self.inputs.uom_label.clone()))
-                    .child(div().w(px(140.0)).child(self.inputs.uom_factor.clone()))
-                    .child(render_button(
-                        p,
-                        "btn-add-uom",
-                        Some("btn-add-uom".to_string()),
-                        "Añadir UOM",
-                        Some(IconName::Plus),
-                        ButtonVariant::Secondary,
-                        ButtonSize::Sm,
-                        false,
-                        cx.listener(|this, _, _, cx| {
-                            this.add_draft_uom(cx);
-                        }),
-                    )),
-            )
-            .when(!self.item_draft.uoms.is_empty(), |el| {
-                let mut uom_list = div().flex().flex_wrap().gap_1p5();
-                for (u_idx, uom) in self.item_draft.uoms.iter().enumerate() {
-                    uom_list = uom_list.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(render_tech_tag(
-                                p,
-                                format!(
-                                    "{} · {} (×{})",
-                                    uom.uom_code, uom.uom_label, uom.factor_to_base
-                                ),
-                            ))
-                            .child(render_button(
-                                p,
-                                ElementId::Name(format!("btn-remove-uom-{u_idx}").into()),
-                                None,
-                                "Quitar",
-                                Some(IconName::X),
-                                ButtonVariant::Ghost,
-                                ButtonSize::Sm,
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.remove_draft_uom(u_idx, cx);
-                                }),
-                            )),
-                    );
-                }
-                el.child(uom_list)
-            })
-            .child(
-                div().flex().items_center().child(render_button(
-                    p,
-                    "btn-pick-item-photo",
-                    Some("btn-pick-item-photo".to_string()),
-                    self.item_draft
-                        .photo_label
-                        .clone()
-                        .unwrap_or_else(|| "Adjuntar foto del artículo".to_string()),
-                    Some(IconName::Camera),
-                    ButtonVariant::Secondary,
-                    ButtonSize::Md,
-                    false,
-                    cx.listener(|this, _, window, cx| {
-                        this.trigger_pick_photo(window, cx);
-                    }),
-                )),
-            )
+            .child(step_content)
             .into_any_element();
+
+        let prev_step = match step {
+            ItemWizardStep::Identity => None,
+            ItemWizardStep::StockAndCategory => Some(ItemWizardStep::Identity),
+            ItemWizardStep::RulesMediaAndUom => Some(ItemWizardStep::StockAndCategory),
+        };
+        let next_step = match step {
+            ItemWizardStep::Identity => Some(ItemWizardStep::StockAndCategory),
+            ItemWizardStep::StockAndCategory => Some(ItemWizardStep::RulesMediaAndUom),
+            ItemWizardStep::RulesMediaAndUom => None,
+        };
+        let show_save = is_editing || step == ItemWizardStep::RulesMediaAndUom;
 
         let footer = div()
             .flex()
@@ -2634,28 +4361,138 @@ impl CatalogView {
                     this.close_modal(cx);
                 }),
             ))
+            .when_some(prev_step, |f, prev| {
+                f.child(render_button(
+                    p,
+                    "btn-wizard-prev",
+                    Some("btn-wizard-prev".to_string()),
+                    "Anterior",
+                    Some(IconName::ArrowLeft),
+                    ButtonVariant::Secondary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_item_wizard_step(prev, cx);
+                    }),
+                ))
+            })
+            .when_some(next_step, |f, next| {
+                f.child(render_button(
+                    p,
+                    "btn-wizard-next",
+                    Some("btn-wizard-next".to_string()),
+                    "Siguiente",
+                    Some(IconName::ArrowRight),
+                    if show_save {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Primary
+                    },
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_item_wizard_step(next, cx);
+                    }),
+                ))
+            })
+            .when(show_save, |f| {
+                f.child(render_button(
+                    p,
+                    "btn-save-item",
+                    Some("btn-save-item".to_string()),
+                    "Guardar artículo",
+                    Some(IconName::Check),
+                    ButtonVariant::Primary,
+                    ButtonSize::Md,
+                    false,
+                    cx.listener(|this, _, window, cx| {
+                        this.submit_item(window, cx);
+                    }),
+                ))
+            })
+            .into_any_element();
+
+        render_fixed_height_modal(
+            p,
+            "catalog-item-modal",
+            Some("catalog-item-modal".to_string()),
+            title,
+            Some("Asistente en 3 pasos de altura estable; cambia de paso o tipo sin saltos visuales.".into()),
+            780.0,
+            600.0,
+            body,
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
+
+    fn render_category_modal(&self, p: WarehousePalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = if self.category_draft.editing_id.is_some() {
+            "Renombrar categoría"
+        } else {
+            "Nueva categoría"
+        };
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when_some(self.feedback.clone(), |el, msg| {
+                el.child(render_feedback_banner(p, None, msg))
+            })
+            .child(self.inputs.category_name.clone())
+            .when(self.category_draft.editing_id.is_some(), |el| {
+                el.child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .text_color(p.text_muted)
+                        .child("Al renombrar una categoría, todos los artículos asociados se actualizan automáticamente."),
+                )
+            })
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap_2()
             .child(render_button(
                 p,
-                "btn-save-item",
-                Some("btn-save-item".to_string()),
-                "Guardar artículo",
+                "btn-cancel-category-modal",
+                None,
+                "Cancelar",
+                Some(IconName::X),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(|this, _, _, cx| {
+                    this.close_modal(cx);
+                }),
+            ))
+            .child(render_button(
+                p,
+                "btn-save-category",
+                Some("btn-save-category".to_string()),
+                "Guardar categoría",
                 Some(IconName::Check),
                 ButtonVariant::Primary,
                 ButtonSize::Md,
                 false,
                 cx.listener(|this, _, window, cx| {
-                    this.submit_item(window, cx);
+                    this.submit_category(window, cx);
                 }),
             ))
             .into_any_element();
 
         render_modal(
             p,
-            "catalog-item-modal",
-            Some("catalog-item-modal".to_string()),
+            "catalog-category-modal",
+            Some("catalog-category-modal".to_string()),
             title,
-            Some("Completa los datos del catálogo; los campos de caducidad o mantenimiento se adaptan al tipo.".into()),
-            760.0,
+            Some("Gestiona las familias de artículos disponibles en todo el almacén.".into()),
+            520.0,
             body,
             footer,
             cx.listener(|this, _, _, cx| {
@@ -2669,6 +4506,43 @@ impl CatalogView {
             "Editar ubicación"
         } else {
             "Nueva ubicación"
+        };
+
+        let all_nodes = self.location_nodes();
+        let node_index = build_location_index(&all_nodes);
+        let preview_path = match self.location_draft.parent_id {
+            Some(pid) => {
+                let base = format_location_breadcrumb_with_index(pid, &node_index);
+                let leaf = {
+                    let trimmed = self.location_draft.name.trim();
+                    if trimmed.is_empty() {
+                        location_type_label(self.location_draft.location_type)
+                    } else {
+                        trimmed
+                    }
+                };
+                if base.is_empty() {
+                    leaf.to_string()
+                } else {
+                    format!("{base} › {leaf}")
+                }
+            }
+            None => {
+                let trimmed = self.location_draft.name.trim();
+                if trimmed.is_empty() {
+                    format!("Raíz ({})", location_type_label(self.location_draft.location_type))
+                } else {
+                    trimmed.to_string()
+                }
+            }
+        };
+        let preview_code = {
+            let trimmed = self.location_draft.code.trim();
+            if trimmed.is_empty() {
+                self.compute_auto_location_code()
+            } else {
+                trimmed.to_string()
+            }
         };
 
         let mut type_row = div().flex().flex_wrap().gap_1p5();
@@ -2720,10 +4594,12 @@ impl CatalogView {
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
+            .child(self.inputs.loc_parent_combobox.clone())
             .child(
                 div()
                     .flex()
                     .flex_wrap()
+                    .items_end()
                     .gap_2()
                     .child(
                         div()
@@ -2731,8 +4607,28 @@ impl CatalogView {
                             .min_w(px(200.0))
                             .child(self.inputs.location_name.clone()),
                     )
-                    .child(div().w(px(170.0)).child(self.inputs.location_code.clone())),
+                    .child(div().w(px(170.0)).child(self.inputs.location_code.clone()))
+                    .child(render_button(
+                        p,
+                        "btn-generate-location-code",
+                        Some("btn-generate-location-code".to_string()),
+                        "Regenerar código",
+                        None,
+                        ButtonVariant::Secondary,
+                        ButtonSize::Md,
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.regenerate_location_code(cx);
+                        }),
+                    )),
             )
+            .child(render_banner(
+                p,
+                Some("loc-hierarchy-preview".to_string()),
+                BannerTone::Info,
+                IconName::MapPin,
+                format!("Ruta: {preview_path} · Código: {preview_code}"),
+            ))
             .child(field_group_label(p, "Tipo de espacio"))
             .child(type_row)
             .child(field_group_label(p, "Rol operativo"))
@@ -2776,8 +4672,8 @@ impl CatalogView {
             "catalog-location-modal",
             Some("catalog-location-modal".to_string()),
             title,
-            Some("Define el nombre, código y función física dentro del almacén.".into()),
-            580.0,
+            Some("Almacén → Pasillo → Estante → Nivel → Posición con código autogenerado (ej. P03-E06-N03).".into()),
+            640.0,
             body,
             footer,
             cx.listener(|this, _, _, cx| {
@@ -2884,6 +4780,59 @@ impl CatalogView {
             }),
         )
     }
+
+    fn render_starter_templates_modal(
+        &self,
+        p: WarehousePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut grid = div().flex().flex_col().gap_2();
+        for profile in StarterTemplateProfileVm::ALL {
+            let tpl_sel = format!("catalog-template-{}", profile.slug());
+            grid = grid.child(render_button(
+                p,
+                ElementId::Name(tpl_sel.clone().into()),
+                Some(tpl_sel),
+                profile.label_es(),
+                Some(IconName::Plus),
+                ButtonVariant::Secondary,
+                ButtonSize::Md,
+                false,
+                cx.listener(move |this, _, window, cx| {
+                    this.trigger_apply_template(profile, window, cx);
+                }),
+            ));
+        }
+
+        let footer = render_button(
+            p,
+            "btn-cancel-templates-modal",
+            None,
+            "Cerrar",
+            Some(IconName::X),
+            ButtonVariant::Secondary,
+            ButtonSize::Md,
+            false,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+        .into_any_element();
+
+        render_modal(
+            p,
+            "catalog-templates-modal",
+            Some("catalog-templates-modal".to_string()),
+            "Plantillas iniciales de catálogo",
+            Some("Carga un catálogo base listo para operar según el perfil del almacén.".into()),
+            520.0,
+            grid.into_any_element(),
+            footer,
+            cx.listener(|this, _, _, cx| {
+                this.close_modal(cx);
+            }),
+        )
+    }
 }
 
 impl Focusable for CatalogView {
@@ -2898,6 +4847,17 @@ impl Render for CatalogView {
             self.pending_focus = false;
             let fh = self.focus_handle_for_field(self.focus_field, cx);
             window.focus(&fh, cx);
+            if self.focus_field == CatalogFocusField::ItemSku && self.item_sku_auto {
+                self.inputs
+                    .item_sku
+                    .update(cx, |i, cx| i.select_all(Some(window), cx));
+            } else if self.focus_field == CatalogFocusField::LocationCode
+                && self.location_code_auto
+            {
+                self.inputs
+                    .location_code
+                    .update(cx, |i, cx| i.select_all(Some(window), cx));
+            }
         }
         let p = active_palette(cx);
         let can_manage = self.data.permissions.can_manage();
@@ -2905,6 +4865,12 @@ impl Render for CatalogView {
         let mut tabs_row = div().flex().flex_wrap().items_center().gap_2();
         for (tab, slug, icon_name, label) in [
             (CatalogTab::Items, "cat-tab-items", IconName::Package, "Artículos"),
+            (
+                CatalogTab::Categories,
+                "cat-tab-categories",
+                IconName::SquaresFour,
+                "Categorías",
+            ),
             (CatalogTab::Locations, "cat-tab-locations", IconName::MapPin, "Ubicaciones"),
             (CatalogTab::Suppliers, "cat-tab-suppliers", IconName::Buildings, "Proveedores"),
         ] {
@@ -2924,6 +4890,9 @@ impl Render for CatalogView {
 
         let body = match self.active_tab {
             CatalogTab::Items => self.render_items_tab(p, can_manage, cx).into_any_element(),
+            CatalogTab::Categories => {
+                self.render_categories_tab(p, can_manage, cx).into_any_element()
+            }
             CatalogTab::Locations => self.render_locations_tab(p, can_manage, cx).into_any_element(),
             CatalogTab::Suppliers => self.render_suppliers_tab(p, can_manage, cx).into_any_element(),
         };
@@ -2933,12 +4902,19 @@ impl Render for CatalogView {
         } else {
             match self.active_modal {
                 Some(CatalogModal::Item) => Some(self.render_item_modal(p, cx).into_any_element()),
+                Some(CatalogModal::Category) => {
+                    Some(self.render_category_modal(p, cx).into_any_element())
+                }
                 Some(CatalogModal::Location) => {
                     Some(self.render_location_modal(p, cx).into_any_element())
                 }
                 Some(CatalogModal::Supplier) => {
                     Some(self.render_supplier_modal(p, cx).into_any_element())
                 }
+                Some(CatalogModal::StarterTemplates) => Some(
+                    self.render_starter_templates_modal(p, cx)
+                        .into_any_element(),
+                ),
                 None => None,
             }
         };
@@ -2964,7 +4940,7 @@ impl Render for CatalogView {
                     .child(render_page_header(
                         p,
                         "Catálogo del Almacén",
-                        Some("Artículos, ubicaciones físicas y proveedores.".into()),
+                        Some("Artículos, categorías, ubicaciones físicas y proveedores.".into()),
                         Some(tabs_row.into_any_element()),
                     ))
                     .when(!can_manage, |el| {
@@ -3041,6 +5017,73 @@ fn location_role_label(role: LocationRole) -> &'static str {
         LocationRole::Dock => "Muelle",
         LocationRole::Quarantine => "Cuarentena",
         LocationRole::Transit => "Tránsito",
+    }
+}
+
+struct ValidatedItemStepTwo {
+    min_stock: u32,
+    par_level: u32,
+    ordering_cost: Option<String>,
+    holding_cost_annual: Option<String>,
+    last_unit_cost: Option<String>,
+    last_sale_price: Option<String>,
+    currency: Option<String>,
+}
+
+fn is_valid_iso_date(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let Ok(year) = raw[0..4].parse::<u32>() else {
+        return false;
+    };
+    let Ok(month) = raw[5..7].parse::<u32>() else {
+        return false;
+    };
+    let Ok(day) = raw[8..10].parse::<u32>() else {
+        return false;
+    };
+    if year == 0 || !(1..=12).contains(&month) || day == 0 {
+        return false;
+    }
+    let is_leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    day <= max_day
+}
+
+fn validate_decimal_money_ui(
+    raw: &str,
+    field: &str,
+    positive_only: bool,
+) -> Result<Option<String>, String> {
+    normalize_decimal_money(raw, field, positive_only)
+}
+
+fn wizard_step_for_field(field: CatalogFocusField) -> Option<ItemWizardStep> {
+    match field {
+        CatalogFocusField::ItemName
+        | CatalogFocusField::ItemSku
+        | CatalogFocusField::ItemBarcode => Some(ItemWizardStep::Identity),
+        CatalogFocusField::ItemMinStock
+        | CatalogFocusField::ItemParLevel
+        | CatalogFocusField::ItemOrderingCost
+        | CatalogFocusField::ItemHoldingCostAnnual
+        | CatalogFocusField::ItemUnitCost
+        | CatalogFocusField::ItemSalePrice
+        | CatalogFocusField::ItemCurrency => Some(ItemWizardStep::StockAndCategory),
+        CatalogFocusField::ItemMaintenanceDate
+        | CatalogFocusField::ItemMaintenanceNotes
+        | CatalogFocusField::UomCode
+        | CatalogFocusField::UomLabel
+        | CatalogFocusField::UomFactor => Some(ItemWizardStep::RulesMediaAndUom),
+        _ => None,
     }
 }
 

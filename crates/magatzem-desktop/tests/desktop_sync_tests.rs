@@ -1580,12 +1580,14 @@ async fn native_login_refresh_sse_revoked_and_logout_without_browser_e2e(
     let deadline = Instant::now() + Duration::from_secs(8);
     while Instant::now() < deadline {
         cx.run_until_parked();
-        let ready = root.read_with(&cx, |r, cx| {
-            !r.dashboard().read(cx).data().rows.is_empty()
-                && refresh_calls.load(Ordering::SeqCst) >= 1
-                && sse_calls.load(Ordering::SeqCst) >= 2
+        let (rows, rc, sc) = root.read_with(&cx, |r, cx| {
+            (
+                r.dashboard().read(cx).data().rows.len(),
+                refresh_calls.load(Ordering::SeqCst),
+                sse_calls.load(Ordering::SeqCst),
+            )
         });
-        if ready {
+        if rows > 0 && rc >= 1 && sc >= 2 {
             break;
         }
         std::thread::sleep(Duration::from_millis(15));

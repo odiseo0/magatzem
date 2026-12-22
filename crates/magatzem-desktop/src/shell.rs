@@ -14,12 +14,13 @@ use magatzem_storage::{MediaPurpose, StorageResult};
 use magatzem_sync::{KeyringSessionStore, SessionStore};
 use magatzem_ui::{
     AbcClassificationVm, AbcSkuRowVm, AlertFilter, AnalyticsData, AnalyticsView, AppSection,
-    BatchIntakeRequest, CatalogData, CatalogSaveItemRequest, CatalogSaveLocationRequest,
-    CatalogSaveSupplierRequest, CatalogView, ConflictDiscardRequest, CreateIncidentRequest,
-    CreateTokenRequest, CreatedIntegrationTokenVm, CycleCountBatchIntakeTarget, CycleCountData,
-    CycleCountView, DailyDashboardView, DashboardData, FONT_UI, HardwareBridge, IncidentsData,
-    IncidentsView, IntegrationTokenVm, ItemDetailData, ItemDetailView, NativeLoginRequest,
-    QuarantineBatchRequest, QuickAdjustRequest, ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
+    BatchIntakeRequest, CancelRestockOrderRequest, CatalogData, CatalogSaveCategoryRequest,
+    CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest, CatalogView,
+    ConflictDiscardRequest, CreateIncidentRequest, CreateTokenRequest, CreatedIntegrationTokenVm,
+    CycleCountData, CycleCountView, DEFAULT_PAGE_SIZE, DailyDashboardView, DashboardData, FONT_UI,
+    HardwareBridge, IncidentsData, IncidentsView, IntegrationTokenVm, ItemDetailData,
+    ItemDetailView, NativeLoginRequest, QuarantineBatchRequest, QuickAdjustRequest,
+    ReceiveOrderRequest, ReceivingData, ReceivingView, ReleaseBatchRequest,
     ReplenishmentRecommendationVm, ResolveIncidentRequest, RestockData, RestockView, RfidTagVm,
     SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest, StarterTemplateProfileVm,
     SubmitCycleCountRequest, ToastItem, ToastSink, ToastStore, ToastTone, TransferOutRequest,
@@ -75,8 +76,12 @@ use crate::sync_worker::{SyncUiEvent, SyncWorkerHandle, format_sync_error_es};
 /// - https://docs.rs/gpui/0.3.0/gpui/struct.App.html#method.open_url
 pub struct DesktopRootView {
     active_section: AppSection,
+    item_detail_return_section: AppSection,
     sidebar_collapsed: bool,
     active_item_id: Option<Uuid>,
+    pending_detail_refresh: Option<Uuid>,
+    table_page_size: usize,
+    pending_table_page_size: Option<usize>,
     dashboard: Entity<DailyDashboardView>,
     catalog: Entity<CatalogView>,
     item_detail: Entity<ItemDetailView>,
@@ -88,15 +93,21 @@ pub struct DesktopRootView {
     workspace_admin: Entity<WorkspaceAdminView>,
     service: Option<DesktopAppService>,
     pending_adjustments: VecDeque<QuickAdjustRequest>,
+    pending_dashboard_batches: VecDeque<BatchIntakeRequest>,
+    pending_cycle_count_batches: VecDeque<BatchIntakeRequest>,
     init_task: Option<Task<()>>,
+    page_size_task: Option<Task<()>>,
     worker_task: Option<Task<()>>,
-    catalog_task: Option<Task<()>>,
-    detail_task: Option<Task<()>>,
-    cycle_count_task: Option<Task<()>>,
+    dashboard_batch_task: Option<Task<()>>,
+    catalog_reload_task: Option<Task<()>>,
+    catalog_mutation_task: Option<Task<()>>,
+    detail_reload_task: Option<Task<()>>,
+    detail_mutation_task: Option<Task<()>>,
+    cycle_count_reload_task: Option<Task<()>>,
+    cycle_count_mutation_task: Option<Task<()>>,
     incidents_task: Option<Task<()>>,
     restock_task: Option<Task<()>>,
     receiving_task: Option<Task<()>>,
-    analytics_task: Option<Task<()>>,
     admin_task: Option<Task<()>>,
     photo_task: Option<Task<()>>,
     sync_worker: Option<SyncWorkerHandle>,
@@ -111,6 +122,7 @@ pub struct DesktopRootView {
 struct RemoteBootstrapState {
     service: DesktopAppService,
     data: DashboardData,
+    table_page_size: usize,
     worker: SyncWorkerHandle,
     event_rx: smol::channel::Receiver<SyncUiEvent>,
 }
@@ -126,7 +138,8 @@ impl DesktopRootView {
         Self::init_with_loader(window, cx, move || {
             let service = DesktopAppService::open(&db_path, date)?;
             let data = service.load_dashboard(date)?;
-            Ok((service, data))
+            let table_page_size = service.load_table_page_size().unwrap_or(DEFAULT_PAGE_SIZE);
+            Ok((service, data, table_page_size))
         })
     }
 
@@ -140,7 +153,8 @@ impl DesktopRootView {
         Self::init_with_loader(window, cx, move || {
             let service = DesktopAppService::open_for_desktop(&db_path, date)?;
             let data = service.load_dashboard(date)?;
-            Ok((service, data))
+            let table_page_size = service.load_table_page_size().unwrap_or(DEFAULT_PAGE_SIZE);
+            Ok((service, data, table_page_size))
         })
     }
 
@@ -202,6 +216,9 @@ impl DesktopRootView {
                     let data = service
                         .load_dashboard_or_empty(date)
                         .map_err(|err| format_storage_error(&err))?;
+                    let table_page_size = service
+                        .load_table_page_size()
+                        .unwrap_or(DEFAULT_PAGE_SIZE);
                     let (worker, event_rx) = SyncWorkerHandle::spawn(
                         service.storage_handle(),
                         sync_config,
@@ -211,6 +228,7 @@ impl DesktopRootView {
                     Ok::<RemoteBootstrapState, String>(RemoteBootstrapState {
                         service,
                         data,
+                        table_page_size,
                         worker,
                         event_rx,
                     })
@@ -244,7 +262,8 @@ impl DesktopRootView {
         let date = local_civil_date();
         Self::init_with_loader(window, cx, move || {
             let data = service.load_dashboard(date)?;
-            Ok((service, data))
+            let table_page_size = service.load_table_page_size().unwrap_or(DEFAULT_PAGE_SIZE);
+            Ok((service, data, table_page_size))
         })
     }
 
@@ -394,6 +413,9 @@ impl DesktopRootView {
             }
             _ => {}
         }
+        if section != AppSection::ItemDetail {
+            self.pending_detail_refresh = None;
+        }
         self.active_section = section;
         match section {
             AppSection::Catalog => {
@@ -405,7 +427,7 @@ impl DesktopRootView {
                 let fh = self.item_detail.focus_handle(cx);
                 window.focus(&fh, cx);
                 if let Some(item_id) = self.active_item_id {
-                    self.reload_item_detail(item_id, None, cx);
+                    self.reload_item_detail(item_id, cx);
                 }
             }
             AppSection::CycleCount => {
@@ -427,8 +449,8 @@ impl DesktopRootView {
             AppSection::Receiving => {
                 let fh = self.receiving.focus_handle(cx);
                 window.focus(&fh, cx);
-                let sel = self.receiving.read(cx).data().selected_order_id;
-                self.reload_receiving(sel, cx);
+                self.receiving.update(cx, |v, cx| v.show_inbox(cx));
+                self.reload_receiving(None, false, cx);
             }
             AppSection::Analytics => {
                 let fh = self.analytics.focus_handle(cx);
@@ -485,10 +507,11 @@ impl DesktopRootView {
         if !self.dashboard.read(cx).data().permissions.can_use() {
             return;
         }
+        self.pending_detail_refresh = None;
         self.active_section = AppSection::Receiving;
         let fh = self.receiving.focus_handle(cx);
         window.focus(&fh, cx);
-        self.reload_receiving(Some(order_id), cx);
+        self.reload_receiving(Some(order_id), true, cx);
         cx.notify();
     }
 
@@ -500,33 +523,23 @@ impl DesktopRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_section != AppSection::ItemDetail {
+            self.item_detail_return_section = self.active_section;
+        }
         self.active_item_id = Some(item_id);
         self.active_section = AppSection::ItemDetail;
         let fh = self.item_detail.focus_handle(cx);
         window.focus(&fh, cx);
-        self.reload_item_detail(item_id, None, cx);
-        cx.notify();
-    }
-
-    /// Opens `ItemDetailView` pre-populated with «Ingresar lote con vencimiento» from Cycle Count.
-    pub fn open_batch_intake_from_cycle_count(
-        &mut self,
-        target: CycleCountBatchIntakeTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.active_item_id = Some(target.item_id);
-        self.active_section = AppSection::ItemDetail;
-        let fh = self.item_detail.focus_handle(cx);
-        window.focus(&fh, cx);
-        self.reload_item_detail(target.item_id, Some(target), cx);
+        self.reload_item_detail(item_id, cx);
         cx.notify();
     }
 
     fn init_with_loader(
         window: &mut Window,
         cx: &mut Context<Self>,
-        loader: impl FnOnce() -> StorageResult<(DesktopAppService, DashboardData)> + Send + 'static,
+        loader: impl FnOnce() -> StorageResult<(DesktopAppService, DashboardData, usize)>
+            + Send
+            + 'static,
     ) -> Self {
         let mut root = Self::new_unloaded(window, cx);
         root.init_task = Some(cx.spawn(async move |this, cx| {
@@ -547,6 +560,7 @@ impl DesktopRootView {
     ) -> Self {
         let hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
         let root_adjust = cx.weak_entity();
+        let root_dash_batch = cx.weak_entity();
         let root_retry_op = cx.weak_entity();
         let root_discard_op = cx.weak_entity();
         let root_retry_media = cx.weak_entity();
@@ -564,12 +578,27 @@ impl DesktopRootView {
             })
         };
 
+        let make_page_size_handler = |weak: WeakEntity<DesktopRootView>| {
+            Arc::new(move |size: usize, _window: &mut Window, cx: &mut App| {
+                let _ = weak.update(cx, |root, cx| {
+                    root.persist_table_page_size(size, cx);
+                });
+            })
+        };
+
         let dashboard = cx.new(|cx| {
             let mut view = DailyDashboardView::new(DashboardData::default(), cx)
+                .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_adjust.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_adjust.clone()))
                 .with_on_adjust(Arc::new(move |req, _window, cx| {
                     let _ = root_adjust.update(cx, |root, cx| {
                         root.enqueue_adjust(req, cx);
+                    });
+                }))
+                .with_on_batch_intake(Arc::new(move |req, _window, cx| {
+                    let _ = root_dash_batch.update(cx, |root, cx| {
+                        root.apply_batch_intake_from_dashboard(req, cx);
                     });
                 }))
                 .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
@@ -622,17 +651,25 @@ impl DesktopRootView {
         });
 
         let root_cat_item = cx.weak_entity();
+        let root_cat_cat = cx.weak_entity();
         let root_cat_loc = cx.weak_entity();
         let root_cat_sup = cx.weak_entity();
         let root_cat_photo = cx.weak_entity();
         let root_cat_open = cx.weak_entity();
+        let root_cat_tpl = cx.weak_entity();
         let catalog = cx.new(|cx| {
             CatalogView::new(CatalogData::default(), cx)
                 .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_cat_item.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_cat_item.clone()))
                 .with_on_save_item(Arc::new(move |req, _window, cx| {
                     let _ = root_cat_item.update(cx, |root, cx| {
                         root.save_catalog_item(req, cx);
+                    });
+                }))
+                .with_on_save_category(Arc::new(move |req, _window, cx| {
+                    let _ = root_cat_cat.update(cx, |root, cx| {
+                        root.save_catalog_category(req, cx);
                     });
                 }))
                 .with_on_save_location(Arc::new(move |req, _window, cx| {
@@ -655,6 +692,11 @@ impl DesktopRootView {
                         root.open_item_detail(item_id, window, cx);
                     });
                 }))
+                .with_on_apply_template(Arc::new(move |profile, _window, cx| {
+                    let _ = root_cat_tpl.update(cx, |root, cx| {
+                        root.apply_starter_template(profile, cx);
+                    });
+                }))
         });
 
         let root_det_transfer = cx.weak_entity();
@@ -667,6 +709,7 @@ impl DesktopRootView {
             ItemDetailView::new(None, cx)
                 .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_det_transfer.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_det_transfer.clone()))
                 .with_on_transfer(Arc::new(move |req, _window, cx| {
                     let _ = root_det_transfer.update(cx, |root, cx| {
                         root.apply_transfer_out(req, cx);
@@ -689,7 +732,21 @@ impl DesktopRootView {
                 }))
                 .with_on_back(Arc::new(move |window, cx| {
                     let _ = root_det_back.update(cx, |root, cx| {
-                        root.open_section(AppSection::Dashboard, window, cx);
+                        let target = if root.item_detail_return_section == AppSection::ItemDetail {
+                            AppSection::Dashboard
+                        } else {
+                            root.item_detail_return_section
+                        };
+                        let (role, perms, pending_review) = {
+                            let dash = root.dashboard.read(cx).data();
+                            (dash.role, dash.permissions, dash.effective_pending_review_count())
+                        };
+                        let safe_target = if target.is_accessible(role, perms, pending_review) {
+                            target
+                        } else {
+                            AppSection::Dashboard
+                        };
+                        root.open_section(safe_target, window, cx);
                     });
                 }))
                 .with_on_fetch_photo(Arc::new(move |media_id, _window, cx| {
@@ -707,7 +764,9 @@ impl DesktopRootView {
         let cc_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
         let cycle_count = cx.new(|cx| {
             CycleCountView::new(CycleCountData::default(), cx)
+                .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_cc_loc.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_cc_loc.clone()))
                 .with_on_select_location(Arc::new(move |loc_id, _window, cx| {
                     let _ = root_cc_loc.update(cx, |root, cx| {
                         root.reload_cycle_count(Some(loc_id), cx);
@@ -718,9 +777,9 @@ impl DesktopRootView {
                         root.submit_cycle_count(req, cx);
                     });
                 }))
-                .with_on_open_batch_intake(Arc::new(move |target, window, cx| {
+                .with_on_batch_intake(Arc::new(move |req, _window, cx| {
                     let _ = root_cc_intake.update(cx, |root, cx| {
-                        root.open_batch_intake_from_cycle_count(target, window, cx);
+                        root.apply_batch_intake_from_cycle_count(req, cx);
                     });
                 }))
                 .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
@@ -735,6 +794,7 @@ impl DesktopRootView {
             IncidentsView::new(IncidentsData::default(), cx)
                 .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_inc_create.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_inc_create.clone()))
                 .with_on_create(Arc::new(move |req, _window, cx| {
                     let _ = root_inc_create.update(cx, |root, cx| {
                         root.create_incident(req, cx);
@@ -754,11 +814,13 @@ impl DesktopRootView {
 
         let root_rst_save = cx.weak_entity();
         let root_rst_send = cx.weak_entity();
+        let root_rst_cancel = cx.weak_entity();
         let root_rst_recv = cx.weak_entity();
         let restock = cx.new(|cx| {
             RestockView::new(RestockData::default(), cx)
                 .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_rst_save.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_rst_save.clone()))
                 .with_on_save_order(Arc::new(move |req, _window, cx| {
                     let _ = root_rst_save.update(cx, |root, cx| {
                         root.save_restock_order(req, cx);
@@ -769,6 +831,11 @@ impl DesktopRootView {
                         root.send_restock_order(req, cx);
                     });
                 }))
+                .with_on_cancel_order(Arc::new(move |req, _window, cx| {
+                    let _ = root_rst_cancel.update(cx, |root, cx| {
+                        root.cancel_restock_order(req, cx);
+                    });
+                }))
                 .with_on_open_receiving(Arc::new(move |order_id, window, cx| {
                     let _ = root_rst_recv.update(cx, |root, cx| {
                         root.open_receiving_order(order_id, window, cx);
@@ -777,13 +844,20 @@ impl DesktopRootView {
         });
 
         let root_rcv_submit = cx.weak_entity();
+        let root_rcv_restock = cx.weak_entity();
         let rcv_hid_bridge = Arc::new(Mutex::new(DesktopHardwareBridge::default()));
         let receiving = cx.new(|cx| {
             ReceivingView::new(ReceivingData::default(), cx)
                 .with_toast_sink(make_toast_sink(root_rcv_submit.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_rcv_submit.clone()))
                 .with_on_submit_receive(Arc::new(move |req, _window, cx| {
                     let _ = root_rcv_submit.update(cx, |root, cx| {
                         root.receive_restock_order(req, cx);
+                    });
+                }))
+                .with_on_open_restock(Arc::new(move |window, cx| {
+                    let _ = root_rcv_restock.update(cx, |root, cx| {
+                        root.open_section(AppSection::Restock, window, cx);
                     });
                 }))
                 .with_on_hid_key(Arc::new(move |event: &KeyDownEvent| {
@@ -792,18 +866,13 @@ impl DesktopRootView {
         });
 
         let root_ana_refresh = cx.weak_entity();
-        let root_ana_tpl = cx.weak_entity();
         let analytics = cx.new(|cx| {
             AnalyticsView::new(AnalyticsData::default(), cx)
                 .with_toast_sink(make_toast_sink(root_ana_refresh.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_ana_refresh.clone()))
                 .with_on_refresh(Arc::new(move |window_days, _window, cx| {
                     let _ = root_ana_refresh.update(cx, |root, cx| {
                         root.request_online_analytics(window_days, cx);
-                    });
-                }))
-                .with_on_apply_template(Arc::new(move |profile, _window, cx| {
-                    let _ = root_ana_tpl.update(cx, |root, cx| {
-                        root.apply_starter_template(profile, cx);
                     });
                 }))
         });
@@ -817,7 +886,9 @@ impl DesktopRootView {
         let root_adm_lookup_epc = cx.weak_entity();
         let workspace_admin = cx.new(|cx| {
             WorkspaceAdminView::new(WorkspaceAdminData::default(), cx)
+                .with_host_renders_modals(true)
                 .with_toast_sink(make_toast_sink(root_adm_members.clone()))
+                .with_on_page_size_change(make_page_size_handler(root_adm_members.clone()))
                 .with_on_load_members(Arc::new(move |_window, cx| {
                     let _ = root_adm_members.update(cx, |root, cx| {
                         if let Some(worker) = &root.sync_worker {
@@ -897,26 +968,70 @@ impl DesktopRootView {
                 }))
         });
 
+        let dashboard_modal = dashboard.read(cx).batch_intake_modal().clone();
+        let cycle_count_modal = cycle_count.read(cx).batch_intake_modal().clone();
+        let mut dash_modal_was_open = false;
+        let mut cc_modal_was_open = false;
+        let mut cat_modal_was_open = false;
+        let mut detail_modal_was_open = false;
+        let mut inc_modal_was_open = false;
+        let mut rst_modal_was_open = false;
+        let mut adm_modal_was_open = false;
         let _view_subscriptions = vec![
-            cx.observe(&catalog, |root, _, cx| {
-                if root.active_section == AppSection::Catalog {
-                    cx.notify();
+            cx.observe(&dashboard_modal, move |root, modal, cx| {
+                let is_open = modal.read(cx).is_open();
+                if is_open != dash_modal_was_open {
+                    dash_modal_was_open = is_open;
+                    if matches!(root.active_section, AppSection::Dashboard | AppSection::Review) {
+                        cx.notify();
+                    }
                 }
             }),
-            cx.observe(&item_detail, |root, _, cx| {
-                if root.active_section == AppSection::ItemDetail {
+            cx.observe(&catalog, move |root, view, cx| {
+                let is_open = view.read(cx).has_active_modal();
+                if (is_open || cat_modal_was_open) && root.active_section == AppSection::Catalog {
                     cx.notify();
+                }
+                cat_modal_was_open = is_open;
+            }),
+            cx.observe(&item_detail, move |root, view, cx| {
+                let is_open = view.read(cx).has_active_modal();
+                if (is_open || detail_modal_was_open)
+                    && root.active_section == AppSection::ItemDetail
+                {
+                    cx.notify();
+                }
+                detail_modal_was_open = is_open;
+            }),
+            cx.observe(&cycle_count_modal, move |root, modal, cx| {
+                let is_open = modal.read(cx).is_open();
+                if is_open != cc_modal_was_open {
+                    cc_modal_was_open = is_open;
+                    if root.active_section == AppSection::CycleCount {
+                        cx.notify();
+                    }
                 }
             }),
-            cx.observe(&incidents, |root, _, cx| {
-                if root.active_section == AppSection::Incidents {
+            cx.observe(&incidents, move |root, view, cx| {
+                let is_open = view.read(cx).has_active_modal();
+                if (is_open || inc_modal_was_open) && root.active_section == AppSection::Incidents {
                     cx.notify();
                 }
+                inc_modal_was_open = is_open;
             }),
-            cx.observe(&restock, |root, _, cx| {
-                if root.active_section == AppSection::Restock {
+            cx.observe(&restock, move |root, view, cx| {
+                let is_open = view.read(cx).has_active_modal();
+                if (is_open || rst_modal_was_open) && root.active_section == AppSection::Restock {
                     cx.notify();
                 }
+                rst_modal_was_open = is_open;
+            }),
+            cx.observe(&workspace_admin, move |root, view, cx| {
+                let is_open = view.read(cx).has_active_modal();
+                if (is_open || adm_modal_was_open) && root.active_section == AppSection::Admin {
+                    cx.notify();
+                }
+                adm_modal_was_open = is_open;
             }),
         ];
 
@@ -925,8 +1040,12 @@ impl DesktopRootView {
 
         Self {
             active_section: AppSection::Dashboard,
+            item_detail_return_section: AppSection::Dashboard,
             sidebar_collapsed: false,
             active_item_id: None,
+            pending_detail_refresh: None,
+            table_page_size: DEFAULT_PAGE_SIZE,
+            pending_table_page_size: None,
             dashboard,
             catalog,
             item_detail,
@@ -938,15 +1057,21 @@ impl DesktopRootView {
             workspace_admin,
             service: None,
             pending_adjustments: VecDeque::new(),
+            pending_dashboard_batches: VecDeque::new(),
+            pending_cycle_count_batches: VecDeque::new(),
             init_task: None,
+            page_size_task: None,
             worker_task: None,
-            catalog_task: None,
-            detail_task: None,
-            cycle_count_task: None,
+            dashboard_batch_task: None,
+            catalog_reload_task: None,
+            catalog_mutation_task: None,
+            detail_reload_task: None,
+            detail_mutation_task: None,
+            cycle_count_reload_task: None,
+            cycle_count_mutation_task: None,
             incidents_task: None,
             restock_task: None,
             receiving_task: None,
-            analytics_task: None,
             admin_task: None,
             photo_task: None,
             sync_worker: None,
@@ -961,12 +1086,12 @@ impl DesktopRootView {
 
     fn finish_initial_load(
         &mut self,
-        result: StorageResult<(DesktopAppService, DashboardData)>,
+        result: StorageResult<(DesktopAppService, DashboardData, usize)>,
         cx: &mut Context<Self>,
     ) {
         self.init_task = None;
         match result {
-            Ok((service, data)) => {
+            Ok((service, data, table_page_size)) => {
                 let role = data.role;
                 let perms = data.permissions;
                 self.service = Some(service);
@@ -980,6 +1105,7 @@ impl DesktopRootView {
                 self.workspace_admin.update(cx, |view, cx| {
                     view.set_shell_context(role, perms, false, cx);
                 });
+                self.apply_table_page_size(table_page_size, cx);
                 if !self.pending_adjustments.is_empty() && self.worker_task.is_none() {
                     self.start_adjust_worker(cx);
                 }
@@ -1016,6 +1142,7 @@ impl DesktopRootView {
                 self.workspace_admin.update(cx, |view, cx| {
                     view.set_shell_context(role, perms, true, cx);
                 });
+                self.apply_table_page_size(state.table_page_size, cx);
                 let event_rx = state.event_rx;
                 self.sync_events_task = Some(cx.spawn(async move |this, cx| {
                     while let Ok(event) = event_rx.recv().await {
@@ -1043,33 +1170,49 @@ impl DesktopRootView {
     fn handle_sync_event(&mut self, event: SyncUiEvent, cx: &mut Context<Self>) {
         match event {
             SyncUiEvent::DashboardRefreshed(data) => {
-                if self.pending_adjustments.is_empty() && self.worker_task.is_none() {
+                if self.pending_adjustments.is_empty()
+                    && self.worker_task.is_none()
+                    && self.dashboard_batch_task.is_none()
+                    && self.pending_dashboard_batches.is_empty()
+                    && self.cycle_count_mutation_task.is_none()
+                    && self.pending_cycle_count_batches.is_empty()
+                    && self.catalog_mutation_task.is_none()
+                {
                     self.dashboard.update(cx, |view, cx| {
                         view.replace_data(*data, cx);
                     });
                     if self.active_section == AppSection::Catalog {
                         self.reload_catalog(cx);
                     } else if self.active_section == AppSection::ItemDetail
+                        && self.detail_mutation_task.is_none()
                         && let Some(item_id) = self.active_item_id
                     {
-                        self.reload_item_detail(item_id, None, cx);
+                        self.reload_item_detail(item_id, cx);
                     } else if self.active_section == AppSection::CycleCount {
                         let loc = self.cycle_count.read(cx).data().selected_location_id;
-                        self.reload_cycle_count(loc, cx);
-                    } else if self.active_section == AppSection::Incidents {
+                        self.reload_cycle_count_preserving_edits(loc, cx);
+                    } else if self.active_section == AppSection::Incidents
+                        && self.incidents_task.is_none()
+                    {
                         self.reload_incidents(cx);
-                    } else if self.active_section == AppSection::Restock {
+                    } else if self.active_section == AppSection::Restock
+                        && self.restock_task.is_none()
+                    {
                         self.reload_restock(cx);
-                    } else if self.active_section == AppSection::Receiving {
+                    } else if self.active_section == AppSection::Receiving
+                        && self.receiving_task.is_none()
+                    {
                         let sel = self.receiving.read(cx).data().selected_order_id;
-                        self.reload_receiving(sel, cx);
+                        self.reload_receiving(sel, false, cx);
                     } else if self.active_section == AppSection::Analytics {
                         let perms = self.dashboard.read(cx).data().permissions;
                         let online = self.sync_worker.is_some();
                         self.analytics.update(cx, |v, cx| {
                             v.set_shell_context(perms, online, cx);
                         });
-                    } else if self.active_section == AppSection::Admin {
+                    } else if self.active_section == AppSection::Admin
+                        && self.admin_task.is_none()
+                    {
                         self.reload_workspace_admin(cx);
                     }
                 }
@@ -1078,6 +1221,7 @@ impl DesktopRootView {
                 message,
                 native_login_enabled,
             } => {
+                self.pending_detail_refresh = None;
                 self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.set_native_login_enabled(native_login_enabled, cx);
@@ -1088,12 +1232,14 @@ impl DesktopRootView {
                 (self.url_opener)(&authorize_url, cx);
             }
             SyncUiEvent::AuthWaitingBrowser => {
+                self.pending_detail_refresh = None;
                 self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.set_auth_waiting_browser(true, cx);
                 });
             }
             SyncUiEvent::WorkspaceSelectionRequired { workspaces } => {
+                self.pending_detail_refresh = None;
                 self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.show_workspace_selector(workspaces, cx);
@@ -1105,6 +1251,7 @@ impl DesktopRootView {
                 });
             }
             SyncUiEvent::AuthError(msg) => {
+                self.pending_detail_refresh = None;
                 self.active_section = AppSection::Dashboard;
                 self.dashboard.update(cx, |view, cx| {
                     view.set_auth_error(Some(msg.into()), cx);
@@ -1365,12 +1512,12 @@ impl DesktopRootView {
         let Some(service) = self.service.clone() else {
             return;
         };
-        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+        self.catalog_reload_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { service.load_catalog_data() })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.catalog_task = None;
+                root.catalog_reload_task = None;
                 match outcome {
                     Ok(data) => {
                         root.catalog.update(cx, |view, cx| {
@@ -1389,22 +1536,25 @@ impl DesktopRootView {
         }));
     }
 
-    fn reload_item_detail(
-        &mut self,
-        item_id: Uuid,
-        intake_target: Option<CycleCountBatchIntakeTarget>,
-        cx: &mut Context<Self>,
-    ) {
+    fn reload_item_detail(&mut self, item_id: Uuid, cx: &mut Context<Self>) {
+        if self.worker_task.is_some()
+            || self.dashboard_batch_task.is_some()
+            || !self.pending_adjustments.is_empty()
+            || !self.pending_dashboard_batches.is_empty()
+        {
+            self.pending_detail_refresh = Some(item_id);
+            return;
+        }
         let Some(service) = self.service.clone() else {
             return;
         };
         let date = local_civil_date();
-        self.detail_task = Some(cx.spawn(async move |this, cx| {
+        self.detail_reload_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { service.load_item_detail_data(item_id, date) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.detail_task = None;
+                root.detail_reload_task = None;
                 match outcome {
                     Ok(detail) => {
                         let uncached_media_id = if detail.photo_local_path.is_none() {
@@ -1414,13 +1564,6 @@ impl DesktopRootView {
                         };
                         root.item_detail.update(cx, |view, cx| {
                             view.replace_data(detail, cx);
-                            if let Some(target) = intake_target {
-                                view.prepare_batch_intake(
-                                    target.location_id,
-                                    target.suggested_qty,
-                                    cx,
-                                );
-                            }
                         });
                         if let Some(media_id) = uncached_media_id
                             && let Some(worker) = &root.sync_worker
@@ -1517,19 +1660,40 @@ impl DesktopRootView {
     }
 
     fn reload_cycle_count(&mut self, location_id: Option<Uuid>, cx: &mut Context<Self>) {
+        self.reload_cycle_count_inner(location_id, false, cx);
+    }
+
+    fn reload_cycle_count_preserving_edits(
+        &mut self,
+        location_id: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_cycle_count_inner(location_id, true, cx);
+    }
+
+    fn reload_cycle_count_inner(
+        &mut self,
+        location_id: Option<Uuid>,
+        preserve_edits: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(service) = self.service.clone() else {
             return;
         };
-        self.cycle_count_task = Some(cx.spawn(async move |this, cx| {
+        self.cycle_count_reload_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { service.load_cycle_count_data(location_id) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.cycle_count_task = None;
+                root.cycle_count_reload_task = None;
                 match outcome {
                     Ok(data) => {
                         root.cycle_count.update(cx, |view, cx| {
-                            view.replace_data(data, cx);
+                            if preserve_edits {
+                                view.merge_remote_refresh(data, cx);
+                            } else {
+                                view.replace_data(data, cx);
+                            }
                         });
                     }
                     Err(err) => {
@@ -1545,16 +1709,25 @@ impl DesktopRootView {
     }
 
     fn submit_cycle_count(&mut self, req: SubmitCycleCountRequest, cx: &mut Context<Self>) {
+        if self.cycle_count_mutation_task.is_some() || !self.pending_cycle_count_batches.is_empty() {
+            self.cycle_count.update(cx, |view, cx| {
+                view.set_feedback(
+                    Some("Hay una operación de conteo en curso. Espera un momento.".into()),
+                    cx,
+                );
+            });
+            return;
+        }
         let Some(service) = self.service.clone() else {
             return;
         };
         let date = local_civil_date();
-        self.cycle_count_task = Some(cx.spawn(async move |this, cx| {
+        self.cycle_count_mutation_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { service.submit_cycle_count(req, date) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.cycle_count_task = None;
+                root.cycle_count_mutation_task = None;
                 match outcome {
                     Ok((cc, dashboard)) => {
                         root.cycle_count.update(cx, |view, cx| {
@@ -1677,6 +1850,48 @@ impl DesktopRootView {
         self.run_restock_op(|service| service.load_restock_data(), None, cx);
     }
 
+    fn apply_table_page_size(&mut self, size: usize, cx: &mut Context<Self>) {
+        self.table_page_size = size;
+        self.dashboard.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.catalog.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.item_detail
+            .update(cx, |v, cx| v.set_page_size(size, cx));
+        self.cycle_count
+            .update(cx, |v, cx| v.set_page_size(size, cx));
+        self.incidents.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.restock.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.receiving.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.analytics.update(cx, |v, cx| v.set_page_size(size, cx));
+        self.workspace_admin
+            .update(cx, |v, cx| v.set_page_size(size, cx));
+    }
+
+    fn persist_table_page_size(&mut self, size: usize, cx: &mut Context<Self>) {
+        self.apply_table_page_size(size, cx);
+        if self.page_size_task.is_some() {
+            self.pending_table_page_size = Some(size);
+            return;
+        }
+        let Some(service) = self.service.clone() else {
+            return;
+        };
+        self.page_size_task = Some(cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move { service.save_table_page_size(size) })
+                .await;
+            let _ = this.update(cx, |root, cx| {
+                root.page_size_task = None;
+                if let Some(next_size) = root.pending_table_page_size.take() {
+                    root.persist_table_page_size(next_size, cx);
+                } else if let Ok(saved) = outcome
+                    && saved != root.table_page_size
+                {
+                    root.apply_table_page_size(saved, cx);
+                }
+            });
+        }));
+    }
+
     fn save_restock_order(&mut self, req: SaveRestockOrderRequest, cx: &mut Context<Self>) {
         self.run_restock_op(
             move |service| service.save_restock_order(req),
@@ -1689,6 +1904,14 @@ impl DesktopRootView {
         self.run_restock_op(
             move |service| service.send_restock_order(req),
             Some("Orden marcada como enviada y lista para recepción."),
+            cx,
+        );
+    }
+
+    fn cancel_restock_order(&mut self, req: CancelRestockOrderRequest, cx: &mut Context<Self>) {
+        self.run_restock_op(
+            move |service| service.cancel_restock_order(req),
+            Some("Orden de reposición cancelada."),
             cx,
         );
     }
@@ -1712,6 +1935,9 @@ impl DesktopRootView {
                     Ok(data) => {
                         root.restock.update(cx, |view, cx| {
                             view.replace_data(data, cx);
+                            if success_msg.is_some() {
+                                view.confirm_composer_saved(cx);
+                            }
                             if let Some(msg) = success_msg {
                                 view.set_feedback(Some(msg.into()), cx);
                             }
@@ -1734,7 +1960,12 @@ impl DesktopRootView {
         }));
     }
 
-    fn reload_receiving(&mut self, selected_order_id: Option<Uuid>, cx: &mut Context<Self>) {
+    fn reload_receiving(
+        &mut self,
+        selected_order_id: Option<Uuid>,
+        open_detail: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(service) = self.service.clone() else {
             return;
         };
@@ -1748,6 +1979,9 @@ impl DesktopRootView {
                     Ok(data) => {
                         root.receiving.update(cx, |view, cx| {
                             view.replace_data(data, cx);
+                            if open_detail && let Some(order_id) = selected_order_id {
+                                view.open_order_detail(order_id, cx);
+                            }
                         });
                     }
                     Err(err) => {
@@ -1826,18 +2060,26 @@ impl DesktopRootView {
             return;
         };
         let label = profile.label_es();
-        self.analytics_task = Some(cx.spawn(async move |this, cx| {
+        let date = local_civil_date();
+        self.catalog_reload_task = None;
+        self.catalog_mutation_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
-                .background_spawn(async move { service.apply_starter_template(profile) })
+                .background_spawn(async move { service.apply_starter_template(profile, date) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.analytics_task = None;
+                root.catalog_mutation_task = None;
                 match outcome {
-                    Ok(cat_data) => {
-                        root.catalog.update(cx, |v, cx| v.replace_data(cat_data, cx));
-                        root.analytics.update(cx, |v, cx| {
+                    Ok((cat_data, dash_data)) => {
+                        root.dashboard.update(cx, |v, cx| v.replace_data(dash_data, cx));
+                        root.catalog.update(cx, |v, cx| {
+                            v.replace_data(cat_data, cx);
                             v.set_feedback(
-                                Some(format!("Plantilla «{label}» aplicada localmente.").into()),
+                                Some(
+                                    format!(
+                                        "Plantilla «{label}» encolada; se aplicará al sincronizar con el servidor."
+                                    )
+                                    .into(),
+                                ),
                                 cx,
                             );
                         });
@@ -1847,7 +2089,7 @@ impl DesktopRootView {
                     }
                     Err(err) => {
                         let msg = format_storage_error(&err);
-                        root.analytics.update(cx, |v, cx| {
+                        root.catalog.update(cx, |v, cx| {
                             v.set_feedback(Some(msg.into()), cx);
                         });
                     }
@@ -1930,6 +2172,14 @@ impl DesktopRootView {
         );
     }
 
+    fn save_catalog_category(&mut self, req: CatalogSaveCategoryRequest, cx: &mut Context<Self>) {
+        self.run_catalog_mutation(
+            move |service, date| service.save_catalog_category(req, date),
+            "Categoría guardada localmente.",
+            cx,
+        );
+    }
+
     fn save_catalog_location(&mut self, req: CatalogSaveLocationRequest, cx: &mut Context<Self>) {
         self.run_catalog_mutation(
             move |service, date| service.save_catalog_location(req, date),
@@ -1960,12 +2210,14 @@ impl DesktopRootView {
             return;
         };
         let date = local_civil_date();
-        self.catalog_task = Some(cx.spawn(async move |this, cx| {
+        // Drop any in-flight catalog reload so stale data cannot overwrite this mutation's result.
+        self.catalog_reload_task = None;
+        self.catalog_mutation_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { work(&service, date) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.catalog_task = None;
+                root.catalog_mutation_task = None;
                 match outcome {
                     Ok((_id, catalog, dashboard)) => {
                         root.catalog.update(cx, |view, cx| {
@@ -2001,6 +2253,192 @@ impl DesktopRootView {
             "Traslado registrado localmente.",
             cx,
         );
+    }
+
+    fn apply_batch_intake_from_dashboard(
+        &mut self,
+        req: BatchIntakeRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_dashboard_batches.push_back(req);
+        if self.dashboard_batch_task.is_none() && self.service.is_some() {
+            self.start_dashboard_batch_worker(cx);
+        }
+    }
+
+    fn start_dashboard_batch_worker(&mut self, cx: &mut Context<Self>) {
+        self.dashboard_batch_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let next_job = this
+                    .update(cx, |root, _cx| {
+                        let service = root.service.clone()?;
+                        let req = root.pending_dashboard_batches.pop_front()?;
+                        Some((service, req))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((service, req)) = next_job else {
+                    let _ = this.update(cx, |root, cx| {
+                        root.dashboard_batch_task = None;
+                        root.flush_pending_detail_refresh(cx);
+                        cx.notify();
+                    });
+                    break;
+                };
+
+                let date = local_civil_date();
+                let outcome = cx
+                    .background_spawn(async move {
+                        service.apply_batch_intake_for_dashboard(req, date)
+                    })
+                    .await;
+
+                let updated = this.update(cx, |root, cx| {
+                    let queue_drained = root.pending_dashboard_batches.is_empty();
+                    match outcome {
+                        Ok(dashboard) => {
+                            root.dashboard.update(cx, |view, cx| {
+                                view.confirm_batch_intake_submission(cx);
+                                if queue_drained {
+                                    view.replace_data(dashboard, cx);
+                                    view.set_feedback(
+                                        Some("Ingreso de lote registrado localmente.".into()),
+                                        cx,
+                                    );
+                                }
+                            });
+                            if queue_drained && let Some(worker) = &root.sync_worker {
+                                worker.trigger_sync();
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format_storage_error(&err);
+                            root.dashboard.update(cx, |view, cx| {
+                                view.restore_failed_batch_intake(msg.clone().into(), cx);
+                            });
+                            if !matches!(
+                                root.active_section,
+                                AppSection::Dashboard | AppSection::Review
+                            ) {
+                                root.push_toast(ToastTone::Error, msg, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn apply_batch_intake_from_cycle_count(
+        &mut self,
+        req: BatchIntakeRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_cycle_count_batches.push_back(req);
+        if self.cycle_count_mutation_task.is_none() && self.service.is_some() {
+            self.start_cycle_count_batch_worker(cx);
+        }
+    }
+
+    fn start_cycle_count_batch_worker(&mut self, cx: &mut Context<Self>) {
+        self.cycle_count_mutation_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let next_job = this
+                    .update(cx, |root, cx| {
+                        let service = root.service.clone()?;
+                        let req = root.pending_cycle_count_batches.pop_front()?;
+                        let selected_loc = root.cycle_count.read(cx).data().selected_location_id;
+                        Some((service, req, selected_loc))
+                    })
+                    .ok()
+                    .flatten();
+
+                let Some((service, req, selected_loc)) = next_job else {
+                    let _ = this.update(cx, |root, cx| {
+                        root.cycle_count_mutation_task = None;
+                        cx.notify();
+                    });
+                    break;
+                };
+
+                let date = local_civil_date();
+                let intake_item_id = req.item_id;
+                let intake_location_id = req.location_id;
+                let outcome = cx
+                    .background_spawn(async move {
+                        service.apply_batch_intake_for_cycle_count(req, selected_loc, date)
+                    })
+                    .await;
+
+                let updated = this.update(cx, |root, cx| {
+                    let queue_drained = root.pending_cycle_count_batches.is_empty();
+                    match outcome {
+                        Ok((cc, dashboard)) => {
+                            root.cycle_count.update(cx, |view, cx| {
+                                view.confirm_batch_intake_submission(cx);
+                                view.merge_after_batch_intake(
+                                    cc,
+                                    intake_item_id,
+                                    intake_location_id,
+                                    cx,
+                                );
+                                if queue_drained {
+                                    view.set_feedback(
+                                        Some("Ingreso de lote registrado localmente.".into()),
+                                        cx,
+                                    );
+                                }
+                            });
+                            if queue_drained {
+                                root.dashboard.update(cx, |view, cx| {
+                                    view.replace_data(dashboard, cx);
+                                });
+                                if let Some(worker) = &root.sync_worker {
+                                    worker.trigger_sync();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let msg = format_storage_error(&err);
+                            root.cycle_count.update(cx, |view, cx| {
+                                view.restore_failed_batch_intake(msg.clone().into(), cx);
+                            });
+                            if root.active_section != AppSection::CycleCount {
+                                root.push_toast(ToastTone::Error, msg, cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn flush_pending_detail_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.worker_task.is_some()
+            || !self.pending_adjustments.is_empty()
+            || self.dashboard_batch_task.is_some()
+            || !self.pending_dashboard_batches.is_empty()
+            || self.detail_mutation_task.is_some()
+        {
+            return;
+        }
+        let Some(item_id) = self.pending_detail_refresh.take() else {
+            return;
+        };
+        if self.active_section == AppSection::ItemDetail && self.active_item_id == Some(item_id) {
+            self.reload_item_detail(item_id, cx);
+        }
     }
 
     fn apply_batch_intake(&mut self, req: BatchIntakeRequest, cx: &mut Context<Self>) {
@@ -2041,12 +2479,12 @@ impl DesktopRootView {
             return;
         };
         let date = local_civil_date();
-        self.detail_task = Some(cx.spawn(async move |this, cx| {
+        self.detail_mutation_task = Some(cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move { work(&service, date) })
                 .await;
             let _ = this.update(cx, |root, cx| {
-                root.detail_task = None;
+                root.detail_mutation_task = None;
                 match outcome {
                     Ok((detail, dashboard)) => {
                         root.item_detail.update(cx, |view, cx| {
@@ -2096,8 +2534,15 @@ impl DesktopRootView {
                     .flatten();
 
                 let Some((service, req)) = next_job else {
-                    let _ = this.update(cx, |root, _cx| {
+                    let _ = this.update(cx, |root, cx| {
                         root.worker_task = None;
+                        if root.pending_detail_refresh.is_none()
+                            && root.active_section == AppSection::ItemDetail
+                        {
+                            root.pending_detail_refresh = root.active_item_id;
+                        }
+                        root.flush_pending_detail_refresh(cx);
+                        cx.notify();
                     });
                     break;
                 };
@@ -2199,12 +2644,19 @@ impl Render for DesktopRootView {
         };
 
         let active_modal = match self.active_section {
+            AppSection::Dashboard | AppSection::Review => {
+                self.dashboard.read(cx).render_active_modal(cx)
+            }
             AppSection::Catalog => self.catalog.update(cx, |v, cx| v.render_active_modal(cx)),
             AppSection::ItemDetail => self
                 .item_detail
                 .update(cx, |v, cx| v.render_active_modal(cx)),
+            AppSection::CycleCount => self.cycle_count.read(cx).render_active_modal(cx),
             AppSection::Incidents => self.incidents.update(cx, |v, cx| v.render_active_modal(cx)),
             AppSection::Restock => self.restock.update(cx, |v, cx| v.render_active_modal(cx)),
+            AppSection::Admin => self
+                .workspace_admin
+                .update(cx, |v, cx| v.render_active_modal(cx)),
             _ => None,
         };
         let weak_toast = cx.weak_entity();
@@ -2285,4 +2737,168 @@ fn handle_hid_key_event(
     // Drain the single-event queue immediately so desktop session memory stays bounded.
     let _ = bridge.drain_scan_events();
     Some(scan.code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use magatzem_core::ItemKind;
+    use magatzem_ui::CycleCountLineVm;
+
+    #[gpui::test]
+    async fn sync_refresh_preserves_in_progress_cycle_count_and_post_batch_intake(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = std::env::temp_dir().join(format!("magatzem-shell-cc-{}.db", Uuid::now_v7()));
+        let service = DesktopAppService::open(&temp, local_civil_date()).unwrap();
+        let ws_dash = service.load_dashboard(local_civil_date()).unwrap();
+        let cc_data = service.load_cycle_count_data(None).unwrap();
+        let target_loc = cc_data.selected_location_id.unwrap();
+        let exp_idx = cc_data
+            .rows
+            .iter()
+            .position(|r| r.item_kind == ItemKind::ExpirableConsumable)
+            .expect("seeded expirable row in cycle count");
+        let exp_item_id = cc_data.rows[exp_idx].item_id;
+        let exp_sys_qty = cc_data.rows[exp_idx].system_qty;
+
+        let window = cx
+            .update(|cx| {
+                let svc = service.clone();
+                cx.open_window(Default::default(), |window, cx| {
+                    cx.new(|cx| DesktopRootView::with_service(svc, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut cx).unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if root.read_with(&cx, |r, _| r.service.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Open Cycle Count and edit a row + register an in-place batch intake.
+        root.update_in(&mut cx, |r, window, cx| {
+            r.open_section(AppSection::CycleCount, window, cx);
+        });
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if root.read_with(&cx, |r, app| !r.cycle_count().read(app).data().rows.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let cc_entity = root.read_with(&cx, |r, _| r.cycle_count().clone());
+        let other_idx = cc_entity.read_with(&cx, |v, _| {
+            v.data()
+                .rows
+                .iter()
+                .position(|r| r.item_kind == ItemKind::Consumable)
+                .unwrap()
+        });
+        let other_item_id = cc_entity.read_with(&cx, |v, _| v.data().rows[other_idx].item_id);
+
+        cc_entity.update_in(&mut cx, |v, _window, cx| {
+            v.set_row_counted_text(other_idx, "42".to_string(), cx);
+            v.set_row_counted_text(exp_idx, (exp_sys_qty + 3).to_string(), cx);
+        });
+        cx.run_until_parked();
+
+        // Trigger in-place batch intake on the expirable row.
+        root.update_in(&mut cx, |r, _window, cx| {
+            r.apply_batch_intake_from_cycle_count(
+                BatchIntakeRequest {
+                    item_id: exp_item_id,
+                    location_id: target_loc,
+                    qty: 3,
+                    batch_code: "LOT-SYNC-1".to_string(),
+                    expires_at: "2028-06-30".to_string(),
+                    reason: None,
+                },
+                cx,
+            );
+        });
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if root.read_with(&cx, |r, _| r.cycle_count_mutation_task.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        // Now simulate a remote SyncUiEvent::DashboardRefreshed arriving while counting!
+        root.update_in(&mut cx, |r, _window, cx| {
+            r.handle_sync_event(SyncUiEvent::DashboardRefreshed(Box::new(ws_dash.clone())), cx);
+        });
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if root.read_with(&cx, |r, _| r.cycle_count_reload_task.is_none()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        cc_entity.read_with(&cx, |v, _| {
+            let other_row: &CycleCountLineVm = v
+                .data()
+                .rows
+                .iter()
+                .find(|r| r.item_id == other_item_id)
+                .unwrap();
+            let exp_row: &CycleCountLineVm = v
+                .data()
+                .rows
+                .iter()
+                .find(|r| r.item_id == exp_item_id)
+                .unwrap();
+            assert_eq!(
+                other_row.counted_text, "42",
+                "DashboardRefreshed must preserve in-progress counted_text"
+            );
+            assert_eq!(exp_row.system_qty, exp_sys_qty + 3);
+            assert_eq!(exp_row.counted_text, (exp_sys_qty + 3).to_string());
+        });
+
+        let _ = std::fs::remove_file(&temp);
+    }
+
+    #[gpui::test]
+    async fn leaving_item_detail_clears_pending_detail_refresh(cx: &mut gpui::TestAppContext) {
+        let temp = std::env::temp_dir().join(format!("magatzem-shell-pdr-{}.db", Uuid::now_v7()));
+        let service = DesktopAppService::open(&temp, local_civil_date()).unwrap();
+        let dash = service.load_dashboard(local_civil_date()).unwrap();
+        let item_id = dash.rows[0].item_id;
+
+        let window = cx
+            .update(|cx| {
+                let svc = service.clone();
+                cx.open_window(Default::default(), |window, cx| {
+                    cx.new(|cx| DesktopRootView::with_service(svc, window, cx))
+                })
+            })
+            .await
+            .unwrap();
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), cx);
+        let root = window.root(&mut cx).unwrap();
+        for _ in 0..100 {
+            cx.run_until_parked();
+            if root.read_with(&cx, |r, _| r.service.is_some()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        root.update_in(&mut cx, |r, window, cx| {
+            r.pending_detail_refresh = Some(item_id);
+            r.active_section = AppSection::ItemDetail;
+            r.open_section(AppSection::Dashboard, window, cx);
+            assert_eq!(r.pending_detail_refresh, None);
+        });
+
+        let _ = std::fs::remove_file(&temp);
+    }
 }

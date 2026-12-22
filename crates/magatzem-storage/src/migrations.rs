@@ -35,6 +35,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0005_categories_locations_incidents",
         sql: include_str!("migrations/0005_categories_locations_incidents.sql"),
     },
+    Migration {
+        version: 6,
+        name: "0006_local_meta_table_page_size",
+        sql: include_str!("migrations/0006_local_meta_table_page_size.sql"),
+    },
 ];
 
 /// Applies pending SQLite migrations idempotently inside a single `BEGIN IMMEDIATE` transaction
@@ -115,7 +120,7 @@ mod tests {
             .conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(version_count, 5);
+        assert_eq!(version_count, MIGRATIONS.len() as i64);
 
         let expected_tables = [
             "schema_migrations",
@@ -488,7 +493,7 @@ mod tests {
 
         // Reopen with Storage::open to trigger migration 0005 under WAL + foreign_keys = ON.
         let storage = Storage::open(&temp.0).unwrap();
-        assert_eq!(storage.schema_version().unwrap(), 5);
+        assert_eq!(storage.schema_version().unwrap(), MIGRATIONS.len() as i64);
 
         let preserved_loc: String = storage
             .conn

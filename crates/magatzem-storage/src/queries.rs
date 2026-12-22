@@ -419,6 +419,36 @@ impl Storage {
         load_folded_suppliers(&tx, workspace_id)
     }
 
+    /// Returns a single folded supplier's name (`suppliers_view` + active `entity_upsert` intents).
+    pub fn query_supplier_name(
+        &self,
+        workspace_id: Uuid,
+        supplier_id: Uuid,
+    ) -> StorageResult<Option<String>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        let mut name: Option<String> = tx
+            .query_row(
+                "SELECT name FROM suppliers_view WHERE workspace_id = ?1 AND id = ?2",
+                params![workspace_id.to_string(), supplier_id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        for (_op_id, intent) in load_active_entity_intents(&tx)? {
+            if let EntityUpsertIntent::Supplier {
+                id,
+                workspace_id: ws,
+                name: intent_name,
+                ..
+            } = intent
+                && ws == workspace_id
+                && id == supplier_id
+            {
+                name = Some(intent_name);
+            }
+        }
+        Ok(name)
+    }
+
     /// Returns the workspace role and RBAC permissions from `workspace_context_view`.
     pub fn query_workspace_role_permissions(
         &self,
@@ -427,6 +457,22 @@ impl Storage {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
         let (_name, role, perms) = load_workspace_context_meta(&tx, workspace_id)?;
         Ok((role, perms))
+    }
+
+    /// Returns the workspace default ISO-4217 currency code from `workspace_context_view`.
+    pub fn query_workspace_default_currency(
+        &self,
+        workspace_id: Uuid,
+    ) -> StorageResult<Option<String>> {
+        let cur: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT default_currency FROM workspace_context_view WHERE workspace_id = ?1",
+                params![workspace_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(cur.map(|s| s.trim().to_ascii_uppercase()).filter(|s| !s.is_empty()))
     }
 
     /// Lists all folded catalog items (`items_view` + active `entity_upsert` intents) sorted by name.
@@ -1358,7 +1404,7 @@ fn load_workspace_context_meta(
     Ok((name, role, perms))
 }
 
-fn load_folded_locations(
+pub(crate) fn load_folded_locations(
     conn: &Connection,
     workspace_id: Uuid,
 ) -> StorageResult<Vec<LocationProjection>> {
@@ -1632,44 +1678,59 @@ pub(crate) fn load_folded_items_map(
     }
 
     for (_op_id, intent) in load_active_entity_intents(conn)? {
-        if let EntityUpsertIntent::Item { item } = intent
-            && item.workspace_id == workspace_id
-        {
-            let rec = *item;
-            map.insert(
-                rec.id,
-                ItemProjection {
-                    id: rec.id,
-                    workspace_id: rec.workspace_id,
-                    sku: rec.sku,
-                    barcode: rec.barcode,
-                    qr_token: rec.qr_token,
-                    name: rec.name,
-                    photo_media_id: rec.photo_media_id,
-                    template_item_code: rec.template_item_code,
-                    item_kind: rec.item_kind,
-                    category: rec.category,
-                    custom_attributes_json: rec.custom_attributes_json,
-                    base_unit: rec.base_unit,
-                    pack_size_note: rec.pack_size_note,
-                    thresholds: StockThresholds::new(rec.min_stock, rec.par_level)?,
-                    safety_stock_days: rec.safety_stock_days,
-                    ordering_cost: rec.ordering_cost,
-                    holding_cost_annual: rec.holding_cost_annual,
-                    preferred_supplier_id: rec.preferred_supplier_id,
-                    default_location_id: rec.default_location_id,
-                    asset_status: rec.asset_status,
-                    maintenance_notes: rec.maintenance_notes,
-                    next_maintenance_date: rec.next_maintenance_date,
-                    last_unit_cost: rec.last_unit_cost,
-                    last_sale_price: rec.last_sale_price,
-                    currency: rec.currency,
-                    notes: rec.notes,
-                    status: rec.status,
-                    version: rec.version,
-                    updated_at: rec.updated_at,
-                },
-            );
+        match intent {
+            EntityUpsertIntent::Item { item } if item.workspace_id == workspace_id => {
+                let rec = *item;
+                map.insert(
+                    rec.id,
+                    ItemProjection {
+                        id: rec.id,
+                        workspace_id: rec.workspace_id,
+                        sku: rec.sku,
+                        barcode: rec.barcode,
+                        qr_token: rec.qr_token,
+                        name: rec.name,
+                        photo_media_id: rec.photo_media_id,
+                        template_item_code: rec.template_item_code,
+                        item_kind: rec.item_kind,
+                        category: rec.category,
+                        custom_attributes_json: rec.custom_attributes_json,
+                        base_unit: rec.base_unit,
+                        pack_size_note: rec.pack_size_note,
+                        thresholds: StockThresholds::new(rec.min_stock, rec.par_level)?,
+                        safety_stock_days: rec.safety_stock_days,
+                        ordering_cost: rec.ordering_cost,
+                        holding_cost_annual: rec.holding_cost_annual,
+                        preferred_supplier_id: rec.preferred_supplier_id,
+                        default_location_id: rec.default_location_id,
+                        asset_status: rec.asset_status,
+                        maintenance_notes: rec.maintenance_notes,
+                        next_maintenance_date: rec.next_maintenance_date,
+                        last_unit_cost: rec.last_unit_cost,
+                        last_sale_price: rec.last_sale_price,
+                        currency: rec.currency,
+                        notes: rec.notes,
+                        status: rec.status,
+                        version: rec.version,
+                        updated_at: rec.updated_at,
+                    },
+                );
+            }
+            EntityUpsertIntent::Category {
+                workspace_id: ws,
+                name,
+                renamed_from: Some(old),
+                ..
+            } if ws == workspace_id => {
+                let old_norm = old.trim().to_lowercase();
+                for item in map.values_mut() {
+                    if item.category.trim().to_lowercase() == old_norm {
+                        item.category = name.clone();
+                        item.version = item.version.saturating_add(1);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1761,7 +1822,8 @@ fn load_folded_workspace_item_uoms(
     for (_op_id, intent) in load_active_entity_intents(conn)? {
         match intent {
             EntityUpsertIntent::Item { item }
-                if item.workspace_id == workspace_id && !item.uoms.is_empty() =>
+                if item.workspace_id == workspace_id
+                    && (item.uoms_replaced || !item.uoms.is_empty()) =>
             {
                 let map = per_item.entry(item.id).or_default();
                 map.clear();
@@ -2254,49 +2316,103 @@ fn load_folded_incidents(
     Ok(out)
 }
 
-impl Storage {
-    /// Lists projected workspace categories from `categories_view` ordered by normalized name.
-    pub fn list_categories(
-        &self,
-        workspace_id: Uuid,
-        include_inactive: bool,
-    ) -> StorageResult<Vec<CategoryProjection>> {
-        let sql = if include_inactive {
-            "SELECT id, name, status, version, created_at, updated_at
-             FROM categories_view
-             WHERE workspace_id = ?1
-             ORDER BY lower(trim(name)) ASC, id ASC"
-        } else {
-            "SELECT id, name, status, version, created_at, updated_at
-             FROM categories_view
-             WHERE workspace_id = ?1 AND status = 'active'
-             ORDER BY lower(trim(name)) ASC, id ASC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map(params![workspace_id.to_string()], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-            ))
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            let row = r?;
-            out.push(CategoryProjection {
-                id: parse_uuid("categories_view.id", &row.0)?,
+pub(crate) fn load_folded_categories(
+    conn: &Connection,
+    workspace_id: Uuid,
+    include_inactive: bool,
+) -> StorageResult<Vec<CategoryProjection>> {
+    let mut map: HashMap<Uuid, CategoryProjection> = HashMap::new();
+    let mut stmt = conn.prepare(
+        "SELECT id, name, status, version, created_at, updated_at
+         FROM categories_view
+         WHERE workspace_id = ?1",
+    )?;
+    let rows = stmt.query_map(params![workspace_id.to_string()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    })?;
+    for r in rows {
+        let row = r?;
+        let id = parse_uuid("categories_view.id", &row.0)?;
+        map.insert(
+            id,
+            CategoryProjection {
+                id,
                 workspace_id,
                 name: row.1,
                 status: enum_from_sql("categories_view.status", &row.2)?,
                 version: row.3,
                 created_at: row.4,
                 updated_at: row.5,
-            });
+            },
+        );
+    }
+
+    for (_op_id, intent) in load_active_entity_intents(conn)? {
+        if let EntityUpsertIntent::Category {
+            id,
+            workspace_id: ws,
+            name,
+            status,
+            version,
+            created_at,
+            updated_at,
+            ..
+        } = intent
+            && ws == workspace_id
+        {
+            map.insert(
+                id,
+                CategoryProjection {
+                    id,
+                    workspace_id: ws,
+                    name,
+                    status,
+                    version,
+                    created_at,
+                    updated_at,
+                },
+            );
         }
-        Ok(out)
+    }
+
+    let mut out: Vec<CategoryProjection> = map
+        .into_values()
+        .filter(|c| include_inactive || c.status == EntityStatus::Active)
+        .collect();
+    out.sort_by(|a, b| {
+        a.name
+            .trim()
+            .to_lowercase()
+            .cmp(&b.name.trim().to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(out)
+}
+
+impl Storage {
+    /// Lists folded workspace categories (`categories_view` + active `entity_upsert` intents).
+    pub fn list_categories(
+        &self,
+        workspace_id: Uuid,
+        include_inactive: bool,
+    ) -> StorageResult<Vec<CategoryProjection>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+        load_folded_categories(&tx, workspace_id, include_inactive)
+    }
+
+    /// Lists active folded workspace categories for catalog selectors and management.
+    pub fn query_catalog_categories(
+        &self,
+        workspace_id: Uuid,
+    ) -> StorageResult<Vec<CategoryProjection>> {
+        self.list_categories(workspace_id, false)
     }
 }
 

@@ -26,6 +26,61 @@ pub fn render_modal(
     footer: AnyElement,
     on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    render_modal_inner(
+        p,
+        id,
+        debug_selector,
+        title,
+        subtitle,
+        max_width_px,
+        None,
+        body,
+        footer,
+        on_close,
+    )
+}
+
+/// Renders a centered modal with a stable fixed height so multi-step wizards never jump/resize.
+#[allow(clippy::too_many_arguments)]
+pub fn render_fixed_height_modal(
+    p: WarehousePalette,
+    id: impl Into<ElementId>,
+    debug_selector: Option<String>,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    max_width_px: f32,
+    fixed_height_px: f32,
+    body: AnyElement,
+    footer: AnyElement,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    render_modal_inner(
+        p,
+        id,
+        debug_selector,
+        title,
+        subtitle,
+        max_width_px,
+        Some(fixed_height_px),
+        body,
+        footer,
+        on_close,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_modal_inner(
+    p: WarehousePalette,
+    id: impl Into<ElementId>,
+    debug_selector: Option<String>,
+    title: impl Into<SharedString>,
+    subtitle: Option<SharedString>,
+    max_width_px: f32,
+    fixed_height_px: Option<f32>,
+    body: AnyElement,
+    footer: AnyElement,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     let base_id: ElementId = id.into();
     let backdrop_id = ElementId::Name(format!("{base_id}-backdrop").into());
     let dialog_id = ElementId::Name(format!("{base_id}-dialog").into());
@@ -40,6 +95,7 @@ pub fn render_modal(
         .id(dialog_id)
         .w_full()
         .max_w(px(max_width_px))
+        .when_some(fixed_height_px, |el, h| el.h(px(h)))
         .max_h_full()
         .rounded_md()
         .border_1()

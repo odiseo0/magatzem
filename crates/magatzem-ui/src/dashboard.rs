@@ -4,9 +4,9 @@ use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
-    Styled, Window, div, px,
+    AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
 use magatzem_core::{
     CountingUnit, ItemKind, StockStatus, StockThresholds, WorkspacePermissions, WorkspaceRole,
@@ -15,15 +15,18 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, TextInput,
+    BannerTone, BatchIntakeModal, BatchIntakeModalOpenArgs, ButtonSize, ButtonVariant,
+    PageSizeChangeHandler, PaginationState, StatusTone, TableAlign, TableColumn, TextInput,
     TextInputStyle, ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message,
     render_banner, render_button, render_empty_state_with_action, render_feedback_banner,
     render_filter_chip, render_kpi_tile, render_page_header, render_section_panel,
     render_status_badge, render_stepper_button, render_table_columns_header,
-    render_table_scroll_wrap, render_table_shell, render_tech_tag, table_min_width_px,
+    render_table_pagination, render_table_scroll_wrap, render_table_shell, render_tech_tag,
+    table_min_width_px,
 };
 use crate::fonts::{FONT_DISPLAY, FONT_UI};
 use crate::icons::{IconName, icon};
+use crate::item_detail::{BatchIntakeHandler, BatchIntakeRequest};
 use crate::review_panel::{
     ConflictDiscardRequest, FailedMediaViewModel, PendingReviewViewModel, render_review_panel,
 };
@@ -265,6 +268,9 @@ pub struct DailyDashboardView {
     data: DashboardData,
     filters: DashboardFilterState,
     filters_expanded: bool,
+    table_pagination: PaginationState,
+    review_pagination: PaginationState,
+    page_size: usize,
     focus_target: FocusTarget,
     auth_prompt_visible: bool,
     auth_waiting_browser: bool,
@@ -277,7 +283,12 @@ pub struct DailyDashboardView {
     loading: bool,
     fatal_error: Option<SharedString>,
     feedback_banner: Option<SharedString>,
+    batch_intake_modal: Entity<BatchIntakeModal>,
+    _modal_subscription: Subscription,
+    host_renders_modals: bool,
     on_adjust: Option<QuickAdjustHandler>,
+    on_batch_intake: Option<BatchIntakeHandler>,
+    on_page_size_change: Option<PageSizeChangeHandler>,
     on_toast: Option<ToastSink>,
     on_hid_key: Option<HidKeyHandler>,
     on_retry_conflict: Option<ConflictRetryHandler>,
@@ -323,6 +334,7 @@ impl DailyDashboardView {
                     let _ = weak.update(cx, |this, cx| {
                         let current = this.search_input.read(cx).value().to_string();
                         this.filters.search_query = current;
+                        this.table_pagination.page = 1;
                         cx.notify();
                     });
                 });
@@ -333,6 +345,7 @@ impl DailyDashboardView {
                     let _ = weak.update(cx, |this, cx| {
                         let current = this.search_input.read(cx).value().to_string();
                         this.filters.search_query = current;
+                        this.table_pagination.page = 1;
                         if this.filters.search_query.is_empty() {
                             this.feedback_banner = None;
                         }
@@ -400,6 +413,25 @@ impl DailyDashboardView {
                 })
         });
 
+        let weak_batch_submit = cx.weak_entity();
+        let batch_intake_modal = cx.new(|cx| {
+            BatchIntakeModal::new(cx).with_on_submit(Arc::new(
+                move |req: BatchIntakeRequest, window, cx| {
+                    let weak = weak_batch_submit.clone();
+                    window.defer(cx, move |window, cx| {
+                        let handler = weak
+                            .read_with(cx, |this, _| this.on_batch_intake.clone())
+                            .ok()
+                            .flatten();
+                        if let Some(handler) = handler {
+                            handler(req, window, cx);
+                        }
+                    });
+                },
+            ))
+        });
+        let _modal_subscription = cx.observe(&batch_intake_modal, |_, _, cx| cx.notify());
+
         Self {
             focus_handle: cx.focus_handle(),
             search_input,
@@ -410,6 +442,9 @@ impl DailyDashboardView {
             data,
             filters: DashboardFilterState::default(),
             filters_expanded: false,
+            table_pagination: PaginationState::default(),
+            review_pagination: PaginationState::default(),
+            page_size: PaginationState::default().page_size,
             focus_target: FocusTarget::Search,
             auth_prompt_visible: false,
             auth_waiting_browser: false,
@@ -422,7 +457,12 @@ impl DailyDashboardView {
             loading: false,
             fatal_error: None,
             feedback_banner: None,
+            batch_intake_modal,
+            _modal_subscription,
+            host_renders_modals: false,
             on_adjust: None,
+            on_batch_intake: None,
+            on_page_size_change: None,
             on_toast: None,
             on_hid_key: None,
             on_retry_conflict: None,
@@ -440,6 +480,125 @@ impl DailyDashboardView {
     pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
         self.on_toast = Some(sink);
         self
+    }
+
+    #[must_use]
+    pub fn with_host_renders_modals(mut self, enabled: bool) -> Self {
+        self.host_renders_modals = enabled;
+        self
+    }
+
+    /// Attaches the handler invoked when submitting an in-place batch intake (`+ Lote`).
+    #[must_use]
+    pub fn with_on_batch_intake(mut self, handler: BatchIntakeHandler) -> Self {
+        self.on_batch_intake = Some(handler);
+        self
+    }
+
+    #[must_use]
+    pub fn with_on_page_size_change(mut self, handler: PageSizeChangeHandler) -> Self {
+        self.on_page_size_change = Some(handler);
+        self
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let size = page_size.max(1);
+        self.page_size = size;
+        self.table_pagination.set_page_size(size);
+        self.review_pagination.set_page_size(size);
+        cx.notify();
+    }
+
+    /// Returns the currently open in-place modal for global host mounting over the sidebar.
+    pub fn render_active_modal(&self, cx: &App) -> Option<AnyElement> {
+        self.batch_intake_modal
+            .read(cx)
+            .is_open()
+            .then(|| self.batch_intake_modal.clone().into_any_element())
+    }
+
+    #[must_use]
+    pub fn is_batch_intake_modal_open(&self, cx: &App) -> bool {
+        self.batch_intake_modal.read(cx).is_open()
+    }
+
+    #[must_use]
+    pub fn batch_intake_modal(&self) -> &Entity<BatchIntakeModal> {
+        &self.batch_intake_modal
+    }
+
+    pub fn confirm_batch_intake_submission(&mut self, cx: &mut Context<Self>) {
+        self.batch_intake_modal
+            .update(cx, |m, _| m.confirm_submission());
+    }
+
+    pub fn restore_failed_batch_intake(
+        &mut self,
+        error: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        self.batch_intake_modal
+            .update(cx, |m, cx| m.restore_failed_submission(error, cx));
+    }
+
+    /// Opens the in-place batch intake modal for an `ExpirableConsumable` row (`F03`).
+    pub fn open_batch_intake_for_row(
+        &mut self,
+        item_id: Uuid,
+        location_id: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.data.permissions.can_use() {
+            self.set_feedback(
+                Some("Sin permiso 'inventory_use' para ingresar lotes.".into()),
+                cx,
+            );
+            return false;
+        }
+        let Some(row) = self
+            .data
+            .rows
+            .iter()
+            .find(|r| r.item_id == item_id && (location_id.is_none() || r.location_id == location_id))
+            .or_else(|| self.data.rows.iter().find(|r| r.item_id == item_id))
+        else {
+            self.set_feedback(
+                Some("Artículo no encontrado en el tablero.".into()),
+                cx,
+            );
+            return false;
+        };
+        if row.item_kind != ItemKind::ExpirableConsumable {
+            self.set_feedback(
+                Some("Solo los consumibles caducables requieren ingreso de lote.".into()),
+                cx,
+            );
+            return false;
+        }
+        if self.data.locations.is_empty() {
+            self.set_feedback(
+                Some("Crea o asigna una ubicación antes de ingresar lotes.".into()),
+                cx,
+            );
+            return false;
+        }
+        let locations: Vec<(Uuid, String)> = self
+            .data
+            .locations
+            .iter()
+            .map(|l| (l.id, l.name.clone()))
+            .collect();
+        let args = BatchIntakeModalOpenArgs {
+            item_id: row.item_id,
+            item_name: row.name.clone(),
+            locations,
+            default_location_id: location_id.or(row.location_id),
+            suggested_qty: 1,
+        };
+        self.feedback_banner = None;
+        self.batch_intake_modal.update(cx, |m, cx| m.open(args, cx));
+        cx.notify();
+        true
     }
 
     /// Attaches the asynchronous `-1`/`+1` adjustment handler.
@@ -537,6 +696,13 @@ impl DailyDashboardView {
         }
     }
 
+    fn stop_auth_input_blink(&mut self, cx: &mut Context<Self>) {
+        self.auth_identifier_input
+            .update(cx, |input, _| input.stop_blink());
+        self.auth_password_input
+            .update(cx, |input, _| input.stop_blink());
+    }
+
     /// Configures whether the server enables inline native username/password sign-in.
     pub fn set_native_login_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.native_login_enabled != enabled {
@@ -544,6 +710,7 @@ impl DailyDashboardView {
             if !enabled {
                 self.auth_password_input
                     .update(cx, |input, cx| input.set_value("", None, cx));
+                self.stop_auth_input_blink(cx);
             }
             cx.notify();
         }
@@ -570,6 +737,9 @@ impl DailyDashboardView {
         self.auth_submitting = false;
         self.auth_error = normalize_feedback_message(message);
         self.workspace_choices.clear();
+        if !self.native_login_enabled {
+            self.stop_auth_input_blink(cx);
+        }
         self.focus_target = FocusTarget::AuthPanel;
         self.pending_search_focus = false;
         self.pending_auth_focus = true;
@@ -586,6 +756,7 @@ impl DailyDashboardView {
         self.workspace_choices.clear();
         self.auth_password_input
             .update(cx, |input, cx| input.set_value("", None, cx));
+        self.stop_auth_input_blink(cx);
         self.focus_target = FocusTarget::Search;
         self.pending_auth_focus = false;
         self.pending_search_focus = true;
@@ -604,6 +775,7 @@ impl DailyDashboardView {
             self.workspace_choices.clear();
             self.auth_password_input
                 .update(cx, |input, cx| input.set_value("", None, cx));
+            self.stop_auth_input_blink(cx);
         }
         self.focus_target = FocusTarget::AuthPanel;
         self.pending_search_focus = false;
@@ -626,6 +798,7 @@ impl DailyDashboardView {
         self.workspace_choices = choices;
         self.auth_password_input
             .update(cx, |input, cx| input.set_value("", None, cx));
+        self.stop_auth_input_blink(cx);
         self.focus_target = FocusTarget::AuthPanel;
         self.pending_search_focus = false;
         self.pending_auth_focus = true;
@@ -729,6 +902,7 @@ impl DailyDashboardView {
         self.focus_target = FocusTarget::AuthPanel;
         if let Some(handler) = self.on_native_login.clone() {
             self.auth_submitting = true;
+            self.stop_auth_input_blink(cx);
             cx.notify();
             handler(NativeLoginRequest { identifier, password }, window, cx);
             true
@@ -755,6 +929,7 @@ impl DailyDashboardView {
         self.workspace_choices.clear();
         self.auth_password_input
             .update(cx, |input, cx| input.set_value("", None, cx));
+        self.stop_auth_input_blink(cx);
         self.focus_target = FocusTarget::AuthPanel;
         cx.notify();
 
@@ -893,6 +1068,7 @@ impl DailyDashboardView {
     pub fn set_search_query(&mut self, query: impl Into<String>, cx: &mut Context<Self>) {
         let q = query.into();
         self.filters.search_query = q.clone();
+        self.table_pagination.page = 1;
         self.search_input
             .update(cx, |input, cx| input.set_value(q, None, cx));
         cx.notify();
@@ -901,12 +1077,14 @@ impl DailyDashboardView {
     /// Updates the active location filter (`None` shows all locations).
     pub fn set_location_filter(&mut self, location_id: Option<Uuid>, cx: &mut Context<Self>) {
         self.filters.location_id = location_id;
+        self.table_pagination.page = 1;
         cx.notify();
     }
 
     /// Updates the active `ItemKind` filter (`None` shows all kinds).
     pub fn set_item_kind_filter(&mut self, item_kind: Option<ItemKind>, cx: &mut Context<Self>) {
         self.filters.item_kind = item_kind;
+        self.table_pagination.page = 1;
         cx.notify();
     }
 
@@ -937,6 +1115,7 @@ impl DailyDashboardView {
         } else {
             self.filters.alert_filter = alert_filter;
         }
+        self.table_pagination.page = 1;
         cx.notify();
     }
 
@@ -944,6 +1123,7 @@ impl DailyDashboardView {
     pub fn set_alert_filter_exact(&mut self, alert_filter: AlertFilter, cx: &mut Context<Self>) {
         if self.filters.alert_filter != alert_filter {
             self.filters.alert_filter = alert_filter;
+            self.table_pagination.page = 1;
             cx.notify();
         }
     }
@@ -1134,6 +1314,9 @@ impl DailyDashboardView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.batch_intake_modal.read(cx).is_open() {
+            return;
+        }
         let auth_input_focused = self.auth_prompt_visible
             && (self.auth_identifier_input.read(cx).is_focused(window)
                 || self.auth_password_input.read(cx).is_focused(window));
@@ -1153,6 +1336,7 @@ impl DailyDashboardView {
             && let Some(scanned) = hid(event)
         {
             self.filters.search_query = scanned.clone();
+            self.table_pagination.page = 1;
             self.search_input
                 .update(cx, |input, cx| input.set_value(scanned, Some(window), cx));
             self.feedback_banner = None;
@@ -1163,6 +1347,7 @@ impl DailyDashboardView {
 
         if event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.filters.search_query.clear();
+            self.table_pagination.page = 1;
             self.search_input
                 .update(cx, |input, cx| input.set_value("", Some(window), cx));
             self.feedback_banner = None;
@@ -1762,8 +1947,11 @@ impl DailyDashboardView {
 
         let minus_id = format!("{row_key}-minus");
         let plus_id = format!("{row_key}-plus");
+        let add_batch_id = format!("{row_key}-add-batch");
         let detail_id = format!("{row_key}-detail");
         let has_open_item = self.on_open_item.is_some();
+        let is_expirable = row.item_kind == ItemKind::ExpirableConsumable;
+        let can_add_batch = self.data.permissions.can_use() && !self.data.locations.is_empty();
 
         div()
             .id(ElementId::Name(row_key.into()))
@@ -1879,10 +2067,10 @@ impl DailyDashboardView {
                             }),
                     ),
             )
-            // Col 5: ACCIONES (-1 / +1 / Ficha)
+            // Col 5: ACCIONES (-1 / +1 or + Lote / Ficha)
             .child(
                 div()
-                    .w(px(184.0))
+                    .w(px(228.0))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1898,16 +2086,34 @@ impl DailyDashboardView {
                             this.trigger_quick_adjust(item_id, location_id, -1, window, cx);
                         }),
                     ))
-                    .child(render_stepper_button(
-                        p,
-                        ElementId::Name(plus_id.clone().into()),
-                        plus_id,
-                        "+1",
-                        true,
-                        cx.listener(move |this, _, window, cx| {
-                            this.trigger_quick_adjust(item_id, location_id, 1, window, cx);
-                        }),
-                    ))
+                    .child(if is_expirable {
+                        render_button(
+                            p,
+                            ElementId::Name(add_batch_id.clone().into()),
+                            Some(add_batch_id),
+                            "+ Lote",
+                            None,
+                            ButtonVariant::Ink,
+                            ButtonSize::Sm,
+                            !can_add_batch,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_batch_intake_for_row(item_id, location_id, cx);
+                            }),
+                        )
+                        .into_any_element()
+                    } else {
+                        render_stepper_button(
+                            p,
+                            ElementId::Name(plus_id.clone().into()),
+                            plus_id,
+                            "+1",
+                            true,
+                            cx.listener(move |this, _, window, cx| {
+                                this.trigger_quick_adjust(item_id, location_id, 1, window, cx);
+                            }),
+                        )
+                        .into_any_element()
+                    })
                     .when(has_open_item, |actions| {
                         actions.child(render_button(
                             p,
@@ -1991,6 +2197,7 @@ impl Render for DailyDashboardView {
             .flex()
             .flex_col();
 
+        let total_rows = filtered.len();
         if filtered.is_empty() {
             let empty_msg = if self.loading {
                 "Cargando inventario local…"
@@ -2014,6 +2221,7 @@ impl Render for DailyDashboardView {
                     false,
                     cx.listener(|this, _, window, cx| {
                         this.filters = DashboardFilterState::default();
+                        this.table_pagination.page = 1;
                         this.search_input
                             .update(cx, |input, cx| input.set_value("", Some(window), cx));
                         cx.notify();
@@ -2034,9 +2242,11 @@ impl Render for DailyDashboardView {
                 reset_cta,
             ));
         } else {
-            let total_rows = filtered.len();
-            for (idx, row) in filtered.into_iter().enumerate() {
-                list_rows = list_rows.child(self.render_row(p, row, idx + 1 == total_rows, cx));
+            let range = self.table_pagination.slice_range(total_rows);
+            let slice_len = range.len();
+            for (local_idx, row) in filtered[range].iter().copied().enumerate() {
+                list_rows =
+                    list_rows.child(self.render_row(p, row, local_idx + 1 == slice_len, cx));
             }
         }
 
@@ -2045,7 +2255,7 @@ impl Render for DailyDashboardView {
             TableColumn::fixed("ESTADO", 164.0, TableAlign::Left),
             TableColumn::fixed("UBICACIÓN", 140.0, TableAlign::Left),
             TableColumn::fixed("EXISTENCIAS", 132.0, TableAlign::Right),
-            TableColumn::fixed("ACCIONES", 184.0, TableAlign::Right),
+            TableColumn::fixed("ACCIONES", 228.0, TableAlign::Right),
         ];
         let table_content = div()
             .flex()
@@ -2053,64 +2263,106 @@ impl Render for DailyDashboardView {
             .child(render_table_columns_header(p, &cols))
             .child(list_rows)
             .into_any_element();
-        let table = render_table_shell(p, "dashboard-table-shell").child(render_table_scroll_wrap(
-            "dashboard-table-scroll",
-            table_min_width_px(&cols, 0.0),
-            table_content,
-        ));
+        let on_size = self.on_page_size_change.clone();
+        let table = render_table_shell(p, "dashboard-table-shell")
+            .child(render_table_scroll_wrap(
+                "dashboard-table-scroll",
+                table_min_width_px(&cols, 0.0),
+                table_content,
+            ))
+            .child(render_table_pagination(
+                p,
+                "dashboard-table-pagination",
+                self.table_pagination,
+                total_rows,
+                cx.listener(move |this, page, _, cx| {
+                    this.table_pagination.set_page(*page, total_rows);
+                    cx.notify();
+                }),
+                cx.listener(move |this, size, window, cx| {
+                    this.set_page_size(*size, cx);
+                    if let Some(cb) = &on_size {
+                        cb(*size, window, cx);
+                    }
+                }),
+            ));
+
+        let inline_modal = (!self.host_renders_modals && self.batch_intake_modal.read(cx).is_open())
+            .then(|| self.batch_intake_modal.clone());
 
         div()
             .id("daily-dashboard-root")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
             .bg(p.app_bg)
             .font_family(FONT_UI)
             .text_color(p.text_primary)
-            .child(self.render_header(p))
-            .when(self.auth_prompt_visible, |root| {
-                root.child(self.render_auth_panel(p, cx))
-            })
-            .child(self.render_alert_band(p, cx))
-            .child(self.render_filter_bar(p, cx))
-            .when_some(self.fatal_error.clone(), |root, msg| {
-                root.child(render_banner(
-                    p,
-                    None,
-                    BannerTone::Critical,
-                    IconName::XCircle,
-                    msg,
-                ))
-            })
-            .when(show_actionable_review, |root| {
-                root.child(render_review_panel(
-                    p,
-                    &self.data.pending_review,
-                    &self.data.failed_media,
-                    &self.reconciling_ids,
-                    cx,
-                ))
-            })
-            .when_some(review_notice, |root, notice| {
-                root.child(render_banner(
-                    p,
-                    None,
-                    BannerTone::Warning,
-                    IconName::Warning,
-                    notice,
-                ))
-            })
-            .when(self.on_toast.is_none(), |root| {
-                root.when_some(self.feedback_banner.clone(), |root2, msg| {
-                    root2.child(render_feedback_banner(p, None, msg))
-                })
-            })
-            .child(table)
+            .child(
+                div()
+                    .id("daily-dashboard-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_5()
+                    .child(self.render_header(p))
+                    .when(self.auth_prompt_visible, |root| {
+                        root.child(self.render_auth_panel(p, cx))
+                    })
+                    .child(self.render_alert_band(p, cx))
+                    .child(self.render_filter_bar(p, cx))
+                    .when_some(self.fatal_error.clone(), |root, msg| {
+                        root.child(render_banner(
+                            p,
+                            None,
+                            BannerTone::Critical,
+                            IconName::XCircle,
+                            msg,
+                        ))
+                    })
+                    .when(show_actionable_review, |root| {
+                        let review_total =
+                            self.data.pending_review.len() + self.data.failed_media.len();
+                        let on_review_size = self.on_page_size_change.clone();
+                        root.child(render_review_panel(
+                            p,
+                            &self.data.pending_review,
+                            &self.data.failed_media,
+                            &self.reconciling_ids,
+                            self.review_pagination,
+                            cx.listener(move |this, page, _, cx| {
+                                this.review_pagination.set_page(*page, review_total);
+                                cx.notify();
+                            }),
+                            cx.listener(move |this, size, window, cx| {
+                                this.set_page_size(*size, cx);
+                                if let Some(cb) = &on_review_size {
+                                    cb(*size, window, cx);
+                                }
+                            }),
+                            cx,
+                        ))
+                    })
+                    .when_some(review_notice, |root, notice| {
+                        root.child(render_banner(
+                            p,
+                            None,
+                            BannerTone::Warning,
+                            IconName::Warning,
+                            notice,
+                        ))
+                    })
+                    .when(self.on_toast.is_none(), |root| {
+                        root.when_some(self.feedback_banner.clone(), |root2, msg| {
+                            root2.child(render_feedback_banner(p, None, msg))
+                        })
+                    })
+                    .child(table),
+            )
+            .when_some(inline_modal, |root, modal| root.child(modal))
     }
 }
 

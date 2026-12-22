@@ -1,10 +1,12 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, Context, ElementId, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, px,
+    InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, StyledImage, Window, div, img, px,
 };
 use magatzem_core::{
     AssetStatus, BatchStatus, CaptureMethod, ExpiryBand, ItemKind, MovementKind, RfidTagStatus,
@@ -13,12 +15,14 @@ use magatzem_core::{
 use uuid::Uuid;
 
 use crate::catalog_view::CatalogItemVm;
+use crate::components::batch_intake_modal::is_valid_iso_calendar_date;
 use crate::components::{
-    ButtonSize, ButtonVariant, InputFilter, StatusTone, TableAlign, TableColumn, TextInput,
-    ToastSink, emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_button,
-    render_copyable_text, render_empty_state, render_feedback_banner, render_filter_chip,
-    render_kpi_tile, render_modal, render_page_header, render_section_panel,
-    render_section_panel_flush, render_status_badge, render_table_columns_header,
+    ButtonSize, ButtonVariant, ComboboxOption, InputFilter, PageSizeChangeHandler, PaginationState,
+    SearchableCombobox, StatusTone, TableAlign, TableColumn, TextInput, ToastSink,
+    emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_button,
+    render_copyable_text, render_empty_state, render_feedback_banner, render_kpi_tile,
+    render_modal, render_page_header, render_section_panel, render_section_panel_flush,
+    render_status_badge, render_table_columns_header, render_table_pagination,
     render_table_scroll_wrap, render_tech_tag, table_min_width_px,
 };
 use crate::dashboard::unit_label_es;
@@ -101,6 +105,10 @@ pub struct ItemDetailData {
     pub item: CatalogItemVm,
     pub permissions: WorkspacePermissions,
     pub photo_local_path: Option<String>,
+    pub default_location_name: Option<String>,
+    pub preferred_supplier_name: Option<String>,
+    pub item_notes: Option<String>,
+    pub pack_size_note: Option<String>,
     pub total_folded_qty: u32,
     pub all_locations: Vec<(Uuid, String)>,
     pub balances: Vec<ItemDetailLocationBalanceVm>,
@@ -210,6 +218,9 @@ pub struct ItemDetailView {
     intake_qty: String,
     intake_reason: String,
     quarantine_reason: String,
+    transfer_src_combobox: Entity<SearchableCombobox>,
+    transfer_dst_combobox: Entity<SearchableCombobox>,
+    intake_loc_combobox: Entity<SearchableCombobox>,
     transfer_qty_input: Entity<TextInput>,
     transfer_reason_input: Entity<TextInput>,
     intake_batch_code_input: Entity<TextInput>,
@@ -219,6 +230,10 @@ pub struct ItemDetailView {
     quarantine_reason_input: Entity<TextInput>,
     pending_focus: bool,
     pending_submit: Option<PendingItemDetailSubmit>,
+    balances_pagination: PaginationState,
+    batches_pagination: PaginationState,
+    movements_pagination: PaginationState,
+    page_size: usize,
     feedback: Option<SharedString>,
     on_toast: Option<ToastSink>,
     on_transfer: Option<TransferOutHandler>,
@@ -227,6 +242,7 @@ pub struct ItemDetailView {
     on_release_batch: Option<ReleaseBatchHandler>,
     on_back: Option<ItemDetailBackHandler>,
     on_fetch_photo: Option<FetchItemPhotoHandler>,
+    on_page_size_change: Option<PageSizeChangeHandler>,
 }
 
 impl ItemDetailView {
@@ -262,6 +278,81 @@ impl ItemDetailView {
                 inp
             })
         };
+
+        let weak_src = cx.weak_entity();
+        let transfer_src_combobox = cx.new(|cx| {
+            SearchableCombobox::new(
+                "transfer-src-combobox",
+                "Selecciona ubicación con existencias...",
+                cx,
+            )
+            .with_label("Ubicación de origen *")
+            .on_select(move |_, _, cx| {
+                let weak = weak_src.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let selected = this
+                            .transfer_src_combobox
+                            .read(cx)
+                            .selected_id()
+                            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                        if let Some(id) = selected {
+                            this.set_transfer_source(id, cx);
+                        }
+                    });
+                });
+            })
+        });
+
+        let weak_dst = cx.weak_entity();
+        let transfer_dst_combobox = cx.new(|cx| {
+            SearchableCombobox::new(
+                "transfer-dst-combobox",
+                "Selecciona ubicación de destino...",
+                cx,
+            )
+            .with_label("Ubicación de destino *")
+            .on_select(move |_, _, cx| {
+                let weak = weak_dst.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let selected = this
+                            .transfer_dst_combobox
+                            .read(cx)
+                            .selected_id()
+                            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                        if let Some(id) = selected {
+                            this.set_transfer_destination(id, cx);
+                        }
+                    });
+                });
+            })
+        });
+
+        let weak_intake_loc = cx.weak_entity();
+        let intake_loc_combobox = cx.new(|cx| {
+            SearchableCombobox::new(
+                "intake-loc-combobox",
+                "Selecciona ubicación de destino...",
+                cx,
+            )
+            .with_label("Ubicación destino *")
+            .on_select(move |_, _, cx| {
+                let weak = weak_intake_loc.clone();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        let selected = this
+                            .intake_loc_combobox
+                            .read(cx)
+                            .selected_id()
+                            .and_then(|s| Uuid::parse_str(s.as_ref()).ok());
+                        if let Some(id) = selected {
+                            this.set_intake_location(id, cx);
+                        }
+                    });
+                });
+            })
+        });
 
         let transfer_qty_input = make_input(
             "transfer-field-qty",
@@ -350,6 +441,9 @@ impl ItemDetailView {
             intake_qty: "1".to_string(),
             intake_reason: String::new(),
             quarantine_reason: String::new(),
+            transfer_src_combobox,
+            transfer_dst_combobox,
+            intake_loc_combobox,
             transfer_qty_input,
             transfer_reason_input,
             intake_batch_code_input,
@@ -359,6 +453,10 @@ impl ItemDetailView {
             quarantine_reason_input,
             pending_focus: false,
             pending_submit: None,
+            balances_pagination: PaginationState::default(),
+            batches_pagination: PaginationState::default(),
+            movements_pagination: PaginationState::default(),
+            page_size: PaginationState::default().page_size,
             feedback: None,
             on_toast: None,
             on_transfer: None,
@@ -367,6 +465,7 @@ impl ItemDetailView {
             on_release_batch: None,
             on_back: None,
             on_fetch_photo: None,
+            on_page_size_change: None,
         };
         if let Some(d) = data {
             view.set_data_internal(d, cx);
@@ -384,6 +483,12 @@ impl ItemDetailView {
     pub fn with_toast_sink(mut self, sink: ToastSink) -> Self {
         self.on_toast = Some(sink);
         self
+    }
+
+    /// Returns `true` when any item-detail modal is currently open.
+    #[must_use]
+    pub const fn has_active_modal(&self) -> bool {
+        self.active_modal.is_some()
     }
 
     /// Renders the currently open modal wrapped in a full-viewport overlay container for host-level mounting.
@@ -446,6 +551,21 @@ impl ItemDetailView {
         self
     }
 
+    #[must_use]
+    pub fn with_on_page_size_change(mut self, handler: PageSizeChangeHandler) -> Self {
+        self.on_page_size_change = Some(handler);
+        self
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let size = page_size.max(1);
+        self.page_size = size;
+        self.balances_pagination.set_page_size(size);
+        self.batches_pagination.set_page_size(size);
+        self.movements_pagination.set_page_size(size);
+        cx.notify();
+    }
+
     pub fn replace_data(&mut self, data: ItemDetailData, cx: &mut Context<Self>) {
         self.set_data_internal(data, cx);
         cx.notify();
@@ -459,6 +579,7 @@ impl ItemDetailView {
         cx: &mut Context<Self>,
     ) {
         self.intake_loc = Some(location_id);
+        self.sync_intake_location_combobox(cx);
         let qty = suggested_qty.max(1).to_string();
         self.intake_qty = qty.clone();
         self.intake_qty_input
@@ -476,15 +597,16 @@ impl ItemDetailView {
     }
 
     pub fn open_transfer_modal(&mut self, source_loc: Option<Uuid>, cx: &mut Context<Self>) {
-        if let Some(src) = source_loc {
-            self.transfer_src_loc = Some(src);
-            if self.transfer_dst_loc == Some(src) || self.transfer_dst_loc.is_none() {
-                self.transfer_dst_loc = self
-                    .data
-                    .as_ref()
-                    .and_then(|d| d.all_locations.iter().map(|(id, _)| *id).find(|id| *id != src));
-            }
+        if let Some(ref data) = self.data
+            && first_positive_source(data).is_none()
+        {
+            self.set_feedback(
+                Some("No hay existencias disponibles para trasladar.".into()),
+                cx,
+            );
+            return;
         }
+        self.reconcile_transfer_selection(source_loc, cx);
         self.active_modal = Some(ItemDetailModal::Transfer);
         self.focus_field = ItemDetailFocusField::TransferQty;
         self.pending_focus = true;
@@ -493,6 +615,7 @@ impl ItemDetailView {
     }
 
     pub fn open_batch_intake_modal(&mut self, cx: &mut Context<Self>) {
+        self.sync_intake_location_combobox(cx);
         self.active_modal = Some(ItemDetailModal::BatchIntake);
         self.focus_field = ItemDetailFocusField::BatchCode;
         self.pending_focus = true;
@@ -541,6 +664,9 @@ impl ItemDetailView {
     }
 
     pub fn close_modal(&mut self, cx: &mut Context<Self>) {
+        self.transfer_src_combobox.update(cx, |c, cx| c.close(cx));
+        self.transfer_dst_combobox.update(cx, |c, cx| c.close(cx));
+        self.intake_loc_combobox.update(cx, |c, cx| c.close(cx));
         match self.active_modal {
             Some(ItemDetailModal::Transfer) => self.reset_transfer_draft(cx),
             Some(ItemDetailModal::BatchIntake) => self.reset_batch_intake_draft(cx),
@@ -575,6 +701,7 @@ impl ItemDetailView {
                 } => {
                     self.transfer_src_loc = src;
                     self.transfer_dst_loc = dst;
+                    self.sync_transfer_comboboxes(cx);
                     self.transfer_qty = qty.clone();
                     self.transfer_reason = reason.clone();
                     self.transfer_qty_input
@@ -593,6 +720,7 @@ impl ItemDetailView {
                     reason,
                 } => {
                     self.intake_loc = loc;
+                    self.sync_intake_location_combobox(cx);
                     self.intake_batch_code = code.clone();
                     self.intake_expires_at = expires_at.clone();
                     self.intake_qty = qty.clone();
@@ -691,44 +819,51 @@ impl ItemDetailView {
     ) {
         self.transfer_src_loc = Some(source_location_id);
         self.transfer_dst_loc = Some(target_location_id);
+        self.sync_transfer_comboboxes(cx);
         cx.notify();
     }
 
     pub fn set_transfer_source(&mut self, source_location_id: Uuid, cx: &mut Context<Self>) {
-        self.transfer_src_loc = Some(source_location_id);
-        if self.transfer_dst_loc == Some(source_location_id)
-            && let Some(alt) = self
-                .data
-                .as_ref()
-                .and_then(|d| d.all_locations.iter().map(|(id, _)| *id).find(|id| *id != source_location_id))
-        {
-            self.transfer_dst_loc = Some(alt);
+        let Some(ref data) = self.data else {
+            return;
+        };
+        let available = available_qty_at(data, source_location_id);
+        if available == 0 {
+            self.set_feedback(
+                Some(
+                    "Selecciona una ubicación de origen con existencias disponibles (> 0)."
+                        .into(),
+                ),
+                cx,
+            );
+            self.sync_transfer_comboboxes(cx);
+            return;
         }
+        self.transfer_src_loc = Some(source_location_id);
+        if self.transfer_dst_loc == Some(source_location_id) {
+            self.transfer_dst_loc = data
+                .all_locations
+                .iter()
+                .map(|(id, _)| *id)
+                .find(|id| *id != source_location_id);
+        }
+        self.feedback = None;
+        self.sync_transfer_comboboxes(cx);
         cx.notify();
     }
 
     pub fn set_transfer_destination(&mut self, target_location_id: Uuid, cx: &mut Context<Self>) {
-        self.transfer_dst_loc = Some(target_location_id);
-        if self.transfer_src_loc == Some(target_location_id)
-            && let Some(alt) = self
-                .data
-                .as_ref()
-                .and_then(|d| {
-                    d.balances
-                        .iter()
-                        .filter(|b| b.folded_qty > 0 && b.location_id != target_location_id)
-                        .map(|b| b.location_id)
-                        .next()
-                        .or_else(|| {
-                            d.all_locations
-                                .iter()
-                                .map(|(id, _)| *id)
-                                .find(|id| *id != target_location_id)
-                        })
-                })
-        {
-            self.transfer_src_loc = Some(alt);
+        if self.transfer_src_loc == Some(target_location_id) {
+            self.set_feedback(
+                Some("Origen y destino deben ser ubicaciones distintas.".into()),
+                cx,
+            );
+            self.sync_transfer_comboboxes(cx);
+            return;
         }
+        self.transfer_dst_loc = Some(target_location_id);
+        self.feedback = None;
+        self.sync_transfer_comboboxes(cx);
         cx.notify();
     }
 
@@ -744,14 +879,43 @@ impl ItemDetailView {
 
     pub fn set_intake_location(&mut self, location_id: Uuid, cx: &mut Context<Self>) {
         self.intake_loc = Some(location_id);
+        self.sync_intake_location_combobox(cx);
         cx.notify();
     }
 
     pub fn submit_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((item_id, can_use)) = self
-            .data
-            .as_ref()
-            .map(|d| (d.item.id, d.permissions.can_use()))
+        let Some(src) = self.transfer_src_loc else {
+            if let Some(d) = self.data.as_ref()
+                && !d.permissions.can_use()
+            {
+                self.set_feedback(
+                    Some("Sin permiso 'inventory_use' para registrar traslados.".into()),
+                    cx,
+                );
+                return false;
+            }
+            if self.data.is_some() {
+                self.set_feedback(Some("Selecciona una ubicación de origen.".into()), cx);
+            }
+            return false;
+        };
+        let Some((item_id, can_use, base_unit, available, src_name)) =
+            self.data.as_ref().map(|d| {
+                let avail = available_qty_at(d, src);
+                let name = d
+                    .all_locations
+                    .iter()
+                    .find(|(id, _)| *id == src)
+                    .map(|(_, n)| n.clone())
+                    .unwrap_or_else(|| "la ubicación seleccionada".to_string());
+                (
+                    d.item.id,
+                    d.permissions.can_use(),
+                    d.item.base_unit,
+                    avail,
+                    name,
+                )
+            })
         else {
             return false;
         };
@@ -762,10 +926,6 @@ impl ItemDetailView {
             );
             return false;
         }
-        let Some(src) = self.transfer_src_loc else {
-            self.set_feedback(Some("Selecciona una ubicación de origen.".into()), cx);
-            return false;
-        };
         let Some(dst) = self.transfer_dst_loc else {
             self.set_feedback(Some("Selecciona una ubicación de destino.".into()), cx);
             return false;
@@ -791,6 +951,29 @@ impl ItemDetailView {
         if qty == 0 {
             self.set_feedback(
                 Some("Cantidad a trasladar debe ser mayor que 0.".into()),
+                cx,
+            );
+            return false;
+        }
+        if available == 0 {
+            self.set_feedback(
+                Some(
+                    format!("No hay existencias disponibles en «{src_name}» para trasladar.")
+                        .into(),
+                ),
+                cx,
+            );
+            return false;
+        }
+        if qty > available {
+            let unit = unit_label_es(base_unit, available);
+            self.set_feedback(
+                Some(
+                    format!(
+                        "No puedes trasladar {qty} {unit}: solo hay {available} disponibles en «{src_name}»."
+                    )
+                    .into(),
+                ),
                 cx,
             );
             return false;
@@ -861,7 +1044,7 @@ impl ItemDetailView {
         self.intake_reason = reason_raw.clone();
         let batch_code = code_raw.trim().to_string();
         let expires_at = exp_raw.trim().to_string();
-        if batch_code.is_empty() || !is_valid_iso_date(&expires_at) {
+        if batch_code.is_empty() || !is_valid_iso_calendar_date(&expires_at) {
             self.set_feedback(
                 Some(
                     "Ingresa código de lote no vacío y fecha de caducidad válida (AAAA-MM-DD)."
@@ -1017,28 +1200,9 @@ impl ItemDetailView {
             self.transfer_src_loc = None;
             self.transfer_dst_loc = None;
             self.intake_loc = None;
-        }
-        if self
-            .transfer_src_loc
-            .is_none_or(|id| !data.all_locations.iter().any(|(lid, _)| *lid == id))
-        {
-            self.transfer_src_loc = data
-                .balances
-                .iter()
-                .find(|b| b.folded_qty > 0)
-                .or_else(|| data.balances.first())
-                .map(|b| b.location_id)
-                .or_else(|| data.all_locations.first().map(|(id, _)| *id));
-        }
-        if self
-            .transfer_dst_loc
-            .is_none_or(|id| !data.all_locations.iter().any(|(lid, _)| *lid == id))
-        {
-            self.transfer_dst_loc = data
-                .all_locations
-                .iter()
-                .map(|(id, _)| *id)
-                .find(|id| Some(*id) != self.transfer_src_loc);
+            self.balances_pagination.page = 1;
+            self.batches_pagination.page = 1;
+            self.movements_pagination.page = 1;
         }
         if self
             .intake_loc
@@ -1050,6 +1214,105 @@ impl ItemDetailView {
                 .or_else(|| data.all_locations.first().map(|(id, _)| *id));
         }
         self.data = Some(data);
+        self.reconcile_transfer_selection(None, cx);
+        self.sync_intake_location_combobox(cx);
+    }
+
+    fn sync_intake_location_combobox(&mut self, cx: &mut Context<Self>) {
+        let Some(ref data) = self.data else {
+            return;
+        };
+        let options: Vec<ComboboxOption> = data
+            .all_locations
+            .iter()
+            .map(|(loc_id, loc_name)| ComboboxOption::new(loc_id.to_string(), loc_name.clone()))
+            .collect();
+        let selected = self
+            .intake_loc
+            .map(|id| SharedString::from(id.to_string()));
+        self.intake_loc_combobox.update(cx, |cb, cx| {
+            cb.set_options(options, cx);
+            cb.set_selected(selected, cx);
+        });
+    }
+
+    fn reconcile_transfer_selection(
+        &mut self,
+        preferred_src: Option<Uuid>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref data) = self.data else {
+            return;
+        };
+        let next_src = preferred_src
+            .filter(|id| available_qty_at(data, *id) > 0)
+            .or_else(|| self.transfer_src_loc.filter(|id| available_qty_at(data, *id) > 0))
+            .or_else(|| first_positive_source(data));
+        let next_dst = self
+            .transfer_dst_loc
+            .filter(|id| Some(*id) != next_src && data.all_locations.iter().any(|(lid, _)| lid == id))
+            .or_else(|| {
+                data.all_locations
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .find(|id| Some(*id) != next_src)
+            });
+        self.transfer_src_loc = next_src;
+        self.transfer_dst_loc = next_dst;
+        self.sync_transfer_comboboxes(cx);
+    }
+
+    fn sync_transfer_comboboxes(&mut self, cx: &mut Context<Self>) {
+        let Some(ref data) = self.data else {
+            return;
+        };
+        let qty_by_loc: HashMap<Uuid, u32> = data
+            .balances
+            .iter()
+            .map(|b| (b.location_id, b.folded_qty))
+            .collect();
+        let src_options: Vec<ComboboxOption> = data
+            .all_locations
+            .iter()
+            .filter_map(|(loc_id, loc_name)| {
+                let qty = qty_by_loc.get(loc_id).copied().unwrap_or(0);
+                if qty == 0 {
+                    return None;
+                }
+                let unit = unit_label_es(data.item.base_unit, qty);
+                Some(
+                    ComboboxOption::new(loc_id.to_string(), loc_name.clone())
+                        .with_subtitle(format!("Disponibles: {qty} {unit}")),
+                )
+            })
+            .collect();
+        let dst_options: Vec<ComboboxOption> = data
+            .all_locations
+            .iter()
+            .filter(|(loc_id, _)| Some(*loc_id) != self.transfer_src_loc)
+            .map(|(loc_id, loc_name)| {
+                let qty = qty_by_loc.get(loc_id).copied().unwrap_or(0);
+                let unit = unit_label_es(data.item.base_unit, qty);
+                ComboboxOption::new(loc_id.to_string(), loc_name.clone())
+                    .with_subtitle(format!("Actual: {qty} {unit}"))
+            })
+            .collect();
+
+        let src_selected = self
+            .transfer_src_loc
+            .map(|id| SharedString::from(id.to_string()));
+        let dst_selected = self
+            .transfer_dst_loc
+            .map(|id| SharedString::from(id.to_string()));
+
+        self.transfer_src_combobox.update(cx, |cb, cx| {
+            cb.set_options(src_options, cx);
+            cb.set_selected(src_selected, cx);
+        });
+        self.transfer_dst_combobox.update(cx, |cb, cx| {
+            cb.set_options(dst_options, cx);
+            cb.set_selected(dst_selected, cx);
+        });
     }
 
     fn focus_handle_for_field(&self, field: ItemDetailFocusField, cx: &App) -> FocusHandle {
@@ -1149,7 +1412,32 @@ impl ItemDetailView {
                     self.submit_transfer(window, cx);
                 }
                 ItemDetailModal::BatchIntake => {
-                    self.submit_batch_intake(window, cx);
+                    let current = self.focused_field_from_window(window, cx);
+                    match current {
+                        ItemDetailFocusField::BatchCode
+                            if self.intake_expires_at_input.read(cx).value().trim().is_empty() =>
+                        {
+                            self.focus_field = ItemDetailFocusField::BatchExpiresAt;
+                            let fh = self.focus_handle_for_field(self.focus_field, cx);
+                            window.focus(&fh, cx);
+                        }
+                        ItemDetailFocusField::BatchExpiresAt => {
+                            if self.intake_batch_code_input.read(cx).value().trim().is_empty() {
+                                self.focus_field = ItemDetailFocusField::BatchCode;
+                                let fh = self.focus_handle_for_field(self.focus_field, cx);
+                                window.focus(&fh, cx);
+                            } else if self.intake_qty_input.read(cx).value().trim().is_empty() {
+                                self.focus_field = ItemDetailFocusField::BatchQty;
+                                let fh = self.focus_handle_for_field(self.focus_field, cx);
+                                window.focus(&fh, cx);
+                            } else {
+                                self.submit_batch_intake(window, cx);
+                            }
+                        }
+                        _ => {
+                            self.submit_batch_intake(window, cx);
+                        }
+                    }
                 }
                 ItemDetailModal::Quarantine { batch_id, version } => {
                     self.trigger_quarantine(batch_id, version, window, cx);
@@ -1172,19 +1460,38 @@ impl ItemDetailView {
         };
 
         let photo_id = data.item.photo_media_id;
-        let needs_photo_download = photo_id.is_some() && data.photo_local_path.is_none();
-        let photo_status = match (data.item.photo_media_id, data.photo_local_path.as_deref()) {
-            (Some(_), Some(_)) => "Fotografía disponible en caché local",
-            (Some(_), None) => "Fotografía disponible en el servidor",
-            (None, _) => "Sin fotografía asignada",
+        let local_photo_path = data
+            .photo_local_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let needs_photo_download = photo_id.is_some() && local_photo_path.is_none();
+        let photo_status = match (data.item.photo_media_id, local_photo_path.is_some()) {
+            (Some(_), true) => "Foto en caché local",
+            (Some(_), false) => "Foto en servidor",
+            (None, _) => "Sin fotografía",
         };
+        let unit_display = match data.pack_size_note.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(note) => format!("{} · {note}", unit_label_es(data.item.base_unit, 2)),
+            None => unit_label_es(data.item.base_unit, 2).to_string(),
+        };
+        let default_loc_display = data
+            .default_location_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Sin asignar");
+        let supplier_display = data
+            .preferred_supplier_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Sin asignar");
 
         let mut specs_grid = div()
             .flex_1()
-            .min_w(px(280.0))
+            .min_w(px(300.0))
             .flex()
             .flex_wrap()
-            .gap_3()
+            .gap_2p5()
             .child(spec_cell(
                 p,
                 "TIPO",
@@ -1208,7 +1515,7 @@ impl ItemDetailView {
             ))
             .child(spec_cell(
                 p,
-                "CÓDIGO BARRAS",
+                "CÓDIGO DE BARRAS",
                 match data.item.barcode.as_deref().filter(|s| !s.trim().is_empty()) {
                     Some(barcode) => render_copyable_text(
                         p,
@@ -1233,13 +1540,17 @@ impl ItemDetailView {
             .child(spec_cell(
                 p,
                 "UNIDAD BASE",
-                spec_text(p, unit_label_es(data.item.base_unit, 2)).into_any_element(),
+                spec_text(p, &unit_display).into_any_element(),
             ))
             .child(spec_cell(
                 p,
-                "MÍNIMO / PAR",
-                spec_text(p, &format!("{} / {}", data.item.min_stock, data.item.par_level))
-                    .into_any_element(),
+                "UBICACIÓN PREDETERMINADA",
+                spec_text(p, default_loc_display).into_any_element(),
+            ))
+            .child(spec_cell(
+                p,
+                "PROVEEDOR PREFERIDO",
+                spec_text(p, supplier_display).into_any_element(),
             ));
 
         if data.item.item_kind == ItemKind::ReusableAsset {
@@ -1283,33 +1594,78 @@ impl ItemDetailView {
         }
 
         let photo_box = div()
-            .w(px(210.0))
+            .w(px(176.0))
             .flex_shrink_0()
-            .p_3()
+            .p_2()
             .rounded_sm()
             .border_1()
             .border_color(p.border_subtle)
             .bg(p.elevated_bg)
             .flex()
             .flex_col()
-            .items_start()
+            .items_center()
             .justify_between()
             .gap_2()
-            .child(
+            .child(if let Some(path) = local_photo_path {
                 div()
+                    .w(px(160.0))
+                    .h(px(160.0))
+                    .rounded_sm()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.app_bg)
+                    .child(
+                        img(path)
+                            .id("detail-item-photo-img")
+                            .debug_selector(|| "detail-item-photo-img".to_string())
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(move || {
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon(IconName::Camera, 28.0, p.text_muted))
+                                    .into_any_element()
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(160.0))
+                    .h(px(128.0))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.app_bg)
                     .flex()
+                    .flex_col()
                     .items_center()
+                    .justify_center()
                     .gap_2()
-                    .child(icon(IconName::Camera, 18.0, p.text_muted))
+                    .child(icon(IconName::Camera, 28.0, p.text_muted))
                     .child(
                         div()
                             .font_family(FONT_UI)
                             .text_size(px(TYPE_CAPTION))
                             .line_height(px(16.0))
-                            .text_color(p.text_secondary)
+                            .text_color(p.text_muted)
                             .child(photo_status),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            })
+            .when(data.photo_local_path.as_deref().is_some_and(|s| !s.trim().is_empty()), |el| {
+                el.child(
+                    div()
+                        .font_family(FONT_UI)
+                        .text_size(px(TYPE_CAPTION))
+                        .line_height(px(16.0))
+                        .text_color(p.text_muted)
+                        .child(photo_status),
+                )
+            })
             .when(needs_photo_download, |el| {
                 let mid = photo_id.expect("checked Some");
                 el.child(render_button(
@@ -1329,12 +1685,20 @@ impl ItemDetailView {
                 ))
             });
 
+        let item_notes = data
+            .item_notes
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+
         let body = div()
+            .w_full()
             .flex()
             .flex_col()
             .gap_3()
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_wrap()
                     .items_stretch()
@@ -1342,26 +1706,64 @@ impl ItemDetailView {
                     .child(photo_box)
                     .child(specs_grid),
             )
+            .when_some(item_notes, |col, notes| {
+                col.child(
+                    div()
+                        .w_full()
+                        .p_2p5()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.elevated_bg)
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .font_family(FONT_UI)
+                                .text_size(px(TYPE_CAPTION))
+                                .line_height(px(16.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(p.text_muted)
+                                .child("NOTAS DEL ARTÍCULO"),
+                        )
+                        .child(render_copyable_text(
+                            p,
+                            "detail-item-notes",
+                            notes,
+                            cx.listener(|this, _, _, cx| {
+                                this.set_feedback(
+                                    Some("Notas del artículo copiadas.".into()),
+                                    cx,
+                                );
+                            }),
+                        )),
+                )
+            })
             .when(!data.item.uoms.is_empty(), |col| {
-                let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+                let mut row = div().w_full().flex().flex_wrap().items_center().gap_2().child(
                     div()
                         .font_family(FONT_UI)
                         .text_size(px(TYPE_CAPTION))
                         .line_height(px(16.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(p.text_muted)
-                        .child("Presentaciones:"),
+                        .child("Presentaciones (Multi-UOM):"),
                 );
                 for uom in &data.item.uoms {
+                    let base_lbl = unit_label_es(data.item.base_unit, uom.factor_to_base);
                     row = row.child(render_tech_tag(
                         p,
-                        format!("{} · {} (×{})", uom.uom_code, uom.uom_label, uom.factor_to_base),
+                        format!(
+                            "{} ({}) = {} {base_lbl}",
+                            uom.uom_label, uom.uom_code, uom.factor_to_base
+                        ),
                     ));
                 }
                 col.child(row)
             })
             .when(!data.rfid_tags.is_empty(), |col| {
-                let mut row = div().flex().flex_wrap().items_center().gap_2().child(
+                let mut row = div().w_full().flex().flex_wrap().items_center().gap_2().child(
                     div()
                         .font_family(FONT_UI)
                         .text_size(px(TYPE_CAPTION))
@@ -1370,8 +1772,15 @@ impl ItemDetailView {
                         .text_color(p.text_muted)
                         .child("Etiquetas RFID:"),
                 );
-                for tag in &data.rfid_tags {
-                    row = row.child(render_tech_tag(p, tag.epc.clone()));
+                for (idx, tag) in data.rfid_tags.iter().enumerate() {
+                    row = row.child(render_copyable_text(
+                        p,
+                        ElementId::Name(format!("detail-rfid-{idx}").into()),
+                        tag.epc.clone(),
+                        cx.listener(|this, val: &str, _, cx| {
+                            this.set_feedback(Some(format!("EPC copiado: {val}").into()), cx);
+                        }),
+                    ));
                 }
                 col.child(row)
             })
@@ -1382,7 +1791,7 @@ impl ItemDetailView {
             "detail-overview-section",
             None,
             "Resumen técnico",
-            Some("Propiedades, unidades de medida y referencia visual del artículo.".into()),
+            Some("Propiedades, ubicación predeterminada, proveedor, unidades y referencia visual.".into()),
             None,
             body,
         )
@@ -1394,40 +1803,32 @@ impl ItemDetailView {
         data: &ItemDetailData,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut src_pills = div().flex().flex_wrap().gap_1p5();
-        for (loc_id, loc_name) in &data.all_locations {
-            let lid = *loc_id;
-            let qty_hint = data
-                .balances
-                .iter()
-                .find(|b| b.location_id == lid)
-                .map_or(0, |b| b.folded_qty);
-            src_pills = src_pills.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("transfer-src-{lid}").into()),
-                None,
-                format!("{loc_name} ({qty_hint})"),
-                self.transfer_src_loc == Some(lid),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_transfer_source(lid, cx);
-                }),
-            ));
-        }
+        let available = self
+            .transfer_src_loc
+            .map_or(0, |src| available_qty_at(data, src));
+        let unit = unit_label_es(data.item.base_unit, available);
+        let can_submit = self.transfer_src_loc.is_some()
+            && self.transfer_dst_loc.is_some()
+            && self.transfer_src_loc != self.transfer_dst_loc
+            && available > 0;
 
-        let mut dst_pills = div().flex().flex_wrap().gap_1p5();
-        for (loc_id, loc_name) in &data.all_locations {
-            let lid = *loc_id;
-            dst_pills = dst_pills.child(render_filter_chip(
+        let availability_badge = if available > 0 {
+            render_status_badge(
                 p,
-                ElementId::Name(format!("transfer-dst-{lid}").into()),
-                None,
-                loc_name.clone(),
-                self.transfer_dst_loc == Some(lid),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_transfer_destination(lid, cx);
-                }),
-            ));
-        }
+                StatusTone::Ok,
+                IconName::CheckCircle,
+                format!("Disponibles en origen: {available} {unit}"),
+            )
+            .into_any_element()
+        } else {
+            render_status_badge(
+                p,
+                StatusTone::Warning,
+                IconName::Warning,
+                "Sin existencias disponibles en origen",
+            )
+            .into_any_element()
+        };
 
         let body = div()
             .flex()
@@ -1436,10 +1837,42 @@ impl ItemDetailView {
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
-            .child(modal_label(p, "Ubicación de origen *"))
-            .child(src_pills)
-            .child(modal_label(p, "Ubicación de destino *"))
-            .child(dst_pills)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_end()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .child(self.transfer_src_combobox.clone()),
+                    )
+                    .child(
+                        div()
+                            .h(px(36.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .px_1()
+                            .child(icon(IconName::ArrowRight, 16.0, p.text_muted)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(220.0))
+                            .child(self.transfer_dst_combobox.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .font_features(tabular_nums())
+                    .child(availability_badge),
+            )
             .child(
                 div()
                     .flex()
@@ -1480,7 +1913,7 @@ impl ItemDetailView {
                 Some(IconName::ArrowsLeftRight),
                 ButtonVariant::Primary,
                 ButtonSize::Md,
-                false,
+                !can_submit,
                 cx.listener(|this, _, window, cx| {
                     this.submit_transfer(window, cx);
                 }),
@@ -1493,7 +1926,7 @@ impl ItemDetailView {
             Some("item-transfer-modal".to_string()),
             "Trasladar existencias",
             Some(format!("Mover unidades de «{}» entre ubicaciones.", data.item.name).into()),
-            600.0,
+            620.0,
             body,
             footer,
             cx.listener(|this, _, _, cx| {
@@ -1505,24 +1938,9 @@ impl ItemDetailView {
     fn render_batch_intake_modal(
         &self,
         p: WarehousePalette,
-        data: &ItemDetailData,
+        _data: &ItemDetailData,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut loc_pills = div().flex().flex_wrap().gap_1p5();
-        for (loc_id, loc_name) in &data.all_locations {
-            let lid = *loc_id;
-            loc_pills = loc_pills.child(render_filter_chip(
-                p,
-                ElementId::Name(format!("intake-loc-{lid}").into()),
-                None,
-                loc_name.clone(),
-                self.intake_loc == Some(lid),
-                cx.listener(move |this, _, _, cx| {
-                    this.set_intake_location(lid, cx);
-                }),
-            ));
-        }
-
         let body = div()
             .flex()
             .flex_col()
@@ -1530,8 +1948,7 @@ impl ItemDetailView {
             .when_some(self.feedback.clone(), |el, msg| {
                 el.child(render_feedback_banner(p, None, msg))
             })
-            .child(modal_label(p, "Ubicación destino *"))
-            .child(loc_pills)
+            .child(self.intake_loc_combobox.clone())
             .child(
                 div()
                     .flex()
@@ -1702,10 +2119,10 @@ impl Render for ItemDetailView {
         };
 
         let unit = unit_label_es(data.item.base_unit, data.total_folded_qty);
-        let sku_tag = data.item.sku.as_deref().unwrap_or("SIN SKU").to_string();
         let is_expirable = data.item.item_kind == ItemKind::ExpirableConsumable;
         let can_use = data.permissions.can_use();
         let can_manage = data.permissions.can_manage();
+        let has_positive_stock = data.balances.iter().any(|b| b.folded_qty > 0);
 
         let kpi_strip = div()
             .flex_shrink_0()
@@ -1768,6 +2185,7 @@ impl Render for ItemDetailView {
             .flex()
             .flex_col()
             .child(render_table_columns_header(p, &balance_cols));
+        let total_balances = data.balances.len();
         if data.balances.is_empty() {
             balances_table = balances_table.child(render_empty_state(
                 p,
@@ -1776,15 +2194,18 @@ impl Render for ItemDetailView {
                 None,
             ));
         } else {
-            let total = data.balances.len();
+            let range = self.balances_pagination.slice_range(total_balances);
+            let slice_end = range.end;
             let can_transfer = can_use && data.all_locations.len() >= 2;
-            for (idx, bal) in data.balances.iter().enumerate() {
+            for idx in range {
+                let bal = &data.balances[idx];
                 let src_loc = bal.location_id;
+                let row_unit = unit_label_es(data.item.base_unit, bal.folded_qty);
                 balances_table = balances_table.child(
                     div()
                         .px_3()
                         .py_2p5()
-                        .when(idx + 1 < total, |r| {
+                        .when(idx + 1 < slice_end, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
@@ -1814,7 +2235,7 @@ impl Render for ItemDetailView {
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(p.text_primary)
                                 .text_right()
-                                .child(format!("{} {unit}", bal.folded_qty)),
+                                .child(format!("{} {row_unit}", bal.folded_qty)),
                         )
                         .child(
                             div()
@@ -1823,15 +2244,16 @@ impl Render for ItemDetailView {
                                 .flex()
                                 .justify_end()
                                 .when(can_transfer, |el| {
+                                    let row_disabled = bal.folded_qty == 0;
                                     el.child(render_button(
                                         p,
                                         ElementId::Name(format!("btn-row-transfer-{src_loc}").into()),
-                                        None,
+                                        Some(format!("btn-row-transfer-{src_loc}")),
                                         "Trasladar",
                                         Some(IconName::ArrowsLeftRight),
                                         ButtonVariant::Secondary,
                                         ButtonSize::Sm,
-                                        false,
+                                        row_disabled,
                                         cx.listener(move |this, _, window, cx| {
                                             this.open_transfer_modal(Some(src_loc), cx);
                                             this.focus_handle.focus(window, cx);
@@ -1856,6 +2278,7 @@ impl Render for ItemDetailView {
             .flex()
             .flex_col()
             .child(render_table_columns_header(p, &batch_cols));
+        let total_batches = data.batches.len();
         if data.batches.is_empty() {
             batches_table = batches_table.child(render_empty_state(
                 p,
@@ -1864,8 +2287,10 @@ impl Render for ItemDetailView {
                 Some("Pulsa «Ingresar lote» arriba para dar de alta un lote con vencimiento.".into()),
             ));
         } else {
-            let total = data.batches.len();
-            for (idx, b) in data.batches.iter().enumerate() {
+            let range = self.batches_pagination.slice_range(total_batches);
+            let slice_end = range.end;
+            for idx in range {
+                let b = &data.batches[idx];
                 let (_icon, band_label) = expiry_band_badge(b.expiry_band);
                 let (band_tone, band_icon) = match b.expiry_band {
                     ExpiryBand::Expired => (StatusTone::Critical, IconName::XCircle),
@@ -1888,7 +2313,7 @@ impl Render for ItemDetailView {
                     div()
                         .px_3()
                         .py_2p5()
-                        .when(idx + 1 < total, |r| {
+                        .when(idx + 1 < slice_end, |r| {
                             r.border_b_1().border_color(p.border_subtle)
                         })
                         .hover(move |s| s.bg(p.elevated_bg))
@@ -2040,6 +2465,7 @@ impl Render for ItemDetailView {
             .flex()
             .flex_col()
             .child(render_table_columns_header(p, &movement_cols));
+        let total_movements = data.movements.len();
         if data.movements.is_empty() {
             movements_table = movements_table.child(render_empty_state(
                 p,
@@ -2048,8 +2474,11 @@ impl Render for ItemDetailView {
                 None,
             ));
         } else {
-            let total = data.movements.len();
-            for (idx, mv) in data.movements.iter().enumerate() {
+            let range = self.movements_pagination.slice_range(total_movements);
+            let slice_end = range.end;
+            for idx in range {
+                let mv = &data.movements[idx];
+                let total = slice_end;
                 let route = match mv.target_location_name.as_deref() {
                     Some(dst) => format!("{} → {dst}", mv.location_name),
                     None => mv.location_name.clone(),
@@ -2160,11 +2589,10 @@ impl Render for ItemDetailView {
             .flex()
             .items_center()
             .gap_2()
-            .child(render_tech_tag(p, sku_tag))
             .child(render_button(
                 p,
                 "btn-item-detail-back",
-                None,
+                Some("btn-item-detail-back".to_string()),
                 "Volver",
                 Some(IconName::ArrowLeft),
                 ButtonVariant::Secondary,
@@ -2186,7 +2614,7 @@ impl Render for ItemDetailView {
                 Some(IconName::ArrowsLeftRight),
                 ButtonVariant::Primary,
                 ButtonSize::Sm,
-                false,
+                !has_positive_stock,
                 cx.listener(|this, _, window, cx| {
                     this.open_transfer_modal(None, cx);
                     this.focus_handle.focus(window, cx);
@@ -2270,14 +2698,37 @@ impl Render for ItemDetailView {
                         "Saldos por ubicación",
                         Some("Existencias actuales y traslados entre ubicaciones del almacén.".into()),
                         balances_cta,
-                        render_table_scroll_wrap(
-                            "detail-balances-scroll",
-                            table_min_width_px(&balance_cols, 0.0),
-                            balances_table.into_any_element(),
-                        )
-                        .into_any_element(),
+                        {
+                            let on_size = self.on_page_size_change.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(render_table_scroll_wrap(
+                                    "detail-balances-scroll",
+                                    table_min_width_px(&balance_cols, 0.0),
+                                    balances_table.into_any_element(),
+                                ))
+                                .child(render_table_pagination(
+                                    p,
+                                    "detail-balances-pagination",
+                                    self.balances_pagination,
+                                    total_balances,
+                                    cx.listener(move |this, page, _, cx| {
+                                        this.balances_pagination.set_page(*page, total_balances);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(move |this, size, window, cx| {
+                                        this.set_page_size(*size, cx);
+                                        if let Some(cb) = &on_size {
+                                            cb(*size, window, cx);
+                                        }
+                                    }),
+                                ))
+                                .into_any_element()
+                        },
                     ))
                     .when(is_expirable, |el| {
+                        let on_size = self.on_page_size_change.clone();
                         el.child(render_section_panel_flush(
                             p,
                             "fefo-batches-section",
@@ -2285,12 +2736,31 @@ impl Render for ItemDetailView {
                             "Lotes FEFO e ingreso con vencimiento",
                             Some("Orden automático por fecha de caducidad más próxima.".into()),
                             batch_cta,
-                            render_table_scroll_wrap(
-                                "detail-batches-scroll",
-                                table_min_width_px(&batch_cols, 0.0),
-                                batches_table.into_any_element(),
-                            )
-                            .into_any_element(),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(render_table_scroll_wrap(
+                                    "detail-batches-scroll",
+                                    table_min_width_px(&batch_cols, 0.0),
+                                    batches_table.into_any_element(),
+                                ))
+                                .child(render_table_pagination(
+                                    p,
+                                    "detail-batches-pagination",
+                                    self.batches_pagination,
+                                    total_batches,
+                                    cx.listener(move |this, page, _, cx| {
+                                        this.batches_pagination.set_page(*page, total_batches);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(move |this, size, window, cx| {
+                                        this.set_page_size(*size, cx);
+                                        if let Some(cb) = &on_size {
+                                            cb(*size, window, cx);
+                                        }
+                                    }),
+                                ))
+                                .into_any_element(),
                         ))
                     })
                     .child(render_section_panel_flush(
@@ -2300,12 +2770,34 @@ impl Render for ItemDetailView {
                         format!("Historial de movimientos ({})", data.movements.len()),
                         Some("Registro cronológico de entradas, salidas y traslados.".into()),
                         None,
-                        render_table_scroll_wrap(
-                            "detail-movements-scroll",
-                            table_min_width_px(&movement_cols, 0.0),
-                            movements_table.into_any_element(),
-                        )
-                        .into_any_element(),
+                        {
+                            let on_size = self.on_page_size_change.clone();
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(render_table_scroll_wrap(
+                                    "detail-movements-scroll",
+                                    table_min_width_px(&movement_cols, 0.0),
+                                    movements_table.into_any_element(),
+                                ))
+                                .child(render_table_pagination(
+                                    p,
+                                    "detail-movements-pagination",
+                                    self.movements_pagination,
+                                    total_movements,
+                                    cx.listener(move |this, page, _, cx| {
+                                        this.movements_pagination.set_page(*page, total_movements);
+                                        cx.notify();
+                                    }),
+                                    cx.listener(move |this, size, window, cx| {
+                                        this.set_page_size(*size, cx);
+                                        if let Some(cb) = &on_size {
+                                            cb(*size, window, cx);
+                                        }
+                                    }),
+                                ))
+                                .into_any_element()
+                        },
                     )),
             )
             .when_some(modal, |root, modal_el| root.child(modal_el))
@@ -2314,7 +2806,13 @@ impl Render for ItemDetailView {
 
 fn spec_cell(p: WarehousePalette, label: &'static str, value: gpui::AnyElement) -> impl IntoElement {
     div()
-        .min_w(px(140.0))
+        .flex_1()
+        .min_w(px(185.0))
+        .p_2p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(p.border_subtle)
+        .bg(p.elevated_bg)
         .flex()
         .flex_col()
         .gap_1()
@@ -2332,6 +2830,8 @@ fn spec_cell(p: WarehousePalette, label: &'static str, value: gpui::AnyElement) 
 
 fn spec_text(p: WarehousePalette, text: &str) -> impl IntoElement {
     div()
+        .min_w_0()
+        .truncate()
         .font_family(FONT_UI)
         .font_features(tabular_nums())
         .text_size(px(TYPE_BODY))
@@ -2339,16 +2839,6 @@ fn spec_text(p: WarehousePalette, text: &str) -> impl IntoElement {
         .font_weight(gpui::FontWeight::MEDIUM)
         .text_color(p.text_primary)
         .child(text.to_string())
-}
-
-fn modal_label(p: WarehousePalette, text: &'static str) -> impl IntoElement {
-    div()
-        .font_family(FONT_UI)
-        .text_size(px(TYPE_CAPTION))
-        .line_height(px(16.0))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
-        .text_color(p.text_secondary)
-        .child(text)
 }
 
 fn asset_status_label(status: AssetStatus) -> &'static str {
@@ -2397,12 +2887,16 @@ fn non_empty(raw: &str) -> Option<String> {
     }
 }
 
-fn is_valid_iso_date(raw: &str) -> bool {
-    let bytes = raw.as_bytes();
-    bytes.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && raw[0..4].parse::<u16>().is_ok()
-        && matches!(raw[5..7].parse::<u8>(), Ok(1..=12))
-        && matches!(raw[8..10].parse::<u8>(), Ok(1..=31))
+fn available_qty_at(data: &ItemDetailData, location_id: Uuid) -> u32 {
+    data.balances
+        .iter()
+        .find(|b| b.location_id == location_id)
+        .map_or(0, |b| b.folded_qty)
+}
+
+fn first_positive_source(data: &ItemDetailData) -> Option<Uuid> {
+    data.balances
+        .iter()
+        .find(|b| b.folded_qty > 0)
+        .map(|b| b.location_id)
 }

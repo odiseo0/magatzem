@@ -9,11 +9,12 @@ use magatzem_core::WorkspacePermissions;
 use uuid::Uuid;
 
 use crate::components::{
-    BannerTone, ButtonSize, ButtonVariant, StatusTone, TableAlign, TableColumn, ToastSink,
-    ToastTone, emit_toast_deferred, infer_toast_tone, normalize_feedback_message, render_banner,
-    render_button, render_feedback_banner, render_kpi_tile, render_page_header,
-    render_section_panel, render_section_panel_flush, render_segmented_tab, render_status_badge,
-    render_table_columns_header, render_table_scroll_wrap, render_tech_tag, table_min_width_px,
+    BannerTone, ButtonSize, ButtonVariant, PageSizeChangeHandler, PaginationState, StatusTone,
+    TableAlign, TableColumn, ToastSink, ToastTone, emit_toast_deferred, infer_toast_tone,
+    normalize_feedback_message, render_banner, render_button, render_empty_state,
+    render_feedback_banner, render_kpi_tile, render_page_header, render_section_panel_flush,
+    render_segmented_tab, render_status_badge, render_table_columns_header,
+    render_table_pagination, render_table_scroll_wrap, render_tech_tag, table_min_width_px,
 };
 use crate::fonts::FONT_UI;
 use crate::icons::IconName;
@@ -155,14 +156,17 @@ pub fn cost_coverage_below_100(raw: &str) -> bool {
         .is_ok_and(|pct| pct.is_finite() && pct < 100.0)
 }
 
-/// Executive Analytics (4 KPIs, Pareto ABC 80/15/5, ROP/EOQ) + offline Starter Templates.
+/// Executive Analytics (4 KPIs, Pareto ABC 80/15/5, ROP/EOQ).
 pub struct AnalyticsView {
     focus_handle: FocusHandle,
     data: AnalyticsData,
+    abc_pagination: PaginationState,
+    rop_pagination: PaginationState,
+    page_size: usize,
     feedback: Option<SharedString>,
     on_toast: Option<ToastSink>,
     on_refresh: Option<RefreshAnalyticsHandler>,
-    on_apply_template: Option<ApplyStarterTemplateHandler>,
+    on_page_size_change: Option<PageSizeChangeHandler>,
 }
 
 impl AnalyticsView {
@@ -170,10 +174,13 @@ impl AnalyticsView {
         Self {
             focus_handle: cx.focus_handle(),
             data,
+            abc_pagination: PaginationState::default(),
+            rop_pagination: PaginationState::default(),
+            page_size: PaginationState::default().page_size,
             feedback: None,
             on_toast: None,
             on_refresh: None,
-            on_apply_template: None,
+            on_page_size_change: None,
         }
     }
 
@@ -190,9 +197,17 @@ impl AnalyticsView {
     }
 
     #[must_use]
-    pub fn with_on_apply_template(mut self, handler: ApplyStarterTemplateHandler) -> Self {
-        self.on_apply_template = Some(handler);
+    pub fn with_on_page_size_change(mut self, handler: PageSizeChangeHandler) -> Self {
+        self.on_page_size_change = Some(handler);
         self
+    }
+
+    pub fn set_page_size(&mut self, page_size: usize, cx: &mut Context<Self>) {
+        let size = page_size.max(1);
+        self.page_size = size;
+        self.abc_pagination.set_page_size(size);
+        self.rop_pagination.set_page_size(size);
+        cx.notify();
     }
 
     #[must_use]
@@ -241,6 +256,8 @@ impl AnalyticsView {
         self.data.kpis = Some(kpis);
         self.data.abc = Some(abc);
         self.data.recommendations = recommendations;
+        self.abc_pagination.page = 1;
+        self.rop_pagination.page = 1;
         cx.notify();
     }
 
@@ -277,6 +294,8 @@ impl AnalyticsView {
 
     pub fn replace_data(&mut self, data: AnalyticsData, cx: &mut Context<Self>) {
         self.data = data;
+        self.abc_pagination.page = 1;
+        self.rop_pagination.page = 1;
         cx.notify();
     }
 
@@ -303,24 +322,6 @@ impl AnalyticsView {
         }
         cx.notify();
     }
-
-    pub fn trigger_apply_template(
-        &mut self,
-        profile: StarterTemplateProfileVm,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.data.permissions.can_manage() {
-            self.set_feedback(
-                Some("Requiere permiso inventory_manage para aplicar plantillas iniciales.".into()),
-                cx,
-            );
-            return;
-        }
-        if let Some(cb) = &self.on_apply_template {
-            cb(profile, window, cx);
-        }
-    }
 }
 
 impl Focusable for AnalyticsView {
@@ -333,7 +334,6 @@ impl Render for AnalyticsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = active_palette(cx);
         let can_analytics = self.data.permissions.can_read_analytics();
-        let can_manage = self.data.permissions.can_manage();
         let is_online = self.data.is_online;
         let window_days = self.data.window_days;
 
@@ -432,16 +432,26 @@ impl Render for AnalyticsView {
 
             if let Some(kpis) = &self.data.kpis {
                 if cost_coverage_below_100(&kpis.cost_coverage_pct) {
+                    let is_zero = kpis
+                        .cost_coverage_pct
+                        .trim()
+                        .parse::<f64>()
+                        .is_ok_and(|pct| pct == 0.0);
+                    let warning_msg = if is_zero {
+                        "Cobertura de costos: 0% — asigna costo unitario a tus artículos en Catálogo para calcular valuaciones y GMROI.".to_string()
+                    } else {
+                        format!(
+                            "Cobertura de costos incompleta (< 100%): {}% — algunas valuaciones/GMROI pueden ser parciales.",
+                            kpis.cost_coverage_pct
+                        )
+                    };
                     panel = panel.child(
                         render_banner(
                             p,
                             Some("analytics-cost-coverage-warning".to_string()),
                             BannerTone::Warning,
                             IconName::Warning,
-                            format!(
-                                "Cobertura de costos incompleta (< 100%): {}% — algunas valuaciones/GMROI pueden ser parciales.",
-                                kpis.cost_coverage_pct
-                            ),
+                            warning_msg,
                         )
                         .id(ElementId::Name("analytics-cost-coverage-warning".into())),
                     );
@@ -533,110 +543,157 @@ impl Render for AnalyticsView {
                     .flex_col()
                     .child(render_table_columns_header(p, &abc_cols));
                 let total = abc.items.len();
-                for (idx, item) in abc.items.iter().enumerate() {
-                    let (st_tone, st_icon, st_label) = if item.is_stockout_or_low_stock {
-                        (StatusTone::Warning, IconName::Warning, "Bajo / Stockout")
-                    } else {
-                        (StatusTone::Ok, IconName::CheckCircle, "Saludable")
-                    };
+                if total == 0 {
                     abc_table = abc_table.child(
                         div()
-                            .id(ElementId::Name(format!("analytics-abc-row-{idx}").into()))
-                            .px_3()
-                            .py_2()
-                            .when(idx + 1 < total, |r| {
-                                r.border_b_1().border_color(p.border_subtle)
-                            })
-                            .hover(move |s| s.bg(p.elevated_bg))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .w(px(64.0))
-                                    .flex_shrink_0()
-                                    .child(render_tech_tag(p, item.class.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(164.0))
-                                    .truncate()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_BODY))
-                                    .line_height(px(24.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(item.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(108.0))
-                                    .flex_shrink_0()
-                                    .truncate()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_secondary)
-                                    .child(item.category.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(76.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_secondary)
-                                    .text_right()
-                                    .child(item.total_outflow_qty.to_string()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_primary)
-                                    .text_right()
-                                    .child(item.consumption_value.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(120.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_muted)
-                                    .text_right()
-                                    .child(format!(
-                                        "{}% / {}%",
-                                        item.value_share_pct, item.cumulative_share_pct
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(152.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_end()
-                                    .child(render_status_badge(
-                                        p,
-                                        st_tone,
-                                        st_icon,
-                                        format!(
-                                            "{st_label} ({}/{})",
-                                            item.current_qty, item.min_stock
-                                        ),
-                                    )),
-                            ),
+                            .id("analytics-abc-empty")
+                            .debug_selector(|| "analytics-abc-empty".to_string())
+                            .child(render_empty_state(
+                                p,
+                                IconName::ChartBar,
+                                "Sin consumos registrados en esta ventana",
+                                Some(
+                                    "Cuando existan salidas de inventario, aquí verás la clasificación Pareto ABC."
+                                        .into(),
+                                ),
+                            )),
                     );
+                } else {
+                    let range = self.abc_pagination.slice_range(total);
+                    let slice_end = range.end;
+                    for idx in range {
+                        let item = &abc.items[idx];
+                        let (st_tone, st_icon, st_label) = if item.is_stockout_or_low_stock {
+                            (StatusTone::Warning, IconName::Warning, "Bajo / Stockout")
+                        } else {
+                            (StatusTone::Ok, IconName::CheckCircle, "Saludable")
+                        };
+                        abc_table = abc_table.child(
+                            div()
+                                .id(ElementId::Name(format!("analytics-abc-row-{idx}").into()))
+                                .px_3()
+                                .py_2()
+                                .when(idx + 1 < slice_end, |r| {
+                                    r.border_b_1().border_color(p.border_subtle)
+                                })
+                                .hover(move |s| s.bg(p.elevated_bg))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .w(px(64.0))
+                                        .flex_shrink_0()
+                                        .child(render_tech_tag(p, item.class.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(164.0))
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(item.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(108.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .child(item.category.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(76.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .text_right()
+                                        .child(item.total_outflow_qty.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_primary)
+                                        .text_right()
+                                        .child(item.consumption_value.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .text_right()
+                                        .child(format!(
+                                            "{}% / {}%",
+                                            item.value_share_pct, item.cumulative_share_pct
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(152.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(render_status_badge(
+                                            p,
+                                            st_tone,
+                                            st_icon,
+                                            format!(
+                                                "{st_label} ({}/{})",
+                                                item.current_qty, item.min_stock
+                                            ),
+                                        )),
+                                ),
+                        );
+                    }
                 }
+
+                let on_size = self.on_page_size_change.clone();
+                let abc_body = div()
+                    .flex()
+                    .flex_col()
+                    .child(render_table_scroll_wrap(
+                        "analytics-abc-scroll",
+                        table_min_width_px(&abc_cols, 0.0),
+                        abc_table.into_any_element(),
+                    ))
+                    .child(render_table_pagination(
+                        p,
+                        "analytics-abc-pagination",
+                        self.abc_pagination,
+                        total,
+                        cx.listener(move |this, page, _, cx| {
+                            this.abc_pagination.set_page(*page, total);
+                            cx.notify();
+                        }),
+                        cx.listener(move |this, size, window, cx| {
+                            this.set_page_size(*size, cx);
+                            if let Some(cb) = &on_size {
+                                cb(*size, window, cx);
+                            }
+                        }),
+                    ))
+                    .into_any_element();
 
                 panel = panel.child(render_section_panel_flush(
                     p,
@@ -659,16 +716,11 @@ impl Render for AnalyticsView {
                         )
                         .into_any_element(),
                     ),
-                    render_table_scroll_wrap(
-                        "analytics-abc-scroll",
-                        table_min_width_px(&abc_cols, 0.0),
-                        abc_table.into_any_element(),
-                    )
-                    .into_any_element(),
+                    abc_body,
                 ));
             }
 
-            if !self.data.recommendations.is_empty() {
+            if self.data.kpis.is_some() || !self.data.recommendations.is_empty() {
                 let rop_cols = [
                     TableColumn::flex("ARTÍCULO", 180.0, TableAlign::Left),
                     TableColumn::fixed("CATEGORÍA", 120.0, TableAlign::Left),
@@ -683,94 +735,140 @@ impl Render for AnalyticsView {
                     .flex_col()
                     .child(render_table_columns_header(p, &rop_cols));
                 let total = self.data.recommendations.len();
-                for (idx, rec) in self.data.recommendations.iter().enumerate() {
-                    let order_text = rec
-                        .recommended_order_qty
-                        .map_or_else(|| "N/D".to_string(), |q| format!("{q} uds"));
+                if total == 0 {
                     rop_table = rop_table.child(
                         div()
-                            .id(ElementId::Name(format!("analytics-rop-row-{idx}").into()))
-                            .px_3()
-                            .py_2()
-                            .when(idx + 1 < total, |r| {
-                                r.border_b_1().border_color(p.border_subtle)
-                            })
-                            .hover(move |s| s.bg(p.elevated_bg))
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(180.0))
-                                    .truncate()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_BODY))
-                                    .line_height(px(24.0))
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
-                                    .child(rec.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(120.0))
-                                    .flex_shrink_0()
-                                    .truncate()
-                                    .font_family(FONT_UI)
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_secondary)
-                                    .child(rec.category.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w(px(96.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_secondary)
-                                    .text_right()
-                                    .child(format!("{}/d", rec.daily_consumption)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(116.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_primary)
-                                    .text_right()
-                                    .child(format!(
-                                        "{} → {}",
-                                        rec.current_min_stock, rec.recommended_min_stock
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w(px(116.0))
-                                    .flex_shrink_0()
-                                    .font_family(FONT_UI)
-                                    .font_features(tabular_nums())
-                                    .text_size(px(TYPE_CAPTION))
-                                    .line_height(px(20.0))
-                                    .text_color(p.text_muted)
-                                    .text_right()
-                                    .child(format!("{} / {}", rec.current_qty, rec.current_par_level)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(132.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .justify_end()
-                                    .child(render_tech_tag(p, order_text)),
-                            ),
+                            .id("analytics-rop-empty")
+                            .debug_selector(|| "analytics-rop-empty".to_string())
+                            .child(render_empty_state(
+                                p,
+                                IconName::Package,
+                                "Sin recomendaciones ROP / EOQ por ahora",
+                                Some(
+                                    "Se necesitan salidas históricas y plazos de entrega para sugerir puntos de reorden."
+                                        .into(),
+                                ),
+                            )),
                     );
+                } else {
+                    let range = self.rop_pagination.slice_range(total);
+                    let slice_end = range.end;
+                    for idx in range {
+                        let rec = &self.data.recommendations[idx];
+                        let order_text = rec
+                            .recommended_order_qty
+                            .map_or_else(|| "N/D".to_string(), |q| format!("{q} uds"));
+                        rop_table = rop_table.child(
+                            div()
+                                .id(ElementId::Name(format!("analytics-rop-row-{idx}").into()))
+                                .px_3()
+                                .py_2()
+                                .when(idx + 1 < slice_end, |r| {
+                                    r.border_b_1().border_color(p.border_subtle)
+                                })
+                                .hover(move |s| s.bg(p.elevated_bg))
+                                .flex()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.0))
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_BODY))
+                                        .line_height(px(24.0))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(rec.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(120.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .font_family(FONT_UI)
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .child(rec.category.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_secondary)
+                                        .text_right()
+                                        .child(format!("{}/d", rec.daily_consumption)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_primary)
+                                        .text_right()
+                                        .child(format!(
+                                            "{} → {}",
+                                            rec.current_min_stock, rec.recommended_min_stock
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .font_family(FONT_UI)
+                                        .font_features(tabular_nums())
+                                        .text_size(px(TYPE_CAPTION))
+                                        .line_height(px(20.0))
+                                        .text_color(p.text_muted)
+                                        .text_right()
+                                        .child(format!("{} / {}", rec.current_qty, rec.current_par_level)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(132.0))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .justify_end()
+                                        .child(render_tech_tag(p, order_text)),
+                                ),
+                        );
+                    }
                 }
+                let on_size = self.on_page_size_change.clone();
+                let rop_body = div()
+                    .flex()
+                    .flex_col()
+                    .child(render_table_scroll_wrap(
+                        "analytics-rop-scroll",
+                        table_min_width_px(&rop_cols, 0.0),
+                        rop_table.into_any_element(),
+                    ))
+                    .child(render_table_pagination(
+                        p,
+                        "analytics-rop-pagination",
+                        self.rop_pagination,
+                        total,
+                        cx.listener(move |this, page, _, cx| {
+                            this.rop_pagination.set_page(*page, total);
+                            cx.notify();
+                        }),
+                        cx.listener(move |this, size, window, cx| {
+                            this.set_page_size(*size, cx);
+                            if let Some(cb) = &on_size {
+                                cb(*size, window, cx);
+                            }
+                        }),
+                    ))
+                    .into_any_element();
                 panel = panel.child(render_section_panel_flush(
                     p,
                     "analytics-rop-card",
@@ -778,58 +876,12 @@ impl Render for AnalyticsView {
                     "Recomendaciones ROP / EOQ",
                     None,
                     None,
-                    render_table_scroll_wrap(
-                        "analytics-rop-scroll",
-                        table_min_width_px(&rop_cols, 0.0),
-                        rop_table.into_any_element(),
-                    )
-                    .into_any_element(),
+                    rop_body,
                 ));
             }
 
             panel.into_any_element()
         };
-
-        let templates_body = if !can_manage {
-            render_banner(
-                p,
-                Some("analytics-templates-denied".to_string()),
-                BannerTone::Info,
-                IconName::ShieldWarning,
-                "Requiere permiso inventory_manage para aplicar una plantilla inicial al almacén.",
-            )
-            .id(ElementId::Name("analytics-templates-denied".into()))
-            .into_any_element()
-        } else {
-            let mut row = div().flex().flex_wrap().gap_2();
-            for profile in StarterTemplateProfileVm::ALL {
-                let tpl_sel = format!("analytics-template-{}", profile.slug());
-                row = row.child(render_button(
-                    p,
-                    ElementId::Name(tpl_sel.clone().into()),
-                    Some(tpl_sel),
-                    profile.label_es(),
-                    Some(IconName::Plus),
-                    ButtonVariant::Secondary,
-                    ButtonSize::Sm,
-                    false,
-                    cx.listener(move |this, _, window, cx| {
-                        this.trigger_apply_template(profile, window, cx);
-                    }),
-                ));
-            }
-            row.into_any_element()
-        };
-
-        let templates_section = render_section_panel(
-            p,
-            "analytics-templates-section",
-            None,
-            "Plantillas iniciales de catálogo",
-            Some("Carga un catálogo base listo para operar según el perfil del negocio.".into()),
-            None,
-            templates_body,
-        );
 
         div()
             .id(ElementId::Name("analytics-view-root".into()))
@@ -844,8 +896,8 @@ impl Render for AnalyticsView {
             .font_family(FONT_UI)
             .child(render_page_header(
                 p,
-                "Analítica ejecutiva y plantillas",
-                Some("KPIs semanales, Pareto ABC 80/15/5, ROP/EOQ (solo lectura con conexión) y plantillas iniciales.".into()),
+                "Analítica ejecutiva",
+                Some("KPIs semanales, Pareto ABC 80/15/5 y ROP/EOQ (solo lectura con conexión).".into()),
                 header_actions,
             ))
             .when(self.on_toast.is_none(), |root| {
@@ -857,6 +909,5 @@ impl Render for AnalyticsView {
                 })
             })
             .child(analytics_section)
-            .child(templates_section)
     }
 }

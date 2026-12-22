@@ -5,13 +5,14 @@
 //!
 //! Source: https://docs.rs/gpui/0.3.0/gpui/fn.deferred.html
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    Anchor, App, AppContext, Context, ElementId, Entity, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    anchored, deferred, div, px,
+    Anchor, App, AppContext, Bounds, Context, ElementId, Entity, FocusHandle, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Styled, Window, anchored, canvas, deferred, div, px,
 };
 
 use crate::components::text_input::{TextInput, TextInputStyle};
@@ -54,7 +55,7 @@ impl ComboboxOption {
     }
 }
 
-fn fold_spanish_diacritics(s: &str) -> String {
+pub(crate) fn fold_spanish_diacritics(s: &str) -> String {
     s.chars()
         .flat_map(|c| c.to_lowercase())
         .map(|c| match c {
@@ -103,6 +104,8 @@ pub struct SearchableCombobox {
     closed_on_mouse_down_out: bool,
     search_input: Entity<TextInput>,
     on_select: Option<SelectCallback>,
+    restore_focus: Option<FocusHandle>,
+    trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
 }
 
 impl SearchableCombobox {
@@ -153,7 +156,15 @@ impl SearchableCombobox {
             closed_on_mouse_down_out: false,
             search_input,
             on_select: None,
+            restore_focus: None,
+            trigger_bounds: Rc::new(Cell::new(None)),
         }
+    }
+
+    #[must_use]
+    pub fn with_restore_focus(mut self, handle: FocusHandle) -> Self {
+        self.restore_focus = Some(handle);
+        self
     }
 
     #[must_use]
@@ -208,6 +219,7 @@ impl SearchableCombobox {
     }
 
     pub fn close(&mut self, cx: &mut Context<Self>) {
+        self.closed_on_mouse_down_out = false;
         if self.open {
             self.open = false;
             cx.notify();
@@ -248,15 +260,21 @@ impl SearchableCombobox {
     fn pick(&mut self, id: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         self.selected_id = id.clone();
         self.open = false;
+        if let Some(handle) = self.restore_focus.clone() {
+            window.focus(&handle, cx);
+        }
         if let Some(cb) = self.on_select.clone() {
             cb(id, window, cx);
         }
         cx.notify();
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.open && event.keystroke.key.eq_ignore_ascii_case("escape") {
             self.open = false;
+            if let Some(handle) = self.restore_focus.clone() {
+                window.focus(&handle, cx);
+            }
             cx.stop_propagation();
             cx.notify();
         }
@@ -275,11 +293,27 @@ impl Render for SearchableCombobox {
             .or_else(|| self.empty_option_label.clone());
         let has_selected = self.selected_id.is_some();
 
-        let query = self.search_input.read(cx).value().to_string();
-        let matches = filter_combobox_options(&self.options, &query);
+        let matches = if self.open {
+            let query = self.search_input.read(cx).value().to_string();
+            filter_combobox_options(&self.options, &query)
+        } else {
+            Vec::new()
+        };
 
+        let trigger_debug_id = format!("{trigger_id}");
+        let trigger_bounds_cell = Rc::clone(&self.trigger_bounds);
+        let trigger_bounds_probe = canvas(
+            move |bounds, _, _| {
+                trigger_bounds_cell.set(Some(bounds));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
         let trigger = div()
             .id(trigger_id)
+            .debug_selector(move || trigger_debug_id.clone())
+            .relative()
             .w_full()
             .min_w(px(180.0))
             .min_h(px(QUICK_ACTION_MIN_PX))
@@ -319,7 +353,8 @@ impl Render for SearchableCombobox {
                     })
                     .child(selected_label.unwrap_or_else(|| self.placeholder.clone())),
             )
-            .child(icon(IconName::MagnifyingGlass, 14.0, p.text_muted));
+            .child(icon(IconName::MagnifyingGlass, 14.0, p.text_muted))
+            .child(trigger_bounds_probe);
 
         let dropdown_id = ElementId::Name(format!("{}-dropdown", self.id).into());
         let list_id = ElementId::Name(format!("{}-list", self.id).into());
@@ -483,34 +518,46 @@ impl Render for SearchableCombobox {
                 }
 
                 wrap.child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(
-                                div()
-                                    .id(dropdown_id)
-                                    .mt_1()
-                                    .min_w(px(280.0))
-                                    .max_w(px(420.0))
-                                    .rounded_md()
-                                    .border_1()
-                                    .border_color(p.border_strong)
-                                    .bg(p.surface_bg)
-                                    .shadow_lg()
-                                    .overflow_hidden()
-                                    .flex()
-                                    .flex_col()
-                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                        this.closed_on_mouse_down_out = true;
-                                        this.close(cx);
-                                    }))
-                                    .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(self.search_input.clone())
-                                    .child(list),
-                            ),
-                    )
-                    .priority(2),
+                    div().relative().w_full().h(px(0.0)).child(
+                        deferred(
+                            anchored()
+                                .anchor(Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(8.0))
+                                .child(
+                                    div()
+                                        .id(dropdown_id)
+                                        .occlude()
+                                        .min_w(px(280.0))
+                                        .max_w(px(420.0))
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(p.border_strong)
+                                        .bg(p.surface_bg)
+                                        .shadow_lg()
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                            let on_trigger = this
+                                                .trigger_bounds
+                                                .get()
+                                                .is_some_and(|b| b.contains(&event.position));
+                                            this.closed_on_mouse_down_out = on_trigger;
+                                            this.open = false;
+                                            if on_trigger
+                                                && let Some(handle) = this.restore_focus.clone()
+                                            {
+                                                window.focus(&handle, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .on_click(|_, _, cx| cx.stop_propagation())
+                                        .child(self.search_input.clone())
+                                        .child(list),
+                                ),
+                        )
+                        .priority(2),
+                    ),
                 )
             })
     }
@@ -601,15 +648,22 @@ mod tests {
             assert!(!c.open);
         });
 
-        // Simulating on_mouse_down_out followed immediately by trigger click must NOT reopen.
+        // Simulating click on trigger during on_mouse_down_out must NOT reopen;
+        // explicit close() clears the guard so the next trigger click opens normally.
         combo.update_in(&mut cx, |c, window, cx| {
             c.toggle_open(window, cx);
             assert!(c.open);
             c.closed_on_mouse_down_out = true;
+            c.open = false;
+            c.toggle_open(window, cx);
+            assert!(!c.open);
+
+            c.toggle_open(window, cx);
+            assert!(c.open);
             c.close(cx);
             assert!(!c.open);
             c.toggle_open(window, cx);
-            assert!(!c.open);
+            assert!(c.open);
         });
     }
 }

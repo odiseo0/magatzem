@@ -2,7 +2,7 @@
 
 **Status:** Approved (2026-12-20)
 **Created:** 2026-12-20
-**Updated:** 2026-12-20
+**Updated:** 2026-12-21
 **Task list:** [todo.md](todo.md)
 **Diagnóstico:** [diagnostico-20261220.md](../diagnostico-20261220.md)
 **Plan backend paralelo:** [P-20261220-01-api-auth-catalog-fixes/plan.md](../../../magatzem-api/tasks/P-20261220-01-api-auth-catalog-fixes/plan.md)
@@ -73,22 +73,22 @@ Phase 5 (Reposición, Recepción, Paginación, Analítica, Admin):
 - [x] C02: Checkpoint Phase 2 (`cargo test -p magatzem-storage -p magatzem-sync -p magatzem-ui --locked`) — *verificado en pruebas automatizadas; pendiente revisión del usuario*
 
 ### Phase 3: Caducables, Traslados, Ficha e Incidencias (`F03`, `F13`, `F18`, `F20`, `F29`, `F30`, `F31`)
-- [ ] T08: Acción `+ Lote` en Tablero para caducables (`F03`) y modal de lote *in-place* en Conteo Rápido (`F18`)
-- [ ] T09: Corrección de carrera/origen en Traslados (`F30`) y rediseño del modal `"Trasladar existencias"` (`F29`)
-- [ ] T10: Rediseño de `"Resumen técnico"` con grilla fluida, miniatura real y metadatos completos (`F31`)
-- [ ] T11: Resolución de discrepancias locales (`F20`), alineación RBAC `inventory_manage` y modal de nota de resolución (`F13`)
-- [ ] C03: Checkpoint Phase 3 (`cargo test --workspace --locked`)
+- [x] T08: Acción `+ Lote` en Tablero para caducables (`F03`) y modal de lote *in-place* en Conteo Rápido (`F18`)
+- [x] T09: Corrección de carrera/origen en Traslados (`F30`) y rediseño del modal `"Trasladar existencias"` (`F29`)
+- [x] T10: Rediseño de `"Resumen técnico"` con grilla fluida, miniatura real y metadatos completos (`F31`)
+- [x] T11: Resolución de discrepancias locales (`F20`), alineación RBAC `inventory_manage` y modal de nota de resolución (`F13`)
+- [x] C03: Checkpoint Phase 3 (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets -- -D warnings`) — *aprobado por el usuario*
 
 ### Phase 4: Catálogo Wizard, Categorías y Ubicaciones Jerárquicas (`F05`, `F08`, `F17`, `F23`–`F27`)
-- [ ] T12: Gestión de categorías configurables (listar, crear, renombrar) y `SearchableCombobox` en formulario (`F23`)
-- [ ] T13: Wizard de altura estable para `"Nuevo artículo"` (`F05`, `F17`), SKU/barcode (`F25`, `F26`, fix `Enter` HID) y copy claro (`F24`, `F27`)
-- [ ] T14: Ubicaciones jerárquicas (`Almacén -> Pasillo -> Estante -> Nivel -> Posición`), `parent_id` y código `P03-E06-N03` (`F08`)
-- [ ] C04: Checkpoint Phase 4 (`cargo test --workspace --locked`)
+- [x] T12: Gestión de categorías configurables (listar, crear, renombrar) y `SearchableCombobox` en formulario (`F23`)
+- [x] T13: Wizard de altura estable para `"Nuevo artículo"` (`F05`, `F17`), SKU/barcode (`F25`, `F26`, fix `Enter` HID) y copy claro (`F24`, `F27`)
+- [x] T14: Ubicaciones jerárquicas (`Almacén -> Pasillo -> Estante -> Nivel -> Posición`), `parent_id` y código `P03-E06-N03` (`F08`)
+- [x] C04: Checkpoint Phase 4 (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets -- -D warnings`) — *aprobado por el usuario*
 
 ### Phase 5: Reposición, Recepción, Paginación Global, Analítica y Administración (`F09`, `F14`, `F15`, `F19`, `F21`, `F22`)
-- [ ] T15: Rediseño de Reposición (`F09`) y Recepción con bandeja/historial propio y contador real (`F19`, `F21`)
-- [ ] T16: Paginación global (20 por defecto, configurable) en las 17 tablas (`F22`), Analítica limpia (`F14`) y menú `•••` en Admin (`F15`)
-- [ ] C05: Checkpoint Final Cliente (`cargo test --workspace --locked`, `cargo clippy --workspace --all-targets`)
+- [x] T15: Rediseño de Reposición (`F09`) y Recepción con bandeja/historial propio y contador real (`F19`, `F21`)
+- [x] T16: Paginación global (20 por defecto, configurable) en las 20 tablas/listas (`F22`), Analítica limpia (`F14`) y menú `•••` en Admin (`F15`)
+- [x] C05: Checkpoint Final Cliente (`cargo test --workspace --locked`: 218 passed, 0 failed, 0 ignored; `cargo clippy --workspace --all-targets -- -D warnings` limpio) — *pendiente revisión del usuario*
 
 ## Risks and Mitigations
 | Risk | Impact | Mitigation |

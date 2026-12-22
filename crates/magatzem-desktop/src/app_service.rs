@@ -9,16 +9,17 @@ use magatzem_core::{
     MovementKind, StockThresholds, WorkspacePermissions, WorkspaceRole,
 };
 use magatzem_storage::{
-    BatchProjection, CycleCountAbcScope, DashboardBundle, DashboardQuery,
-    EnqueueBatchTransitionInput, EnqueueCreateIncidentInput, EnqueueCreateItemInput,
-    EnqueueCreateLocationInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
-    EnqueueExtendedMovementInput, EnqueueMovementInput, EnqueueReceiveRestockLineInput,
-    EnqueueReceiveRestockOrderInput, EnqueueRegisterRfidTagInput, EnqueueResolveIncidentInput,
-    EnqueueRestockOrderItemInput, EnqueueSendRestockOrderInput, EnqueueSubmitCycleCountInput,
-    EnqueueUpdateItemInput, EnqueueUpdateLocationInput, EnqueueUpdateRfidTagInput,
-    EnqueueUpdateSupplierInput, EnqueueUpsertRestockOrderInput, EntityStatus, IncidentStatus,
-    IncidentType, ItemDetailView, ItemProjection, ItemUomProjection, ItemUomWritePayload,
-    LocationProjection, MediaPurpose, OfflineMediaInput, RestockOrderStatus, RfidTagProjection,
+    BatchProjection, CategoryProjection, CycleCountAbcScope, DashboardBundle, DashboardQuery,
+    EnqueueBatchTransitionInput, EnqueueCreateCategoryInput, EnqueueCreateIncidentInput,
+    EnqueueCreateItemInput, EnqueueCreateLocationInput, EnqueueCreateSupplierInput,
+    EnqueueCycleCountLineInput, EnqueueExtendedMovementInput, EnqueueMovementInput,
+    EnqueueReceiveRestockLineInput, EnqueueReceiveRestockOrderInput, EnqueueRegisterRfidTagInput,
+    EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput, EnqueueSendRestockOrderInput,
+    EnqueueSubmitCycleCountInput, EnqueueUpdateCategoryInput, EnqueueUpdateItemInput,
+    EnqueueUpdateLocationInput, EnqueueUpdateRfidTagInput, EnqueueUpdateSupplierInput,
+    EnqueueUpsertRestockOrderInput, EntityStatus, IncidentStatus, IncidentType, ItemDetailView,
+    ItemProjection, ItemUomProjection, ItemUomWritePayload, LocationProjection,
+    META_TABLE_PAGE_SIZE, MediaPurpose, OfflineMediaInput, RestockOrderStatus, RfidTagProjection,
     SnapshotProjection, StarterTemplateProfile, StockBalanceProjection, Storage, StorageError,
     StorageResult, WorkspaceContextProjection,
 };
@@ -27,18 +28,20 @@ use magatzem_sync::{
     validate_oidc_redirect_uri,
 };
 use magatzem_ui::{
-    AnalyticsData, BatchIntakeRequest, CatalogData, CatalogItemUomVm, CatalogItemVm,
-    CatalogLocationVm, CatalogSaveItemRequest, CatalogSaveLocationRequest,
-    CatalogSaveSupplierRequest, CatalogSupplierVm, CreateIncidentRequest, CycleCountData,
-    CycleCountLineVm, DashboardAlertCounts, DashboardData, DashboardLocationOption,
-    DashboardRowViewModel, FailedMediaViewModel, IncidentKindVm, IncidentStatusVm, IncidentVm,
-    IncidentsData, ItemDetailBatchVm, ItemDetailData, ItemDetailLocationBalanceVm,
-    ItemDetailMovementVm, ItemDetailRfidTagVm, PendingReviewViewModel, QuarantineBatchRequest,
+    AnalyticsData, BatchIntakeRequest, CancelRestockOrderRequest, CatalogCategoryVm, CatalogData,
+    CatalogItemUomVm, CatalogItemVm, CatalogLocationVm, CatalogSaveCategoryRequest,
+    CatalogSaveItemRequest, CatalogSaveLocationRequest, CatalogSaveSupplierRequest,
+    CatalogSupplierVm, CreateIncidentRequest, CycleCountData, CycleCountLineVm, DEFAULT_PAGE_SIZE,
+    DashboardAlertCounts, DashboardData, DashboardLocationOption, DashboardRowViewModel,
+    FailedMediaViewModel, IncidentKindVm, IncidentStatusVm, IncidentVm, IncidentsData,
+    ItemDetailBatchVm, ItemDetailData, ItemDetailLocationBalanceVm, ItemDetailMovementVm,
+    ItemDetailRfidTagVm, PAGE_SIZE_OPTIONS, PendingReviewViewModel, QuarantineBatchRequest,
     QuickAdjustRequest, ReceiveOrderRequest, ReceivingData, ReceivingLineVm, ReceivingOrderVm,
-    ReleaseBatchRequest, ResolveIncidentRequest, RestockData, RestockOrderLineVm,
-    RestockOrderStatusVm, RestockOrderVm, RestockSuggestionGroupVm, RestockSuggestionItemVm,
-    RfidTagVm, SaveRestockOrderRequest, SaveRfidTagRequest, SendRestockOrderRequest,
-    StarterTemplateProfileVm, SubmitCycleCountRequest, TransferOutRequest, WorkspaceAdminData,
+    ReleaseBatchRequest, ResolveIncidentRequest, RestockCatalogItemVm, RestockData,
+    RestockOrderLineVm, RestockOrderStatusVm, RestockOrderVm, RestockSuggestionGroupVm,
+    RestockSuggestionItemVm, RestockSupplierVm, RfidTagVm, SaveRestockOrderRequest,
+    SaveRfidTagRequest, SendRestockOrderRequest, StarterTemplateProfileVm, SubmitCycleCountRequest,
+    TransferOutRequest, WorkspaceAdminData,
 };
 use uuid::Uuid;
 
@@ -166,16 +169,25 @@ pub fn format_storage_error(err: &StorageError) -> String {
             available_qty,
             requested_delta,
             ..
-        } => format!(
-            "Saldo insuficiente: disponible {available_qty}, ajuste solicitado {requested_delta}."
-        ),
+        } => {
+            let requested = requested_delta.unsigned_abs();
+            if *available_qty == 0 {
+                format!(
+                    "Saldo insuficiente: no hay existencias disponibles (se solicitaron {requested})."
+                )
+            } else {
+                format!(
+                    "Saldo insuficiente: disponibles {available_qty}, solicitadas {requested}."
+                )
+            }
+        }
         StorageError::BatchRequiredForPositiveAdjustment { .. } => {
             "Los consumibles caducables requieren lote y fecha de caducidad para ingresos positivos."
                 .to_string()
         }
-        StorageError::ForbiddenPermission { permission } => format!(
-            "Sin permiso local ({permission}) para registrar movimientos de stock."
-        ),
+        StorageError::ForbiddenPermission { permission } => {
+            format!("Sin permiso local ({permission}) para realizar esta acción.")
+        }
         StorageError::QuantityOverflow { .. } => {
             "El ajuste excede el límite máximo entero permitido.".to_string()
         }
@@ -487,24 +499,29 @@ impl DesktopAppService {
                 workspace_id: ws_id,
                 item_id: existing_id,
                 expected_version,
-                sku: req.sku,
-                barcode: req.barcode,
+                sku: Some(req.sku),
+                barcode: Some(req.barcode),
                 name: Some(req.name),
-                photo_media_id: req.photo_media_id,
+                photo_media_id: Some(req.photo_media_id),
                 category: Some(req.category),
                 base_unit: Some(req.base_unit),
                 pack_size_note: None,
                 min_stock: Some(req.min_stock),
                 par_level: Some(req.par_level),
                 safety_stock_days: None,
-                preferred_supplier_id: req.preferred_supplier_id,
-                default_location_id: req.default_location_id,
-                asset_status: req.asset_status,
-                maintenance_notes: req.maintenance_notes,
-                next_maintenance_date,
+                ordering_cost: Some(req.ordering_cost),
+                holding_cost_annual: Some(req.holding_cost_annual),
+                preferred_supplier_id: Some(req.preferred_supplier_id),
+                default_location_id: Some(req.default_location_id),
+                asset_status: req.asset_status.map(Some),
+                maintenance_notes: req.asset_status.map(|_| req.maintenance_notes),
+                next_maintenance_date: req.asset_status.map(|_| next_maintenance_date),
+                last_unit_cost: Some(req.last_unit_cost),
+                last_sale_price: Some(req.last_sale_price),
+                currency: Some(req.currency),
                 notes: None,
                 status: None,
-                uoms: (!uoms.is_empty()).then_some(uoms),
+                uoms: Some(uoms),
             })?;
             op.entity_id
         } else {
@@ -523,14 +540,16 @@ impl DesktopAppService {
                 min_stock: req.min_stock,
                 par_level: req.par_level,
                 safety_stock_days: 0,
+                ordering_cost: req.ordering_cost,
+                holding_cost_annual: req.holding_cost_annual,
                 preferred_supplier_id: req.preferred_supplier_id,
                 default_location_id: req.default_location_id,
                 asset_status: req.asset_status,
                 maintenance_notes: req.maintenance_notes,
                 next_maintenance_date,
-                last_unit_cost: None,
-                last_sale_price: None,
-                currency: None,
+                last_unit_cost: req.last_unit_cost,
+                last_sale_price: req.last_sale_price,
+                currency: req.currency,
                 notes: None,
                 uoms,
             })?;
@@ -541,7 +560,42 @@ impl DesktopAppService {
         Ok((item_id, catalog, dashboard))
     }
 
-    /// Enqueues an offline `CreateLocation` or `UpdateLocation`.
+    /// Enqueues an offline `CreateCategory` or `UpdateCategory`.
+    pub fn save_catalog_category(
+        &self,
+        req: CatalogSaveCategoryRequest,
+        local_civil_date: NaiveDate,
+    ) -> StorageResult<(Uuid, CatalogData, DashboardData)> {
+        let mut guard = self.lock_storage()?;
+        let ws_id = self.resolve_workspace_or_err(&guard)?;
+        let cat_id = if let Some(existing_id) = req.existing_category_id {
+            let expected_version = req.expected_version.ok_or_else(|| {
+                StorageError::InvalidInput {
+                    message: "Falta la versión esperada para renombrar la categoría.".to_string(),
+                }
+            })?;
+            let op = guard.enqueue_update_category(EnqueueUpdateCategoryInput {
+                workspace_id: ws_id,
+                category_id: existing_id,
+                expected_version,
+                name: Some(req.name),
+                status: None,
+            })?;
+            op.entity_id
+        } else {
+            let op = guard.enqueue_create_category(EnqueueCreateCategoryInput {
+                workspace_id: ws_id,
+                id: None,
+                name: req.name,
+            })?;
+            op.entity_id
+        };
+        let catalog = read_catalog_data(&guard, ws_id)?;
+        let dashboard = read_dashboard_data(&guard, ws_id, local_civil_date)?;
+        Ok((cat_id, catalog, dashboard))
+    }
+
+    /// Enqueues an offline `CreateLocation` or `UpdateLocation` preserving `parent_id`.
     pub fn save_catalog_location(
         &self,
         req: CatalogSaveLocationRequest,
@@ -559,7 +613,7 @@ impl DesktopAppService {
                 workspace_id: ws_id,
                 location_id: existing_id,
                 expected_version,
-                parent_id: None,
+                parent_id: Some(req.parent_id),
                 name: Some(req.name),
                 code: Some(req.code),
                 location_type: Some(req.location_type),
@@ -572,7 +626,7 @@ impl DesktopAppService {
             let op = guard.enqueue_create_location(EnqueueCreateLocationInput {
                 workspace_id: ws_id,
                 id: None,
-                parent_id: None,
+                parent_id: req.parent_id,
                 name: req.name,
                 code: req.code,
                 location_type: req.location_type,
@@ -673,42 +727,45 @@ impl DesktopAppService {
         Ok((detail, dashboard))
     }
 
+    /// Enqueues an offline batch intake (`purchase_in` + `batchCode` + `expiresAt`) and reloads
+    /// `CycleCountData` + `DashboardData` for in-place Cycle Count submission (`F18`).
+    pub fn apply_batch_intake_for_cycle_count(
+        &self,
+        req: BatchIntakeRequest,
+        selected_location_id: Option<Uuid>,
+        local_civil_date: NaiveDate,
+    ) -> StorageResult<(CycleCountData, DashboardData)> {
+        let mut guard = self.lock_storage()?;
+        let ws_id = self.resolve_workspace_or_err(&guard)?;
+        enqueue_batch_intake_in_storage(&mut guard, ws_id, req)?;
+        let cc = read_cycle_count_data(&guard, ws_id, selected_location_id)?;
+        let dashboard = read_dashboard_data(&guard, ws_id, local_civil_date)?;
+        Ok((cc, dashboard))
+    }
+
+    /// Enqueues an offline batch intake (`purchase_in` + `batchCode` + `expiresAt`) from Dashboard (`F03`).
+    pub fn apply_batch_intake_for_dashboard(
+        &self,
+        req: BatchIntakeRequest,
+        local_civil_date: NaiveDate,
+    ) -> StorageResult<DashboardData> {
+        let mut guard = self.lock_storage()?;
+        let ws_id = self.resolve_workspace_or_err(&guard)?;
+        enqueue_batch_intake_in_storage(&mut guard, ws_id, req)?;
+        read_dashboard_data(&guard, ws_id, local_civil_date)
+    }
+
     /// Enqueues an offline batch intake (`purchase_in` + `batchCode` + `expiresAt`).
     pub fn apply_batch_intake(
         &self,
         req: BatchIntakeRequest,
         local_civil_date: NaiveDate,
     ) -> StorageResult<(ItemDetailData, DashboardData)> {
-        let expires_at = parse_required_iso_date(&req.expires_at, "fecha de caducidad")?;
-        let qty = i32::try_from(req.qty).map_err(|_| StorageError::QuantityOverflow {
-            item_id: req.item_id,
-            location_id: req.location_id,
-            resulting_qty: i64::from(req.qty),
-        })?;
+        let item_id = req.item_id;
         let mut guard = self.lock_storage()?;
         let ws_id = self.resolve_workspace_or_err(&guard)?;
-        guard.enqueue_extended_movement(EnqueueExtendedMovementInput {
-            base: EnqueueMovementInput {
-                workspace_id: ws_id,
-                item_id: req.item_id,
-                location_id: req.location_id,
-                movement_kind: MovementKind::PurchaseIn,
-                capture_method: CaptureMethod::Manual,
-                qty_delta: qty,
-                batch_id: None,
-                reason: req.reason,
-                depends_on: Vec::new(),
-            },
-            target_location_id: None,
-            batch_code: Some(req.batch_code),
-            expires_at: Some(expires_at),
-            rfid_tag_id: None,
-            unit_cost: None,
-            unit_sale_price: None,
-            currency: None,
-            new_asset_status: None,
-        })?;
-        let detail = read_item_detail_data(&guard, ws_id, req.item_id, local_civil_date)?;
+        enqueue_batch_intake_in_storage(&mut guard, ws_id, req)?;
+        let detail = read_item_detail_data(&guard, ws_id, item_id, local_civil_date)?;
         let dashboard = read_dashboard_data(&guard, ws_id, local_civil_date)?;
         Ok((detail, dashboard))
     }
@@ -838,7 +895,7 @@ impl DesktopAppService {
             workspace_id: ws_id,
             incident_id: req.incident_id,
             status: map_incident_status_storage(req.status),
-            notes: req.notes,
+            resolution_note: req.resolution_note,
         })?;
         let incidents = read_incidents_data(&guard, ws_id)?;
         let dashboard = read_dashboard_data(&guard, ws_id, local_civil_date)?;
@@ -852,7 +909,24 @@ impl DesktopAppService {
         read_restock_data(&guard, ws_id)
     }
 
-    /// Enqueues `UpsertRestockOrder` draft and reloads `RestockData`.
+    /// Reads the persisted global table page size (`20 | 50 | 100`, defaulting to `20`).
+    pub fn load_table_page_size(&self) -> StorageResult<usize> {
+        let guard = self.lock_storage()?;
+        let parsed = guard
+            .get_local_meta(META_TABLE_PAGE_SIZE)?
+            .and_then(|raw| raw.trim().parse::<usize>().ok());
+        Ok(normalize_table_page_size(parsed.unwrap_or(DEFAULT_PAGE_SIZE)))
+    }
+
+    /// Persists the global table page size (`20 | 50 | 100`) inside `local_meta`.
+    pub fn save_table_page_size(&self, size: usize) -> StorageResult<usize> {
+        let normalized = normalize_table_page_size(size);
+        let mut guard = self.lock_storage()?;
+        guard.set_local_meta(META_TABLE_PAGE_SIZE, &normalized.to_string())?;
+        Ok(normalized)
+    }
+
+    /// Enqueues `UpsertRestockOrder` draft (create or update) and reloads `RestockData`.
     pub fn save_restock_order(&self, req: SaveRestockOrderRequest) -> StorageResult<RestockData> {
         let mut guard = self.lock_storage()?;
         let ws_id = self.resolve_workspace_or_err(&guard)?;
@@ -860,7 +934,7 @@ impl DesktopAppService {
             .lines
             .into_iter()
             .map(|l| EnqueueRestockOrderItemInput {
-                id: None,
+                id: l.id,
                 item_id: l.item_id,
                 requested_qty: l.requested_qty,
                 destination_location_id: l.destination_location_id,
@@ -872,13 +946,34 @@ impl DesktopAppService {
             .collect();
         guard.enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
             workspace_id: ws_id,
-            order_id: None,
-            supplier_id: req.supplier_id,
+            order_id: req.order_id,
+            supplier_id: Some(req.supplier_id),
             blind_receiving: Some(req.blind_receiving),
-            notes: None,
+            notes: Some(req.notes),
             status: Some(RestockOrderStatus::Draft),
-            expected_version: None,
+            expected_version: req.expected_version,
             items: Some(items),
+        })?;
+        read_restock_data(&guard, ws_id)
+    }
+
+    /// Enqueues `UpsertRestockOrder` cancellation (`status = cancelled`, omitting all patch fields
+    /// so `Sent` orders satisfy the server contract) and reloads `RestockData`.
+    pub fn cancel_restock_order(
+        &self,
+        req: CancelRestockOrderRequest,
+    ) -> StorageResult<RestockData> {
+        let mut guard = self.lock_storage()?;
+        let ws_id = self.resolve_workspace_or_err(&guard)?;
+        guard.enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ws_id,
+            order_id: Some(req.order_id),
+            supplier_id: None,
+            blind_receiving: None,
+            notes: None,
+            status: Some(RestockOrderStatus::Cancelled),
+            expected_version: Some(req.expected_version),
+            items: None,
         })?;
         read_restock_data(&guard, ws_id)
     }
@@ -895,7 +990,7 @@ impl DesktopAppService {
         read_restock_data(&guard, ws_id)
     }
 
-    /// Loads `Sent` / `Receiving` / `Received` orders for Blind Receiving (`ReceivingView`).
+    /// Loads `Sent` / `Receiving` / `Received` / `Cancelled` orders for Receiving (`ReceivingView`).
     pub fn load_receiving_data(&self, selected_order_id: Option<Uuid>) -> StorageResult<ReceivingData> {
         let guard = self.lock_storage()?;
         let ws_id = self.resolve_workspace_or_err(&guard)?;
@@ -952,11 +1047,13 @@ impl DesktopAppService {
         })
     }
 
-    /// Atomically enqueues idempotent `ApplyStarterTemplate` off the GPUI UI thread.
+    /// Atomically enqueues idempotent `ApplyStarterTemplate` off the GPUI UI thread
+    /// and refreshes both `CatalogData` and `DashboardData`.
     pub fn apply_starter_template(
         &self,
         profile: StarterTemplateProfileVm,
-    ) -> StorageResult<CatalogData> {
+        local_civil_date: NaiveDate,
+    ) -> StorageResult<(CatalogData, DashboardData)> {
         let mut guard = self.lock_storage()?;
         let ws_id = self.resolve_workspace_or_err(&guard)?;
         let domain_profile = match profile {
@@ -967,7 +1064,9 @@ impl DesktopAppService {
             StarterTemplateProfileVm::SpareParts => StarterTemplateProfile::SpareParts,
         };
         guard.enqueue_apply_starter_template(ws_id, domain_profile)?;
-        read_catalog_data(&guard, ws_id)
+        let catalog = read_catalog_data(&guard, ws_id)?;
+        let dashboard = read_dashboard_data(&guard, ws_id, local_civil_date)?;
+        Ok((catalog, dashboard))
     }
 
     /// Reads local role, RBAC permissions, and folded `rfid_tags` + reference lists for `WorkspaceAdminView`.
@@ -1111,6 +1210,11 @@ fn map_item_vm(item: ItemProjection, uoms: Vec<ItemUomProjection>) -> CatalogIte
         next_maintenance_date: item
             .next_maintenance_date
             .map(|d| d.format("%Y-%m-%d").to_string()),
+        ordering_cost: item.ordering_cost,
+        holding_cost_annual: item.holding_cost_annual,
+        last_unit_cost: item.last_unit_cost,
+        last_sale_price: item.last_sale_price,
+        currency: item.currency,
         version: item.version,
         uoms: uoms.into_iter().map(map_item_uom_vm).collect(),
     }
@@ -1118,6 +1222,9 @@ fn map_item_vm(item: ItemProjection, uoms: Vec<ItemUomProjection>) -> CatalogIte
 
 fn read_catalog_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<CatalogData> {
     let (role, permissions) = storage.query_workspace_role_permissions(workspace_id)?;
+    let default_currency = storage
+        .query_workspace_default_currency(workspace_id)?
+        .unwrap_or_else(|| "EUR".to_string());
     let mut uom_map = storage.query_catalog_item_uoms(workspace_id)?;
     let items = storage
         .query_catalog_items(workspace_id)?
@@ -1128,12 +1235,22 @@ fn read_catalog_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Cat
             map_item_vm(it, uoms)
         })
         .collect();
+    let categories = storage
+        .query_catalog_categories(workspace_id)?
+        .into_iter()
+        .map(|cat| CatalogCategoryVm {
+            id: cat.id,
+            name: cat.name,
+            version: cat.version,
+        })
+        .collect();
     let locations = storage
         .query_catalog_locations(workspace_id)?
         .into_iter()
         .filter(|loc| loc.status == EntityStatus::Active)
         .map(|loc| CatalogLocationVm {
             id: loc.id,
+            parent_id: loc.parent_id,
             name: loc.name,
             code: loc.code,
             location_type: loc.location_type,
@@ -1159,10 +1276,47 @@ fn read_catalog_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Cat
     Ok(CatalogData {
         role,
         permissions,
+        default_currency,
         items,
+        categories,
         locations,
         suppliers,
     })
+}
+
+fn enqueue_batch_intake_in_storage(
+    storage: &mut Storage,
+    workspace_id: Uuid,
+    req: BatchIntakeRequest,
+) -> StorageResult<()> {
+    let expires_at = parse_required_iso_date(&req.expires_at, "fecha de caducidad")?;
+    let qty = i32::try_from(req.qty).map_err(|_| StorageError::QuantityOverflow {
+        item_id: req.item_id,
+        location_id: req.location_id,
+        resulting_qty: i64::from(req.qty),
+    })?;
+    storage.enqueue_extended_movement(EnqueueExtendedMovementInput {
+        base: EnqueueMovementInput {
+            workspace_id,
+            item_id: req.item_id,
+            location_id: req.location_id,
+            movement_kind: MovementKind::PurchaseIn,
+            capture_method: CaptureMethod::Manual,
+            qty_delta: qty,
+            batch_id: None,
+            reason: req.reason,
+            depends_on: Vec::new(),
+        },
+        target_location_id: None,
+        batch_code: Some(req.batch_code),
+        expires_at: Some(expires_at),
+        rfid_tag_id: None,
+        unit_cost: None,
+        unit_sale_price: None,
+        currency: None,
+        new_asset_status: None,
+    })?;
+    Ok(())
 }
 
 fn read_item_detail_data(
@@ -1192,11 +1346,27 @@ fn read_item_detail_data(
         .list_active_locations(workspace_id)?
         .into_iter()
         .collect::<Vec<_>>();
+    let default_location_name = item.default_location_id.and_then(|loc_id| {
+        all_locations
+            .iter()
+            .find(|(id, _)| *id == loc_id)
+            .map(|(_, name)| name.clone())
+    });
+    let preferred_supplier_name = match item.preferred_supplier_id {
+        Some(sup_id) => storage.query_supplier_name(workspace_id, sup_id)?,
+        None => None,
+    };
+    let item_notes = item.notes.clone();
+    let pack_size_note = item.pack_size_note.clone();
 
     Ok(ItemDetailData {
         item: map_item_vm(item, uoms),
         permissions,
         photo_local_path,
+        default_location_name,
+        preferred_supplier_name,
+        item_notes,
+        pack_size_note,
         total_folded_qty,
         all_locations,
         balances: balances
@@ -1314,6 +1484,7 @@ fn read_incidents_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<I
             item_name: inc.item_id.and_then(|id| item_names.get(&id).cloned()),
             location_name: inc.location_id.and_then(|id| loc_names.get(&id).cloned()),
             notes: inc.notes,
+            resolution_note: inc.resolution_note,
             status: map_incident_status_vm(inc.status),
             photo_media_id: inc.photo_media_id,
             unknown_epc: inc.unknown_epc,
@@ -1377,6 +1548,14 @@ const fn map_restock_status_vm(status: RestockOrderStatus) -> RestockOrderStatus
     }
 }
 
+fn normalize_table_page_size(size: usize) -> usize {
+    if PAGE_SIZE_OPTIONS.contains(&size) {
+        size
+    } else {
+        DEFAULT_PAGE_SIZE
+    }
+}
+
 fn read_restock_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<RestockData> {
     let (_role, permissions) = storage.query_workspace_role_permissions(workspace_id)?;
     let workspace_name = storage
@@ -1387,6 +1566,35 @@ fn read_restock_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Res
         .into_iter()
         .map(|it| (it.id, it))
         .collect();
+    let mut catalog_items: Vec<RestockCatalogItemVm> = items_map
+        .values()
+        .filter(|it| it.status == EntityStatus::Active)
+        .map(|it| RestockCatalogItemVm {
+            id: it.id,
+            name: it.name.clone(),
+            sku: it.sku.clone(),
+            base_unit: it.base_unit,
+            default_location_id: it.default_location_id,
+            preferred_supplier_id: it.preferred_supplier_id,
+            last_unit_cost: it.last_unit_cost.clone(),
+            currency: it.currency.clone(),
+        })
+        .collect();
+    catalog_items.sort_by_key(|a| a.name.to_lowercase());
+
+    let mut suppliers: Vec<RestockSupplierVm> = storage
+        .query_catalog_suppliers(workspace_id)?
+        .into_iter()
+        .filter(|sup| sup.status == EntityStatus::Active)
+        .map(|sup| RestockSupplierVm {
+            id: sup.id,
+            name: sup.name,
+            phone_code: sup.phone_code,
+            phone: sup.phone,
+        })
+        .collect();
+    suppliers.sort_by_key(|a| a.name.to_lowercase());
+
     let suggestion_groups = storage
         .query_restock_suggestions(workspace_id)?
         .into_iter()
@@ -1441,6 +1649,8 @@ fn read_restock_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Res
                         discrepancy_qty: li.discrepancy_qty,
                         base_unit: meta.map_or(CountingUnit::Unit, |m| m.base_unit),
                         destination_location_id: li.destination_location_id,
+                        unit_cost: li.unit_cost,
+                        currency: li.currency,
                     }
                 })
                 .collect(),
@@ -1451,6 +1661,8 @@ fn read_restock_data(storage: &Storage, workspace_id: Uuid) -> StorageResult<Res
         permissions,
         suggestion_groups,
         orders,
+        catalog_items,
+        suppliers,
     })
 }
 
@@ -1460,6 +1672,9 @@ fn read_receiving_data(
     selected_order_id: Option<Uuid>,
 ) -> StorageResult<ReceivingData> {
     let (_role, permissions) = storage.query_workspace_role_permissions(workspace_id)?;
+    let default_currency = storage
+        .query_workspace_default_currency(workspace_id)?
+        .unwrap_or_else(|| "EUR".to_string());
     let locations = storage.list_active_locations(workspace_id)?;
     let default_loc = locations.first().map(|(id, _)| *id);
     let items_map: HashMap<Uuid, ItemProjection> = storage
@@ -1477,6 +1692,7 @@ fn read_receiving_data(
                 RestockOrderStatus::Sent
                     | RestockOrderStatus::Receiving
                     | RestockOrderStatus::Received
+                    | RestockOrderStatus::Cancelled
             )
         })
         .map(|o| ReceivingOrderVm {
@@ -1485,6 +1701,8 @@ fn read_receiving_data(
             status: map_restock_status_vm(o.order.status),
             blind_receiving: o.order.blind_receiving,
             expected_version: o.order.version,
+            ordered_at: o.order.ordered_at,
+            received_at: o.order.received_at,
             lines: o
                 .items
                 .into_iter()
@@ -1492,8 +1710,10 @@ fn read_receiving_data(
                     let meta = items_map.get(&li.item_id);
                     let counted = if o.order.status == RestockOrderStatus::Received {
                         li.counted_qty.unwrap_or(li.received_qty).to_string()
-                    } else if o.order.blind_receiving {
-                        "0".to_string()
+                    } else if o.order.status == RestockOrderStatus::Cancelled
+                        || o.order.blind_receiving
+                    {
+                        String::new()
                     } else {
                         li.requested_qty.to_string()
                     };
@@ -1517,7 +1737,7 @@ fn read_receiving_data(
                             .map(|d| d.format("%Y-%m-%d").to_string())
                             .unwrap_or_default(),
                         unit_cost: li.unit_cost.unwrap_or_default(),
-                        currency: li.currency.unwrap_or_else(|| "EUR".to_string()),
+                        currency: li.currency.unwrap_or_else(|| default_currency.clone()),
                         discrepancy_qty: li.discrepancy_qty,
                         capture_method: CaptureMethod::Manual,
                     }
@@ -1844,7 +2064,18 @@ fn seed_demo_workspace(storage: &mut Storage, local_civil_date: NaiveDate) -> St
                 updated_at: updated_at.clone(),
             },
         ],
-        categories: Vec::new(),
+        categories: ["EPP", "Reactivos", "Logística", "Equipamiento"]
+            .into_iter()
+            .map(|name| CategoryProjection {
+                id: Uuid::now_v7(),
+                workspace_id,
+                name: name.to_string(),
+                status: EntityStatus::Active,
+                version: 1,
+                created_at: updated_at.clone(),
+                updated_at: updated_at.clone(),
+            })
+            .collect(),
         suppliers: Vec::new(),
         items: vec![
             ItemProjection {

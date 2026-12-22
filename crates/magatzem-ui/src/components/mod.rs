@@ -1,4 +1,5 @@
 pub mod badge;
+pub mod batch_intake_modal;
 pub mod button;
 pub mod combobox;
 pub mod filter_bar;
@@ -11,6 +12,7 @@ pub mod text_input;
 pub mod toast;
 
 pub use badge::{StatusTone, render_count_pill, render_status_badge, render_tech_tag};
+pub use batch_intake_modal::{BatchIntakeModal, BatchIntakeModalOpenArgs};
 pub use button::{ButtonSize, ButtonVariant, render_button, render_stepper_button};
 pub use combobox::{ComboboxOption, SearchableCombobox, filter_combobox_options};
 pub use filter_bar::{render_filter_chip, render_segmented_tab};
@@ -20,9 +22,10 @@ pub use input::{
     render_text_field,
 };
 pub use kpi::{KpiClickHandler, render_kpi_tile};
-pub use modal::render_modal;
+pub use modal::{render_fixed_height_modal, render_modal};
 pub use pagination::{
-    DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, PaginationState, render_table_pagination,
+    DEFAULT_PAGE_SIZE, PAGE_SIZE_OPTIONS, PageSizeChangeHandler, PaginationState,
+    render_table_pagination,
 };
 pub use panel::{
     BannerTone, TableAlign, TableColumn, infer_feedback_tone, render_banner, render_empty_state,

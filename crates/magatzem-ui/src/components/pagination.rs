@@ -4,8 +4,12 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{App, Div, ElementId, ParentElement, Styled, Window, div, px};
+
+/// Shared callback emitted when the user changes page size (`20`, `50`, or `100`) on any table.
+pub type PageSizeChangeHandler = Arc<dyn Fn(usize, &mut Window, &mut App) + Send + Sync>;
 
 use crate::components::button::{ButtonSize, ButtonVariant, render_button};
 use crate::components::filter_bar::render_filter_chip;
@@ -105,8 +109,8 @@ pub fn render_table_pagination(
     id: impl Into<ElementId>,
     state: PaginationState,
     total_items: usize,
-    on_page_change: impl Fn(usize, &mut Window, &mut App) + 'static,
-    on_page_size_change: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_page_change: impl Fn(&usize, &mut Window, &mut App) + 'static,
+    on_page_size_change: impl Fn(&usize, &mut Window, &mut App) + 'static,
 ) -> Div {
     let base_id: ElementId = id.into();
     let total_pages = state.total_pages(total_items);
@@ -128,7 +132,7 @@ pub fn render_table_pagination(
             None,
             format!("{size}"),
             state.page_size == size,
-            move |_, window, cx| cb(size, window, cx),
+            move |_, window, cx| cb(&size, window, cx),
         ));
     }
 
@@ -193,7 +197,7 @@ pub fn render_table_pagination(
                             ButtonVariant::Secondary,
                             ButtonSize::Sm,
                             current <= 1,
-                            move |_, window, cx| on_prev(current.saturating_sub(1).max(1), window, cx),
+                            move |_, window, cx| on_prev(&current.saturating_sub(1).max(1), window, cx),
                         ))
                         .child(
                             div()
@@ -213,7 +217,7 @@ pub fn render_table_pagination(
                             ButtonVariant::Secondary,
                             ButtonSize::Sm,
                             current >= total_pages,
-                            move |_, window, cx| on_next((current + 1).min(total_pages), window, cx),
+                            move |_, window, cx| on_next(&(current + 1).min(total_pages), window, cx),
                         )),
                 ),
         )

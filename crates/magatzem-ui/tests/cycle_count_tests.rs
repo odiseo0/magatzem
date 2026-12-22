@@ -8,8 +8,8 @@ use gpui::{
 };
 use magatzem_core::{CaptureMethod, CountingUnit, ItemKind, WorkspacePermissions};
 use magatzem_ui::{
-    CycleCountBatchIntakeTarget, CycleCountData, CycleCountFocusField, CycleCountLineVm,
-    CycleCountView, SubmitCycleCountRequest,
+    BatchIntakeRequest, CycleCountBatchIntakeTarget, CycleCountData, CycleCountFocusField,
+    CycleCountLineVm, CycleCountView, SubmitCycleCountRequest,
 };
 use uuid::Uuid;
 
@@ -272,5 +272,176 @@ async fn cycle_count_mouse_click_syncs_tab_and_ignores_stale_defer_after_replace
     view.read_with(&cx, |v, _| {
         assert_eq!(v.data().selected_location_id, Some(loc_b));
         assert_eq!(v.data().rows[0].counted_text, "4");
+    });
+}
+
+#[gpui::test]
+async fn t08_cycle_count_opens_batch_intake_in_place_and_merges_without_losing_counts(
+    cx: &mut gpui::TestAppContext,
+) {
+    let loc_id = Uuid::now_v7();
+    let item_gloves = Uuid::now_v7();
+    let item_reagent = Uuid::now_v7();
+    let submitted_batches: Arc<Mutex<Vec<BatchIntakeRequest>>> = Arc::new(Mutex::new(Vec::new()));
+    let submitted_cb = Arc::clone(&submitted_batches);
+
+    let data = CycleCountData {
+        permissions: WorkspacePermissions::owner_all(),
+        locations: vec![(loc_id, "Estantería A".to_string())],
+        selected_location_id: Some(loc_id),
+        rows: vec![
+            CycleCountLineVm {
+                item_id: item_gloves,
+                sku: Some("GUA-1".to_string()),
+                barcode: None,
+                name: "Guantes".to_string(),
+                item_kind: ItemKind::Consumable,
+                base_unit: CountingUnit::Box,
+                location_id: loc_id,
+                system_qty: 10,
+                counted_text: "10".to_string(),
+                confirmed: false,
+                capture_method: CaptureMethod::Manual,
+            },
+            CycleCountLineVm {
+                item_id: item_reagent,
+                sku: Some("REA-2".to_string()),
+                barcode: None,
+                name: "Reactivo".to_string(),
+                item_kind: ItemKind::ExpirableConsumable,
+                base_unit: CountingUnit::Bottle,
+                location_id: loc_id,
+                system_qty: 2,
+                counted_text: "5".to_string(),
+                confirmed: false,
+                capture_method: CaptureMethod::Manual,
+            },
+        ],
+    };
+
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    CycleCountView::new(data, cx).with_on_batch_intake(Arc::new(
+                        move |req, _, _| {
+                            submitted_cb.lock().unwrap().push(req);
+                        },
+                    ))
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+    let view = window.root(&mut cx).unwrap();
+
+    // Operator edits row 0 to "13" and confirms it.
+    view.update(&mut cx, |v, cx| {
+        v.set_row_counted_text(0, "13".to_string(), cx);
+    });
+    cx.run_until_parked();
+
+    // Click "Ingresar lote" on expirable row 1 (system=2, counted=5 -> suggested=3).
+    let btn = cx
+        .debug_bounds("cc-open-batch-1")
+        .expect("cc-open-batch-1 must render")
+        .center();
+    cx.simulate_click(btn, Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("in-place-batch-modal").is_some());
+    let batch_modal = view.read_with(&cx, |v, app| {
+        assert!(v.is_batch_intake_modal_open(app));
+        v.batch_intake_modal().clone()
+    });
+    batch_modal.update_in(&mut cx, |m, window, cx| {
+        m.set_draft_fields("LOT-CC-1", "2027-10-01", "3", "Sobrante conteo", cx);
+        assert!(m.submit(window, cx));
+    });
+    cx.run_until_parked();
+
+    let sent = submitted_batches.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].item_id, item_reagent);
+    assert_eq!(sent[0].qty, 3);
+    assert_eq!(sent[0].batch_code, "LOT-CC-1");
+    drop(sent);
+
+    // Simulate reload after batch intake: reagent system_qty rises 2 -> 5.
+    let mut fresh = view.read_with(&cx, |v, _| v.data().clone());
+    fresh.rows[0].counted_text = "10".to_string(); // fresh DB still says 10
+    fresh.rows[1].system_qty = 5;
+    fresh.rows[1].counted_text = "5".to_string();
+
+    view.update(&mut cx, |v, cx| {
+        v.merge_after_batch_intake(fresh, item_reagent, loc_id, cx);
+    });
+    cx.run_until_parked();
+
+    view.read_with(&cx, |v, _| {
+        assert_eq!(v.data().rows[0].counted_text, "13", "other row edits must be preserved");
+        assert_eq!(v.data().rows[1].system_qty, 5);
+        assert_eq!(v.data().rows[1].counted_text, "5");
+    });
+    assert!(cx.debug_bounds("cc-open-batch-1").is_none());
+}
+
+#[gpui::test]
+async fn t16_cycle_count_paginates_preserves_absolute_index_and_blocks_off_page_surplus(
+    cx: &mut gpui::TestAppContext,
+) {
+    let loc_id = Uuid::now_v7();
+    let rows: Vec<CycleCountLineVm> = (0..25)
+        .map(|i| CycleCountLineVm {
+            item_id: Uuid::now_v7(),
+            sku: Some(format!("SKU-{i:02}")),
+            barcode: None,
+            name: format!("Producto {i:02}"),
+            item_kind: if i == 22 {
+                ItemKind::ExpirableConsumable
+            } else {
+                ItemKind::Consumable
+            },
+            base_unit: CountingUnit::Unit,
+            location_id: loc_id,
+            system_qty: 5,
+            counted_text: if i == 22 { "9".to_string() } else { "5".to_string() },
+            confirmed: false,
+            capture_method: CaptureMethod::Manual,
+        })
+        .collect();
+    let data = CycleCountData {
+        permissions: WorkspacePermissions::owner_all(),
+        locations: vec![(loc_id, "Pasillo 1".to_string())],
+        selected_location_id: Some(loc_id),
+        rows,
+    };
+    let window = cx
+        .update(|cx| cx.open_window(Default::default(), |_, cx| cx.new(|cx| CycleCountView::new(data, cx))))
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    let view = window.root(&mut cx).unwrap();
+    cx.run_until_parked();
+
+    // Default page size = 20: row 0 visible, row 22 hidden on page 2.
+    assert!(cx.debug_bounds("cc-qty-input-0").is_some());
+    assert!(cx.debug_bounds("cc-qty-input-22").is_none());
+
+    // Selecting row 22 auto-advances to page 2 and preserves absolute debug selector index 22.
+    view.update(&mut cx, |v, cx| v.select_row(22, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cc-qty-input-0").is_none());
+    assert!(cx.debug_bounds("cc-qty-input-22").is_some());
+    assert!(cx.debug_bounds("cc-open-batch-22").is_some());
+
+    // Returning to page 1 must STILL block submit due to expirable surplus on page 2!
+    view.update_in(&mut cx, |v, window, cx| {
+        v.select_row(0, cx);
+        assert!(!v.submit_cycle_count(window, cx));
     });
 }

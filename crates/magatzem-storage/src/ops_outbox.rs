@@ -1,11 +1,35 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+/// Serde adapter for tri-state JSON patch fields (`None` = omit, `Some(None)` = `null`, `Some(Some(v))` = `v`).
+pub mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T, S>(val: &Option<Option<T>>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        T: Serialize,
+        S: Serializer,
+    {
+        match val {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    where
+        T: Deserialize<'de>,
+        D: Deserializer<'de>,
+    {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
 
 use chrono::NaiveDate;
 use magatzem_core::{
     AssetFieldsInput, AssetStatus, BatchStatus, CaptureMethod, CountingUnit, ItemKind,
     LocationRole, LocationType, MAX_BASE_QTY, OutboxStatus, RfidTagStatus, RfidTagType,
     RfidTargetType, StockThresholds, UomUsageRole, evaluate_cycle_count_line,
-    validate_asset_fields,
+    normalize_decimal_money, validate_asset_fields,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -21,8 +45,8 @@ use crate::outbox::{
     MAX_OUTBOX_DEPENDS_ON, read_folded_balance_parts, validate_depends_on,
 };
 use crate::projector::{
-    BatchProjection, CycleCountAbcScope, EntityStatus, IncidentProjection, IncidentStatus,
-    IncidentType, ItemProjection, ItemUomProjection, LocationProjection,
+    BatchProjection, CategoryProjection, CycleCountAbcScope, EntityStatus, IncidentProjection,
+    IncidentStatus, IncidentType, ItemProjection, ItemUomProjection, LocationProjection,
     RestockOrderItemProjection, RestockOrderProjection, RestockOrderStatus, RfidTagProjection,
     SupplierProjection,
 };
@@ -66,6 +90,29 @@ pub struct ItemUomWritePayload {
     pub usage_role: UomUsageRole,
 }
 
+/// Wire payload for `CreateCategory` (`SyncCreateCategoryPayload`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCategoryPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntityStatus>,
+}
+
+/// Wire payload for `UpdateCategory` (`SyncUpdateCategoryPayload`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCategoryPayload {
+    pub category_id: Uuid,
+    pub expected_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<EntityStatus>,
+}
+
 /// Wire payload for `CreateLocation` (`SyncCreateLocationPayload`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -97,8 +144,12 @@ pub struct CreateLocationPayload {
 pub struct UpdateLocationPayload {
     pub location_id: Uuid,
     pub expected_version: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub parent_id: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub parent_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -226,42 +277,52 @@ pub struct CreateItemPayload {
 pub struct UpdateItemPayload {
     pub item_id: Uuid,
     pub expected_version: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sku: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub barcode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub sku: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub barcode: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub qr_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub photo_media_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub photo_media_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item_kind: Option<ItemKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_unit: Option<CountingUnit>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pack_size_note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub pack_size_note: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_stock: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub par_level: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safety_stock_days: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preferred_supplier_id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default_location_id: Option<Uuid>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub asset_status: Option<AssetStatus>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub maintenance_notes: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_maintenance_date: Option<NaiveDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub ordering_cost: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub holding_cost_annual: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub preferred_supplier_id: Option<Option<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub default_location_id: Option<Option<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub asset_status: Option<Option<AssetStatus>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub maintenance_notes: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub next_maintenance_date: Option<Option<NaiveDate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub last_unit_cost: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub last_sale_price: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub currency: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub notes: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<EntityStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +468,8 @@ pub struct ItemIntentRecord {
     pub version: i64,
     pub updated_at: String,
     pub uoms: Vec<ItemUomIntentRecord>,
+    #[serde(default)]
+    pub uoms_replaced: bool,
 }
 
 /// Optimistic catalog/location/supplier/UOM/RFID projection stored in `local_intents`
@@ -414,6 +477,17 @@ pub struct ItemIntentRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "entityKind", rename_all = "snake_case")]
 pub enum EntityUpsertIntent {
+    Category {
+        id: Uuid,
+        workspace_id: Uuid,
+        name: String,
+        status: EntityStatus,
+        version: i64,
+        created_at: String,
+        updated_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        renamed_from: Option<String>,
+    },
     Location {
         id: Uuid,
         workspace_id: Uuid,
@@ -531,7 +605,8 @@ pub struct EnqueueUpdateLocationInput {
     pub workspace_id: Uuid,
     pub location_id: Uuid,
     pub expected_version: i64,
-    pub parent_id: Option<Uuid>,
+    /// `None` leaves unchanged, `Some(None)` clears parent to root (`null`), `Some(Some(id))` reparents.
+    pub parent_id: Option<Option<Uuid>>,
     pub name: Option<String>,
     pub code: Option<String>,
     pub location_type: Option<LocationType>,
@@ -585,6 +660,8 @@ pub struct EnqueueCreateItemInput {
     pub min_stock: u32,
     pub par_level: u32,
     pub safety_stock_days: u32,
+    pub ordering_cost: Option<String>,
+    pub holding_cost_annual: Option<String>,
     pub preferred_supplier_id: Option<Uuid>,
     pub default_location_id: Option<Uuid>,
     pub asset_status: Option<AssetStatus>,
@@ -597,28 +674,53 @@ pub struct EnqueueCreateItemInput {
     pub uoms: Vec<ItemUomWritePayload>,
 }
 
+/// Input to create an offline workspace category (`CreateCategory`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueCreateCategoryInput {
+    pub workspace_id: Uuid,
+    pub id: Option<Uuid>,
+    pub name: String,
+}
+
+/// Input to rename or change status of an existing category (`UpdateCategory`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnqueueUpdateCategoryInput {
+    pub workspace_id: Uuid,
+    pub category_id: Uuid,
+    pub expected_version: i64,
+    pub name: Option<String>,
+    pub status: Option<EntityStatus>,
+}
+
 /// Input to update an existing catalog item (`UpdateItem`).
+/// Nullable fields use tri-state semantics: `None` = unchanged, `Some(None)` = clear (`null`),
+/// `Some(Some(v))` = set value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueUpdateItemInput {
     pub workspace_id: Uuid,
     pub item_id: Uuid,
     pub expected_version: i64,
-    pub sku: Option<String>,
-    pub barcode: Option<String>,
+    pub sku: Option<Option<String>>,
+    pub barcode: Option<Option<String>>,
     pub name: Option<String>,
-    pub photo_media_id: Option<Uuid>,
+    pub photo_media_id: Option<Option<Uuid>>,
     pub category: Option<String>,
     pub base_unit: Option<CountingUnit>,
-    pub pack_size_note: Option<String>,
+    pub pack_size_note: Option<Option<String>>,
     pub min_stock: Option<u32>,
     pub par_level: Option<u32>,
     pub safety_stock_days: Option<u32>,
-    pub preferred_supplier_id: Option<Uuid>,
-    pub default_location_id: Option<Uuid>,
-    pub asset_status: Option<AssetStatus>,
-    pub maintenance_notes: Option<String>,
-    pub next_maintenance_date: Option<NaiveDate>,
-    pub notes: Option<String>,
+    pub ordering_cost: Option<Option<String>>,
+    pub holding_cost_annual: Option<Option<String>>,
+    pub preferred_supplier_id: Option<Option<Uuid>>,
+    pub default_location_id: Option<Option<Uuid>>,
+    pub asset_status: Option<Option<AssetStatus>>,
+    pub maintenance_notes: Option<Option<String>>,
+    pub next_maintenance_date: Option<Option<NaiveDate>>,
+    pub last_unit_cost: Option<Option<String>>,
+    pub last_sale_price: Option<Option<String>>,
+    pub currency: Option<Option<String>>,
+    pub notes: Option<Option<String>>,
     pub status: Option<EntityStatus>,
     pub uoms: Option<Vec<ItemUomWritePayload>>,
 }
@@ -679,6 +781,164 @@ pub struct EnqueueUpdateRfidTagInput {
 }
 
 impl Storage {
+    /// Atomically enqueues `CreateCategory` + `entity_upsert` intent inside `BEGIN IMMEDIATE`.
+    pub fn enqueue_create_category(
+        &mut self,
+        input: EnqueueCreateCategoryInput,
+    ) -> StorageResult<EnqueuedEntityOperation> {
+        let name = require_trimmed(&input.name, "nombre de categoría")?;
+        if name.len() > 120 {
+            return Err(StorageError::InvalidInput {
+                message: "El nombre de la categoría no puede superar 120 bytes UTF-8.".to_string(),
+            });
+        }
+        let cat_id = resolve_client_uuid_v7(input.id, "category id")?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_manage_in_tx(&tx, input.workspace_id)?;
+
+        let existing = crate::queries::load_folded_categories(&tx, input.workspace_id, true)?;
+        let norm = name.to_lowercase();
+        if existing.iter().any(|c| c.name.trim().to_lowercase() == norm) {
+            return Err(StorageError::InvalidInput {
+                message: format!("Ya existe una categoría llamada «{name}»."),
+            });
+        }
+
+        let now = now_rfc3339_utc();
+        let payload = CreateCategoryPayload {
+            id: Some(cat_id),
+            name: name.clone(),
+            status: Some(EntityStatus::Active),
+        };
+        let intent = EntityUpsertIntent::Category {
+            id: cat_id,
+            workspace_id: input.workspace_id,
+            name,
+            status: EntityStatus::Active,
+            version: 1,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            renamed_from: None,
+        };
+        let op_id = insert_outbox_with_intent_in_tx(
+            &tx,
+            OutboxTarget {
+                action: "CreateCategory",
+                entity_type: "category",
+                entity_id: cat_id,
+                now: &now,
+            },
+            &payload,
+            &[],
+            Some(("entity_upsert", &intent)),
+        )?;
+        tx.commit()?;
+        Ok(EnqueuedEntityOperation {
+            operation_id: op_id,
+            entity_id: cat_id,
+            updated_at: now,
+        })
+    }
+
+    /// Atomically enqueues `UpdateCategory` + `entity_upsert` intent inside `BEGIN IMMEDIATE`.
+    pub fn enqueue_update_category(
+        &mut self,
+        input: EnqueueUpdateCategoryInput,
+    ) -> StorageResult<EnqueuedEntityOperation> {
+        validate_expected_version(input.expected_version)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_manage_in_tx(&tx, input.workspace_id)?;
+
+        let (mut existing, pending_create) =
+            load_folded_category_for_update(&tx, input.workspace_id, input.category_id)?;
+        let mut deps = Vec::new();
+        if let Some(op) = pending_create {
+            push_unique_dep(&mut deps, op)?;
+        }
+
+        let mut changed = false;
+        let mut renamed_from: Option<String> = None;
+        let name_patch = input
+            .name
+            .map(|s| require_trimmed(&s, "nombre de categoría"))
+            .transpose()?;
+        if let Some(ref next_name) = name_patch {
+            if next_name.len() > 120 {
+                return Err(StorageError::InvalidInput {
+                    message: "El nombre de la categoría no puede superar 120 bytes UTF-8."
+                        .to_string(),
+                });
+            }
+            let norm = next_name.to_lowercase();
+            let all = crate::queries::load_folded_categories(&tx, input.workspace_id, true)?;
+            if all
+                .iter()
+                .any(|c| c.id != input.category_id && c.name.trim().to_lowercase() == norm)
+            {
+                return Err(StorageError::InvalidInput {
+                    message: format!("Ya existe una categoría llamada «{next_name}»."),
+                });
+            }
+            if existing.name != *next_name {
+                renamed_from = Some(existing.name.clone());
+                existing.name = next_name.clone();
+                changed = true;
+            }
+        }
+        if let Some(st) = input.status
+            && st != existing.status
+        {
+            existing.status = st;
+            changed = true;
+        }
+        if !changed {
+            return Err(StorageError::InvalidInput {
+                message: "No hay cambios en la categoría para guardar.".to_string(),
+            });
+        }
+
+        let now = now_rfc3339_utc();
+        let payload = UpdateCategoryPayload {
+            category_id: input.category_id,
+            expected_version: input.expected_version,
+            name: name_patch,
+            status: input.status,
+        };
+        let intent = EntityUpsertIntent::Category {
+            id: existing.id,
+            workspace_id: existing.workspace_id,
+            name: existing.name,
+            status: existing.status,
+            version: input.expected_version.saturating_add(1),
+            created_at: existing.created_at,
+            updated_at: now.clone(),
+            renamed_from,
+        };
+        let op_id = insert_outbox_with_intent_in_tx(
+            &tx,
+            OutboxTarget {
+                action: "UpdateCategory",
+                entity_type: "category",
+                entity_id: input.category_id,
+                now: &now,
+            },
+            &payload,
+            &deps,
+            Some(("entity_upsert", &intent)),
+        )?;
+        tx.commit()?;
+        Ok(EnqueuedEntityOperation {
+            operation_id: op_id,
+            entity_id: input.category_id,
+            updated_at: now,
+        })
+    }
+
     /// Atomically enqueues `CreateLocation` + `entity_upsert` intent inside `BEGIN IMMEDIATE`.
     pub fn enqueue_create_location(
         &mut self,
@@ -710,6 +970,7 @@ impl Storage {
             {
                 push_unique_dep(&mut deps, dep_op)?;
             }
+            ensure_location_hierarchy_valid_in_tx(&tx, input.workspace_id, None, parent_id)?;
         }
 
         let now = now_rfc3339_utc();
@@ -786,19 +1047,36 @@ impl Storage {
         let code_patch = input.code.map(|s| require_trimmed(&s, "location code")).transpose()?;
         let rfid_patch = input.rfid_epc.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
 
-        if let Some(parent_id) = input.parent_id {
-            if parent_id == input.location_id {
-                return Err(StorageError::InvalidInput {
-                    message: "location parent_id cannot reference itself".to_string(),
-                });
+        match input.parent_id {
+            Some(Some(parent_id)) => {
+                if parent_id == input.location_id {
+                    return Err(StorageError::InvalidInput {
+                        message: "Una ubicación no puede ser su propia ubicación padre."
+                            .to_string(),
+                    });
+                }
+                if let Some(dep_op) = resolve_active_entity_with_op(
+                    &tx,
+                    "locations_view",
+                    input.workspace_id,
+                    parent_id,
+                )? {
+                    push_unique_dep(&mut deps, dep_op)?;
+                }
+                ensure_location_hierarchy_valid_in_tx(
+                    &tx,
+                    input.workspace_id,
+                    Some(input.location_id),
+                    parent_id,
+                )?;
+                existing.parent_id = Some(parent_id);
+                changed = true;
             }
-            if let Some(dep_op) =
-                resolve_active_entity_with_op(&tx, "locations_view", input.workspace_id, parent_id)?
-            {
-                push_unique_dep(&mut deps, dep_op)?;
+            Some(None) => {
+                existing.parent_id = None;
+                changed = true;
             }
-            existing.parent_id = Some(parent_id);
-            changed = true;
+            None => {}
         }
         if let Some(ref v) = name_patch {
             existing.name = v.clone();
@@ -1107,6 +1385,11 @@ impl Storage {
         if let Some(media_id) = input.photo_media_id {
             append_pending_media_dep_in_tx(&tx, &mut deps, media_id)?;
         }
+        if let Some(cat_op) =
+            find_latest_pending_category_op_in_tx(&tx, input.workspace_id, &category)?
+        {
+            push_unique_dep(&mut deps, cat_op)?;
+        }
 
         let now = now_rfc3339_utc();
         let sku = clean_optional(input.sku);
@@ -1119,9 +1402,25 @@ impl Storage {
         } else {
             None
         };
-        let last_unit_cost = clean_optional(input.last_unit_cost);
-        let last_sale_price = clean_optional(input.last_sale_price);
-        let currency = clean_optional(input.currency);
+        let ordering_cost =
+            clean_optional_decimal_money(input.ordering_cost, "costo por pedido", false)?;
+        let holding_cost_annual = clean_optional_decimal_money(
+            input.holding_cost_annual,
+            "costo anual de mantenimiento",
+            true,
+        )?;
+        let last_unit_cost =
+            clean_optional_decimal_money(input.last_unit_cost, "costo unitario", false)?;
+        let last_sale_price =
+            clean_optional_decimal_money(input.last_sale_price, "precio venta", false)?;
+        let currency = clean_optional_currency(input.currency)?;
+        validate_item_money_currency_coherence(
+            ordering_cost.as_deref(),
+            holding_cost_annual.as_deref(),
+            last_unit_cost.as_deref(),
+            last_sale_price.as_deref(),
+            currency.as_deref(),
+        )?;
         let notes = clean_optional(input.notes);
 
         let mut normalized_uoms = Vec::with_capacity(input.uoms.len());
@@ -1169,8 +1468,8 @@ impl Storage {
             min_stock: Some(thresholds.min_stock()),
             par_level: Some(thresholds.par_level()),
             safety_stock_days: Some(input.safety_stock_days),
-            ordering_cost: None,
-            holding_cost_annual: None,
+            ordering_cost: ordering_cost.clone(),
+            holding_cost_annual: holding_cost_annual.clone(),
             preferred_supplier_id: input.preferred_supplier_id,
             default_location_id: input.default_location_id,
             asset_status,
@@ -1206,8 +1505,8 @@ impl Storage {
                 min_stock: thresholds.min_stock(),
                 par_level: thresholds.par_level(),
                 safety_stock_days: input.safety_stock_days,
-                ordering_cost: None,
-                holding_cost_annual: None,
+                ordering_cost,
+                holding_cost_annual,
                 preferred_supplier_id: input.preferred_supplier_id,
                 default_location_id: input.default_location_id,
                 asset_status,
@@ -1221,6 +1520,7 @@ impl Storage {
                 version: 1,
                 updated_at: now.clone(),
                 uoms: intent_uoms,
+                uoms_replaced: true,
             }),
         };
 
@@ -1272,39 +1572,66 @@ impl Storage {
             .category
             .map(|s| require_trimmed(&s, "item category"))
             .transpose()?;
-        let sku_patch = clean_optional(input.sku);
-        let barcode_patch = clean_optional(input.barcode);
-        let pack_patch = clean_optional(input.pack_size_note);
-        let maint_patch = clean_optional(input.maintenance_notes);
-        let notes_patch = clean_optional(input.notes);
+        let sku_patch = clean_optional_patch(input.sku);
+        let barcode_patch = clean_optional_patch(input.barcode);
+        let pack_patch = clean_optional_patch(input.pack_size_note);
+        let maint_patch = clean_optional_patch(input.maintenance_notes);
+        let ordering_cost_patch =
+            clean_optional_money_patch(input.ordering_cost, "costo por pedido", false)?;
+        let holding_cost_annual_patch = clean_optional_money_patch(
+            input.holding_cost_annual,
+            "costo anual de mantenimiento",
+            true,
+        )?;
+        let last_unit_cost_patch =
+            clean_optional_money_patch(input.last_unit_cost, "costo unitario", false)?;
+        let last_sale_price_patch =
+            clean_optional_money_patch(input.last_sale_price, "precio venta", false)?;
+        let currency_patch = clean_optional_currency_patch(input.currency)?;
+        let notes_patch = clean_optional_patch(input.notes);
 
-        if let Some(ref v) = sku_patch {
-            existing.sku = Some(v.clone());
+        if let Some(ref patch) = sku_patch
+            && existing.sku != *patch
+        {
+            existing.sku = patch.clone();
             changed = true;
         }
-        if let Some(ref v) = barcode_patch {
-            existing.barcode = Some(v.clone());
+        if let Some(ref patch) = barcode_patch
+            && existing.barcode != *patch
+        {
+            existing.barcode = patch.clone();
             changed = true;
         }
         if let Some(ref v) = name_patch {
             existing.name = v.clone();
             changed = true;
         }
-        if let Some(media_id) = input.photo_media_id {
-            append_pending_media_dep_in_tx(&tx, &mut deps, media_id)?;
-            existing.photo_media_id = Some(media_id);
-            changed = true;
+        if let Some(patch) = input.photo_media_id {
+            if let Some(media_id) = patch {
+                append_pending_media_dep_in_tx(&tx, &mut deps, media_id)?;
+            }
+            if existing.photo_media_id != patch {
+                existing.photo_media_id = patch;
+                changed = true;
+            }
         }
         if let Some(ref v) = cat_patch {
             existing.category = v.clone();
             changed = true;
         }
+        if let Some(cat_op) =
+            find_latest_pending_category_op_in_tx(&tx, input.workspace_id, &existing.category)?
+        {
+            push_unique_dep(&mut deps, cat_op)?;
+        }
         if let Some(u) = input.base_unit {
             existing.base_unit = u;
             changed = true;
         }
-        if let Some(ref v) = pack_patch {
-            existing.pack_size_note = Some(v.clone());
+        if let Some(ref patch) = pack_patch
+            && existing.pack_size_note != *patch
+        {
+            existing.pack_size_note = patch.clone();
             changed = true;
         }
         let next_min = input.min_stock.unwrap_or(existing.thresholds.min_stock());
@@ -1317,44 +1644,104 @@ impl Storage {
             existing.safety_stock_days = days;
             changed = true;
         }
-        if let Some(sup_id) = input.preferred_supplier_id {
-            if let Some(dep_op) =
-                resolve_active_entity_with_op(&tx, "suppliers_view", input.workspace_id, sup_id)?
+        if let Some(ref patch) = ordering_cost_patch
+            && existing.ordering_cost != *patch
+        {
+            existing.ordering_cost = patch.clone();
+            changed = true;
+        }
+        if let Some(ref patch) = holding_cost_annual_patch
+            && existing.holding_cost_annual != *patch
+        {
+            existing.holding_cost_annual = patch.clone();
+            changed = true;
+        }
+        if let Some(patch) = input.preferred_supplier_id {
+            if let Some(sup_id) = patch
+                && let Some(dep_op) = resolve_active_entity_with_op(
+                    &tx,
+                    "suppliers_view",
+                    input.workspace_id,
+                    sup_id,
+                )?
             {
                 push_unique_dep(&mut deps, dep_op)?;
             }
-            existing.preferred_supplier_id = Some(sup_id);
-            changed = true;
+            if existing.preferred_supplier_id != patch {
+                existing.preferred_supplier_id = patch;
+                changed = true;
+            }
         }
-        if let Some(loc_id) = input.default_location_id {
-            if let Some(dep_op) =
-                resolve_active_entity_with_op(&tx, "locations_view", input.workspace_id, loc_id)?
+        if let Some(patch) = input.default_location_id {
+            if let Some(loc_id) = patch
+                && let Some(dep_op) = resolve_active_entity_with_op(
+                    &tx,
+                    "locations_view",
+                    input.workspace_id,
+                    loc_id,
+                )?
             {
                 push_unique_dep(&mut deps, dep_op)?;
             }
-            existing.default_location_id = Some(loc_id);
+            if existing.default_location_id != patch {
+                existing.default_location_id = patch;
+                changed = true;
+            }
+        }
+        if let Some(patch) = input.asset_status
+            && existing.asset_status != patch
+        {
+            existing.asset_status = patch;
             changed = true;
         }
-        if let Some(st) = input.asset_status {
-            existing.asset_status = Some(st);
+        if let Some(ref patch) = maint_patch
+            && existing.maintenance_notes != *patch
+        {
+            existing.maintenance_notes = patch.clone();
             changed = true;
         }
-        if let Some(ref v) = maint_patch {
-            existing.maintenance_notes = Some(v.clone());
+        if let Some(patch) = input.next_maintenance_date
+            && existing.next_maintenance_date != patch
+        {
+            existing.next_maintenance_date = patch;
             changed = true;
         }
-        if let Some(dt) = input.next_maintenance_date {
-            existing.next_maintenance_date = Some(dt);
+        if let Some(ref patch) = last_unit_cost_patch
+            && existing.last_unit_cost != *patch
+        {
+            existing.last_unit_cost = patch.clone();
             changed = true;
         }
-        if let Some(ref v) = notes_patch {
-            existing.notes = Some(v.clone());
+        if let Some(ref patch) = last_sale_price_patch
+            && existing.last_sale_price != *patch
+        {
+            existing.last_sale_price = patch.clone();
+            changed = true;
+        }
+        if let Some(ref patch) = currency_patch
+            && existing.currency != *patch
+        {
+            existing.currency = patch.clone();
+            changed = true;
+        }
+        if let Some(ref patch) = notes_patch
+            && existing.notes != *patch
+        {
+            existing.notes = patch.clone();
             changed = true;
         }
         if let Some(st) = input.status {
             existing.status = st;
             changed = true;
         }
+
+        validate_item_money_currency_coherence(
+            existing.ordering_cost.as_deref(),
+            existing.holding_cost_annual.as_deref(),
+            existing.last_unit_cost.as_deref(),
+            existing.last_sale_price.as_deref(),
+            existing.currency.as_deref(),
+        )?;
 
         validate_asset_fields(
             existing.item_kind,
@@ -1366,7 +1753,7 @@ impl Storage {
         )?;
 
         let now = now_rfc3339_utc();
-        let (uoms_payload, intent_uoms) = if let Some(uoms) = input.uoms {
+        let (uoms_payload, intent_uoms, uoms_replaced) = if let Some(uoms) = input.uoms {
             changed = true;
             let mut out_payload = Vec::with_capacity(uoms.len());
             let mut out_intent = Vec::with_capacity(uoms.len());
@@ -1396,9 +1783,9 @@ impl Storage {
                     updated_at: now.clone(),
                 });
             }
-            (Some(out_payload), out_intent)
+            (Some(out_payload), out_intent, true)
         } else {
-            (None, existing_uoms)
+            (None, existing_uoms, false)
         };
 
         if !changed {
@@ -1422,11 +1809,16 @@ impl Storage {
             min_stock: input.min_stock,
             par_level: input.par_level,
             safety_stock_days: input.safety_stock_days,
+            ordering_cost: ordering_cost_patch,
+            holding_cost_annual: holding_cost_annual_patch,
             preferred_supplier_id: input.preferred_supplier_id,
             default_location_id: input.default_location_id,
             asset_status: input.asset_status,
             maintenance_notes: maint_patch,
             next_maintenance_date: input.next_maintenance_date,
+            last_unit_cost: last_unit_cost_patch,
+            last_sale_price: last_sale_price_patch,
+            currency: currency_patch,
             notes: notes_patch,
             status: input.status,
             uoms: uoms_payload,
@@ -1461,9 +1853,10 @@ impl Storage {
                 currency: existing.currency,
                 notes: existing.notes,
                 status: existing.status,
-                version: input.expected_version.saturating_add(1),
+                version: input.expected_version.max(existing.version).saturating_add(1),
                 updated_at: now.clone(),
                 uoms: intent_uoms,
+                uoms_replaced,
             }),
         };
 
@@ -2424,12 +2817,254 @@ fn load_folded_location_for_update(
     }
 
     match (latest, in_view) {
-        (Some((_, loc)), Some(_)) => Ok((loc, None)),
-        (Some((op_id, loc)), None) => Ok((loc, Some(op_id))),
+        (Some((op_id, loc)), _) => Ok((loc, Some(op_id))),
         (None, Some(loc)) => Ok((loc, None)),
         (None, None) => Err(StorageError::NotFound {
             entity: "locations_view",
             id: location_id.to_string(),
+        }),
+    }
+}
+
+const MAX_LOCATION_DEPTH: usize = 64;
+
+fn clean_optional_patch(raw: Option<Option<String>>) -> Option<Option<String>> {
+    raw.map(clean_optional)
+}
+
+fn clean_optional_decimal_money(
+    raw: Option<String>,
+    field: &str,
+    positive_only: bool,
+) -> StorageResult<Option<String>> {
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    normalize_decimal_money(&val, field, positive_only)
+        .map_err(|message| StorageError::InvalidInput { message })
+}
+
+fn clean_optional_money_patch(
+    raw: Option<Option<String>>,
+    field: &str,
+    positive_only: bool,
+) -> StorageResult<Option<Option<String>>> {
+    raw.map(|inner| clean_optional_decimal_money(inner, field, positive_only))
+        .transpose()
+}
+
+fn clean_optional_currency(raw: Option<String>) -> StorageResult<Option<String>> {
+    let Some(val) = clean_optional(raw) else {
+        return Ok(None);
+    };
+    let upper = val.to_ascii_uppercase();
+    if upper.len() != 3 || !upper.chars().all(|ch| ch.is_ascii_uppercase()) {
+        return Err(StorageError::InvalidInput {
+            message: format!("La moneda «{val}» debe ser un código ISO-4217 de 3 letras (ej. EUR)."),
+        });
+    }
+    Ok(Some(upper))
+}
+
+fn clean_optional_currency_patch(
+    raw: Option<Option<String>>,
+) -> StorageResult<Option<Option<String>>> {
+    raw.map(clean_optional_currency).transpose()
+}
+
+fn validate_item_money_currency_coherence(
+    ordering_cost: Option<&str>,
+    holding_cost_annual: Option<&str>,
+    last_unit_cost: Option<&str>,
+    last_sale_price: Option<&str>,
+    currency: Option<&str>,
+) -> StorageResult<()> {
+    let has_money = ordering_cost.is_some()
+        || holding_cost_annual.is_some()
+        || last_unit_cost.is_some()
+        || last_sale_price.is_some();
+    match (has_money, currency.is_some()) {
+        (true, true) | (false, false) => Ok(()),
+        (true, false) => Err(StorageError::InvalidInput {
+            message: "Debes indicar una moneda ISO-4217 (ej. EUR) cuando informas costos o precios."
+                .to_string(),
+        }),
+        (false, true) => Err(StorageError::InvalidInput {
+            message: "No puedes guardar una moneda sin al menos un costo o precio.".to_string(),
+        }),
+    }
+}
+
+fn find_latest_pending_category_op_in_tx(
+    conn: &Connection,
+    workspace_id: Uuid,
+    category_name: &str,
+) -> StorageResult<Option<Uuid>> {
+    let norm = category_name.trim().to_lowercase();
+    if norm.is_empty() {
+        return Ok(None);
+    }
+    let mut latest = None;
+    for (op_id, intent) in load_active_entity_intents(conn)? {
+        if let EntityUpsertIntent::Category {
+            workspace_id: ws,
+            name,
+            renamed_from,
+            ..
+        } = intent
+            && ws == workspace_id
+        {
+            let matches_current = name.trim().to_lowercase() == norm;
+            let matches_old = renamed_from
+                .as_deref()
+                .is_some_and(|old| old.trim().to_lowercase() == norm);
+            if matches_current || matches_old {
+                latest = Some(op_id);
+            }
+        }
+    }
+    Ok(latest)
+}
+
+fn ensure_location_hierarchy_valid_in_tx(
+    conn: &Connection,
+    workspace_id: Uuid,
+    moving_location_id: Option<Uuid>,
+    new_parent_id: Uuid,
+) -> StorageResult<()> {
+    let all = crate::queries::load_folded_locations(conn, workspace_id)?;
+    let mut parent_map: HashMap<Uuid, Option<Uuid>> = HashMap::with_capacity(all.len());
+    let mut children_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    for loc in all {
+        parent_map.insert(loc.id, loc.parent_id);
+        if let Some(pid) = loc.parent_id {
+            children_map.entry(pid).or_default().push(loc.id);
+        }
+    }
+
+    let mut ancestor_depth = 0usize;
+    let mut seen = HashSet::new();
+    let mut cursor = Some(new_parent_id);
+    while let Some(cur) = cursor {
+        if moving_location_id == Some(cur) || !seen.insert(cur) {
+            return Err(StorageError::InvalidInput {
+                message: "La ubicación padre seleccionada crearía un ciclo en la jerarquía."
+                    .to_string(),
+            });
+        }
+        ancestor_depth += 1;
+        if ancestor_depth >= MAX_LOCATION_DEPTH {
+            return Err(StorageError::InvalidInput {
+                message: format!(
+                    "La jerarquía de ubicaciones excede la profundidad máxima permitida ({MAX_LOCATION_DEPTH})."
+                ),
+            });
+        }
+        cursor = parent_map.get(&cur).copied().flatten();
+    }
+
+    let mut subtree_height = 0usize;
+    if let Some(moving_id) = moving_location_id {
+        let mut visited = HashSet::new();
+        let mut stack = vec![(moving_id, 0usize)];
+        while let Some((node, height)) = stack.pop() {
+            if !visited.insert(node) {
+                continue;
+            }
+            if height > subtree_height {
+                subtree_height = height;
+            }
+            if let Some(kids) = children_map.get(&node) {
+                for &kid in kids {
+                    if !visited.contains(&kid) {
+                        stack.push((kid, height + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    if ancestor_depth + 1 + subtree_height > MAX_LOCATION_DEPTH {
+        return Err(StorageError::InvalidInput {
+            message: format!(
+                "La jerarquía de ubicaciones excede la profundidad máxima permitida ({MAX_LOCATION_DEPTH})."
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn load_folded_category_for_update(
+    conn: &Connection,
+    workspace_id: Uuid,
+    category_id: Uuid,
+) -> StorageResult<(CategoryProjection, Option<Uuid>)> {
+    let in_view = conn
+        .query_row(
+            "SELECT name, status, version, created_at, updated_at
+             FROM categories_view
+             WHERE workspace_id = ?1 AND id = ?2",
+            params![workspace_id.to_string(), category_id.to_string()],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            },
+        )
+        .optional()?
+        .map(|row| {
+            Ok::<_, StorageError>(CategoryProjection {
+                id: category_id,
+                workspace_id,
+                name: row.0,
+                status: enum_from_sql("categories_view.status", &row.1)?,
+                version: row.2,
+                created_at: row.3,
+                updated_at: row.4,
+            })
+        })
+        .transpose()?;
+
+    let mut latest: Option<(Uuid, CategoryProjection)> = None;
+    for (op_id, intent) in load_active_entity_intents(conn)? {
+        if let EntityUpsertIntent::Category {
+            id,
+            workspace_id: ws,
+            name,
+            status,
+            version,
+            created_at,
+            updated_at,
+            ..
+        } = intent
+            && ws == workspace_id
+            && id == category_id
+        {
+            latest = Some((
+                op_id,
+                CategoryProjection {
+                    id,
+                    workspace_id: ws,
+                    name,
+                    status,
+                    version,
+                    created_at,
+                    updated_at,
+                },
+            ));
+        }
+    }
+
+    match (latest, in_view) {
+        (Some((op_id, cat)), _) => Ok((cat, Some(op_id))),
+        (None, Some(cat)) => Ok((cat, None)),
+        (None, None) => Err(StorageError::NotFound {
+            entity: "categories_view",
+            id: category_id.to_string(),
         }),
     }
 }
@@ -2515,8 +3150,7 @@ fn load_folded_supplier_for_update(
     }
 
     match (latest, in_view) {
-        (Some((_, sup)), Some(_)) => Ok((sup, None)),
-        (Some((op_id, sup)), None) => Ok((sup, Some(op_id))),
+        (Some((op_id, sup)), _) => Ok((sup, Some(op_id))),
         (None, Some(sup)) => Ok((sup, None)),
         (None, None) => Err(StorageError::NotFound {
             entity: "suppliers_view",
@@ -2614,17 +3248,54 @@ fn load_folded_item_for_update(
         })
         .transpose()?;
 
-    let in_view = view_item.is_some();
-    let mut latest: Option<(Uuid, ItemProjection, Vec<ItemUomIntentRecord>)> = None;
+    let mut latest_op_id: Option<Uuid> = None;
+    let mut folded_item: Option<ItemProjection> = view_item;
+    let mut uom_map: HashMap<Uuid, ItemUomIntentRecord> = HashMap::new();
+    let mut uom_stmt = conn.prepare(
+        "SELECT id, uom_code, uom_label, factor_to_base, barcode, usage_role, version, updated_at
+         FROM item_uoms_view
+         WHERE workspace_id = ?1 AND item_id = ?2",
+    )?;
+    let uom_rows = uom_stmt.query_map(params![workspace_id.to_string(), item_id.to_string()], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, String>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, String>(7)?,
+        ))
+    })?;
+    for r in uom_rows {
+        let row = r?;
+        let uom_id = parse_uuid("item_uoms_view.id", &row.0)?;
+        uom_map.insert(
+            uom_id,
+            ItemUomIntentRecord {
+                id: uom_id,
+                workspace_id,
+                item_id,
+                uom_code: row.1,
+                uom_label: row.2,
+                factor_to_base: crate::db::parse_base_qty("item_uoms_view.factor_to_base", row.3)?,
+                barcode: row.4,
+                usage_role: enum_from_sql("item_uoms_view.usage_role", &row.5)?,
+                version: row.6,
+                updated_at: row.7,
+            },
+        );
+    }
+
     for (op_id, intent) in load_active_entity_intents(conn)? {
-        if let EntityUpsertIntent::Item { item } = intent
-            && item.workspace_id == workspace_id
-            && item.id == item_id
-        {
-            let rec = *item;
-            latest = Some((
-                op_id,
-                ItemProjection {
+        match intent {
+            EntityUpsertIntent::Item { item }
+                if item.workspace_id == workspace_id && item.id == item_id =>
+            {
+                let rec = *item;
+                latest_op_id = Some(op_id);
+                folded_item = Some(ItemProjection {
                     id: rec.id,
                     workspace_id: rec.workspace_id,
                     sku: rec.sku,
@@ -2654,18 +3325,61 @@ fn load_folded_item_for_update(
                     status: rec.status,
                     version: rec.version,
                     updated_at: rec.updated_at,
-                },
-                rec.uoms,
-            ));
+                });
+                if rec.uoms_replaced || !rec.uoms.is_empty() {
+                    uom_map.clear();
+                    for u in rec.uoms {
+                        uom_map.insert(u.id, u);
+                    }
+                }
+            }
+            EntityUpsertIntent::ItemUom { uom }
+                if uom.workspace_id == workspace_id && uom.item_id == item_id =>
+            {
+                uom_map.insert(uom.id, uom);
+            }
+            EntityUpsertIntent::Category {
+                workspace_id: ws,
+                name,
+                renamed_from: Some(old),
+                ..
+            } if ws == workspace_id => {
+                if let Some(ref mut item) = folded_item
+                    && item.category.trim().to_lowercase() == old.trim().to_lowercase()
+                {
+                    item.category = name;
+                    item.version = item.version.saturating_add(1);
+                    latest_op_id = Some(op_id);
+                }
+            }
+            _ => {}
         }
     }
 
-    match (latest, view_item) {
-        (Some((op_id, item, uoms)), _) => {
-            Ok((item, uoms, if in_view { None } else { Some(op_id) }))
+    // Apply pending AssetStatusChange stock_delta intents (parity with load_folded_items_map).
+    if let Some(ref mut item) = folded_item {
+        let mut delta_stmt = conn.prepare(
+            "SELECT i.delta_json FROM local_intents i
+             INNER JOIN sync_outbox o ON o.operation_id = i.operation_id
+             WHERE i.active = 1 AND i.intent_kind = 'stock_delta'
+             ORDER BY o.created_at ASC, o.operation_id ASC",
+        )?;
+        let delta_rows = delta_stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for raw in delta_rows {
+            let intent: crate::outbox::StockDeltaIntent = serde_json::from_str(&raw?)?;
+            if intent.workspace_id == workspace_id
+                && intent.item_id == item_id
+                && intent.movement_kind == magatzem_core::MovementKind::AssetStatusChange
+                && let Some(new_status) = intent.new_asset_status
+            {
+                item.asset_status = Some(new_status);
+            }
         }
-        (None, Some(item)) => Ok((item, Vec::new(), None)),
-        (None, None) => Err(StorageError::NotFound {
+    }
+
+    match folded_item {
+        Some(item) => Ok((item, uom_map.into_values().collect(), latest_op_id)),
+        None => Err(StorageError::NotFound {
             entity: "items_view",
             id: item_id.to_string(),
         }),
@@ -2869,7 +3583,6 @@ fn load_folded_rfid_for_update(
         })
         .transpose()?;
 
-    let in_view = view_tag.is_some();
     let mut latest: Option<(Uuid, RfidTagProjection)> = None;
     for (op_id, intent) in load_active_entity_intents(conn)? {
         if let EntityUpsertIntent::RfidTag {
@@ -2916,7 +3629,7 @@ fn load_folded_rfid_for_update(
     }
 
     match (latest, view_tag) {
-        (Some((op_id, tag)), _) => Ok((tag, if in_view { None } else { Some(op_id) })),
+        (Some((op_id, tag)), _) => Ok((tag, Some(op_id))),
         (None, Some(tag)) => Ok((tag, None)),
         (None, None) => Err(StorageError::NotFound {
             entity: "rfid_tags_view",
@@ -3068,7 +3781,7 @@ pub struct EnqueueResolveIncidentInput {
     pub workspace_id: Uuid,
     pub incident_id: Uuid,
     pub status: IncidentStatus,
-    pub notes: Option<String>,
+    pub resolution_note: Option<String>,
 }
 
 impl Storage {
@@ -3317,12 +4030,19 @@ impl Storage {
                 message: "ResolveIncident requires status 'resolved' or 'dismissed'".to_string(),
             });
         }
-        let notes = clean_optional(input.notes);
+        let resolution_note = clean_optional(input.resolution_note);
+        if let Some(ref note) = resolution_note
+            && note.chars().count() > 2000
+        {
+            return Err(StorageError::InvalidInput {
+                message: "La nota de resolución no puede superar 2000 caracteres.".to_string(),
+            });
+        }
 
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        require_use_in_tx(&tx, input.workspace_id)?;
+        require_manage_in_tx(&tx, input.workspace_id)?;
 
         let mut deps = Vec::new();
         let view_status_raw: Option<String> = tx
@@ -3342,6 +4062,16 @@ impl Storage {
                 && intent.incident.id == input.incident_id
             {
                 current_status = Some(intent.incident.status);
+                if view_status_raw.is_none() {
+                    push_unique_dep(&mut deps, op_id)?;
+                }
+            }
+        }
+        for (op_id, recv) in load_active_restock_receive_intents_with_ops(&tx)? {
+            if recv.workspace_id == input.workspace_id
+                && let Some(disc) = recv.discrepancies.iter().find(|d| d.id == input.incident_id)
+            {
+                current_status = Some(disc.status);
                 if view_status_raw.is_none() {
                     push_unique_dep(&mut deps, op_id)?;
                 }
@@ -3369,15 +4099,15 @@ impl Storage {
         let payload = ResolveIncidentPayload {
             incident_id: input.incident_id,
             status: input.status,
-            notes: notes.clone(),
-            resolution_note: None,
+            notes: None,
+            resolution_note: resolution_note.clone(),
         };
         let intent = IncidentResolveIntent {
             workspace_id: input.workspace_id,
             incident_id: input.incident_id,
             status: input.status,
-            notes,
-            resolution_note: None,
+            notes: None,
+            resolution_note,
             resolved_at: now.clone(),
         };
         let op_id = insert_outbox_with_intent_in_tx(
@@ -3500,12 +4230,12 @@ pub struct RestockOrderItemInputPayload {
 #[serde(rename_all = "camelCase")]
 pub struct UpsertRestockOrderPayload {
     pub order_id: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub supplier_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub supplier_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blind_receiving: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub notes: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<RestockOrderStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3619,14 +4349,16 @@ pub struct EnqueueRestockOrderItemInput {
     pub expires_at: Option<NaiveDate>,
 }
 
-/// Input to atomically create or update a restock order draft (`UpsertRestockOrder`).
+/// Input to atomically create, edit, or cancel a restock order (`UpsertRestockOrder`).
+/// Nullable fields `supplier_id` and `notes` use tri-state semantics (`None` = unchanged,
+/// `Some(None)` = clear to `null`, `Some(Some(v))` = set value).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnqueueUpsertRestockOrderInput {
     pub workspace_id: Uuid,
     pub order_id: Option<Uuid>,
-    pub supplier_id: Option<Uuid>,
+    pub supplier_id: Option<Option<Uuid>>,
     pub blind_receiving: Option<bool>,
-    pub notes: Option<String>,
+    pub notes: Option<Option<String>>,
     pub status: Option<RestockOrderStatus>,
     pub expected_version: Option<i64>,
     pub items: Option<Vec<EnqueueRestockOrderItemInput>>,
@@ -3674,12 +4406,22 @@ impl Storage {
         if let Some(ev) = input.expected_version {
             validate_expected_version(ev)?;
         }
-        let notes = clean_optional(input.notes);
-        if let Some(ref n) = notes
-            && n.chars().count() > 2000
+        if let Some(st) = input.status
+            && !matches!(st, RestockOrderStatus::Draft | RestockOrderStatus::Cancelled)
         {
             return Err(StorageError::InvalidInput {
-                message: "restock order notes exceed 2000 characters".to_string(),
+                message: format!(
+                    "UpsertRestockOrder solo admite estado 'draft' o 'cancelled' (recibido {st:?})."
+                ),
+            });
+        }
+        let notes_patch = clean_optional_patch(input.notes);
+        if let Some(Some(ref n)) = notes_patch
+            && n.len() > 2000
+        {
+            return Err(StorageError::InvalidInput {
+                message: "Las notas del pedido de reposición no pueden superar 2000 bytes."
+                    .to_string(),
             });
         }
 
@@ -3694,20 +4436,72 @@ impl Storage {
 
         let mut deps = Vec::new();
         if let Some(ref ex) = existing {
-            if !matches!(ex.order.status, RestockOrderStatus::Draft) {
+            let Some(ev) = input.expected_version else {
                 return Err(StorageError::InvalidInput {
-                    message: format!("restock order {order_id} is no longer editable"),
+                    message: "Falta expectedVersion para actualizar el pedido de reposición."
+                        .to_string(),
+                });
+            };
+            if ev != ex.order.version {
+                return Err(StorageError::InvalidInput {
+                    message: format!(
+                        "Versión desactualizada del pedido (recibida {ev}, actual {}). Recarga e intenta de nuevo.",
+                        ex.order.version
+                    ),
                 });
             }
-            for op in &ex.pending_ops {
-                push_unique_dep(&mut deps, *op)?;
+            match ex.order.status {
+                RestockOrderStatus::Draft => {}
+                RestockOrderStatus::Sent => {
+                    let is_cancel_only = input.status == Some(RestockOrderStatus::Cancelled)
+                        && input.supplier_id.is_none()
+                        && input.blind_receiving.is_none()
+                        && notes_patch.is_none()
+                        && input.items.is_none();
+                    if !is_cancel_only {
+                        return Err(StorageError::InvalidInput {
+                            message: "Un pedido enviado solo puede cancelarse (sin modificar líneas ni proveedor)."
+                                .to_string(),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(StorageError::InvalidInput {
+                        message: format!(
+                            "El pedido de reposición {order_id} ya no es editable ni cancelable."
+                        ),
+                    });
+                }
+            }
+            if let Some(&last_op) = ex.pending_ops.last() {
+                push_unique_dep(&mut deps, last_op)?;
+            }
+        } else {
+            if input.expected_version.is_some() {
+                return Err(StorageError::InvalidInput {
+                    message: "No se debe enviar expectedVersion al crear un pedido de reposición."
+                        .to_string(),
+                });
+            }
+            if input.status == Some(RestockOrderStatus::Cancelled) {
+                return Err(StorageError::InvalidInput {
+                    message: "No se puede crear un pedido de reposición ya cancelado."
+                        .to_string(),
+                });
+            }
+            if input.items.is_none() {
+                return Err(StorageError::InvalidInput {
+                    message: "Debes incluir al menos un artículo para crear un pedido de reposición."
+                        .to_string(),
+                });
             }
         }
 
-        let effective_supplier = input
-            .supplier_id
-            .or_else(|| existing.as_ref().and_then(|e| e.order.supplier_id));
-        if let Some(sup_id) = input.supplier_id
+        let effective_supplier = match input.supplier_id {
+            Some(sup_opt) => sup_opt,
+            None => existing.as_ref().and_then(|e| e.order.supplier_id),
+        };
+        if let Some(Some(sup_id)) = input.supplier_id
             && let Some(op) =
                 resolve_active_entity_with_op(&tx, "suppliers_view", input.workspace_id, sup_id)?
         {
@@ -3759,6 +4553,19 @@ impl Storage {
                     validate_optional_cost_currency(item.unit_cost, item.currency)?;
                 let line_id = resolve_client_uuid_v7(item.id, "restock order item id")?;
                 let batch_code = clean_optional(item.batch_code);
+                if let Some(ref bc) = batch_code
+                    && bc.len() > 64
+                {
+                    return Err(StorageError::InvalidInput {
+                        message: "El código de lote no puede superar 64 bytes.".to_string(),
+                    });
+                }
+                if batch_code.is_some() != item.expires_at.is_some() {
+                    return Err(StorageError::InvalidInput {
+                        message: "batch_code y expires_at deben enviarse juntos o ambos vacíos."
+                            .to_string(),
+                    });
+                }
 
                 w_list.push(RestockOrderItemInputPayload {
                     id: Some(line_id),
@@ -3798,16 +4605,23 @@ impl Storage {
             .blind_receiving
             .or_else(|| existing.as_ref().map(|e| e.order.blind_receiving))
             .unwrap_or(true);
-        let next_notes = notes.clone().or_else(|| existing.as_ref().and_then(|e| e.order.notes.clone()));
-        let next_version = existing
-            .as_ref()
-            .map_or(1, |e| e.order.version.saturating_add(1));
+        let next_notes = match notes_patch {
+            Some(ref inner) => inner.clone(),
+            None => existing.as_ref().and_then(|e| e.order.notes.clone()),
+        };
+        let next_version = existing.as_ref().map_or(1, |e| {
+            input
+                .expected_version
+                .unwrap_or(e.order.version)
+                .max(e.order.version)
+                .saturating_add(1)
+        });
 
         let payload = UpsertRestockOrderPayload {
             order_id,
             supplier_id: input.supplier_id,
             blind_receiving: input.blind_receiving,
-            notes,
+            notes: notes_patch,
             status: input.status,
             expected_version: input.expected_version,
             items: wire_items,
@@ -3881,8 +4695,8 @@ impl Storage {
         }
 
         let mut deps = Vec::new();
-        for op in &existing.pending_ops {
-            push_unique_dep(&mut deps, *op)?;
+        if let Some(&last_op) = existing.pending_ops.last() {
+            push_unique_dep(&mut deps, last_op)?;
         }
 
         let now = now_rfc3339_utc();
@@ -3969,8 +4783,8 @@ impl Storage {
         }
 
         let mut deps = Vec::new();
-        for op in &existing.pending_ops {
-            push_unique_dep(&mut deps, *op)?;
+        if let Some(&last_op) = existing.pending_ops.last() {
+            push_unique_dep(&mut deps, last_op)?;
         }
 
         let folded_items = crate::queries::load_folded_items_map(&tx, input.workspace_id)?;
@@ -4093,14 +4907,15 @@ impl Storage {
 
             let discrepancy = i32::try_from(line.counted_qty).unwrap_or(i32::MAX)
                 - i32::try_from(order_item.requested_qty).unwrap_or(i32::MAX);
-            if discrepancy != 0 {
+            let discrepancy_incident_id = if discrepancy != 0 {
+                let inc_id = Uuid::now_v7();
                 let prefix = if existing.order.blind_receiving {
                     "Recepción a ciegas"
                 } else {
                     "Recepción de reposición"
                 };
                 discrepancies.push(IncidentProjection {
-                    id: Uuid::now_v7(),
+                    id: inc_id,
                     workspace_id: input.workspace_id,
                     incident_type: IncidentType::QuantityMismatch,
                     item_id: Some(order_item.item_id),
@@ -4111,7 +4926,7 @@ impl Storage {
                     unknown_epc: None,
                     photo_media_id: None,
                     notes: Some(format!(
-                        "{prefix}: contado {} vs solicitado {} (diferencia {:+}).",
+                        "{prefix}: diferencia de cantidad (contado {} vs solicitado {}, diferencia {:+}).",
                         line.counted_qty, order_item.requested_qty, discrepancy
                     )),
                     resolution_note: None,
@@ -4121,7 +4936,10 @@ impl Storage {
                     created_at: now.clone(),
                     resolved_at: None,
                 });
-            }
+                Some(inc_id)
+            } else {
+                None
+            };
 
             let line_op_id = Uuid::now_v7();
             wire_lines.push(ReceiveRestockLineInputPayload {
@@ -4136,7 +4954,7 @@ impl Storage {
                 currency: currency.clone(),
                 capture_method: line.capture_method,
                 operation_id: Some(line_op_id),
-                discrepancy_incident_id: None,
+                discrepancy_incident_id,
             });
             line_receipts.push(RestockReceiveItemReceipt {
                 order_item_id: order_item.id,
@@ -4370,27 +5188,38 @@ pub(crate) fn load_folded_restock_orders(
     Ok(out)
 }
 
-pub(crate) fn load_active_restock_receive_intents(
+pub(crate) fn load_active_restock_receive_intents_with_ops(
     conn: &Connection,
-) -> StorageResult<Vec<RestockReceiveIntent>> {
+) -> StorageResult<Vec<(Uuid, RestockReceiveIntent)>> {
     let mut stmt = conn.prepare(
-        "SELECT i.delta_json
+        "SELECT o.operation_id, i.delta_json
          FROM local_intents i
          INNER JOIN sync_outbox o ON o.operation_id = i.operation_id
          WHERE i.active = 1 AND i.intent_kind = 'restock_receive'
          ORDER BY o.created_at ASC, o.operation_id ASC",
     )?;
-    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
     let mut out = Vec::new();
     for r in rows {
+        let (op_raw, json_raw) = r?;
+        let op_id = parse_uuid("sync_outbox.operation_id", &op_raw)?;
         let intent: RestockReceiveIntent =
-            serde_json::from_str(&r?).map_err(|err| StorageError::InvalidStoredData {
+            serde_json::from_str(&json_raw).map_err(|err| StorageError::InvalidStoredData {
                 context: "local_intents.delta_json",
                 detail: err.to_string(),
             })?;
-        out.push(intent);
+        out.push((op_id, intent));
     }
     Ok(out)
+}
+
+pub(crate) fn load_active_restock_receive_intents(
+    conn: &Connection,
+) -> StorageResult<Vec<RestockReceiveIntent>> {
+    Ok(load_active_restock_receive_intents_with_ops(conn)?
+        .into_iter()
+        .map(|(_, intent)| intent)
+        .collect())
 }
 
 /// Shared aggregation across all multi-item local intent deltas (`cycle_count_submit` + `restock_receive`).
@@ -4458,26 +5287,11 @@ fn validate_optional_cost_currency(
     unit_cost: Option<String>,
     currency: Option<String>,
 ) -> StorageResult<(Option<String>, Option<String>)> {
-    let clean_cost = clean_optional(unit_cost);
-    let clean_cur = clean_optional(currency).map(|c| c.to_ascii_uppercase());
+    let clean_cost = clean_optional_decimal_money(unit_cost, "costo unitario", false)?;
+    let clean_cur = clean_optional_currency(currency)?;
     match (clean_cost, clean_cur) {
         (None, None) => Ok((None, None)),
-        (Some(cost), Some(cur)) => {
-            if cur.len() != 3 || !cur.chars().all(|ch| ch.is_ascii_uppercase()) {
-                return Err(StorageError::InvalidInput {
-                    message: format!("currency '{cur}' must be a 3-letter ISO-4217 code"),
-                });
-            }
-            let parsed: f64 = cost.parse().map_err(|_| StorageError::InvalidInput {
-                message: format!("unit_cost '{cost}' must be a valid decimal number"),
-            })?;
-            if !parsed.is_finite() || parsed < 0.0 {
-                return Err(StorageError::InvalidInput {
-                    message: format!("unit_cost '{cost}' must be >= 0"),
-                });
-            }
-            Ok((Some(cost), Some(cur)))
-        }
+        (Some(cost), Some(cur)) => Ok((Some(cost), Some(cur))),
         _ => Err(StorageError::InvalidInput {
             message: "unit_cost and currency must either both be provided or both omitted"
                 .to_string(),

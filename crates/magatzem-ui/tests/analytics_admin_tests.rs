@@ -6,20 +6,19 @@ use magatzem_core::{
     WorkspaceRole,
 };
 use magatzem_ui::{
-    AbcClassificationVm, AbcSkuRowVm, AdminTab, AnalyticsData, AnalyticsView,
-    AppSection, CreateTokenRequest, CreatedIntegrationTokenVm, ReplenishmentRecommendationVm,
-    RfidTagVm, SaveRfidTagRequest, StarterTemplateProfileVm, UpdateMemberPermsRequest,
-    WeeklyKpisVm, WorkspaceAdminData, WorkspaceAdminView, WorkspaceMemberVm, visible_sections,
+    AbcClassificationVm, AbcSkuRowVm, AdminTab, AnalyticsData, AnalyticsView, AppSection,
+    CatalogData, CatalogView, CreateTokenRequest, CreatedIntegrationTokenVm,
+    ReplenishmentRecommendationVm, RfidTagVm, SaveRfidTagRequest, StarterTemplateProfileVm,
+    UpdateMemberPermsRequest, WeeklyKpisVm, WorkspaceAdminData, WorkspaceAdminView,
+    WorkspaceMemberVm, visible_sections,
 };
 use uuid::Uuid;
 
 #[gpui::test]
-async fn analytics_view_enforces_permissions_warns_partial_cost_coverage_and_applies_templates_offline(
+async fn analytics_view_enforces_permissions_warns_cost_coverage_and_renders_empty_states(
     cx: &mut gpui::TestAppContext,
 ) {
-    let applied: Arc<Mutex<Vec<StarterTemplateProfileVm>>> = Arc::new(Mutex::new(Vec::new()));
     let refreshed: Arc<Mutex<Vec<u32>>> = Arc::new(Mutex::new(Vec::new()));
-    let applied_cb = Arc::clone(&applied);
     let refreshed_cb = Arc::clone(&refreshed);
 
     let denied_data = AnalyticsData {
@@ -41,9 +40,6 @@ async fn analytics_view_enforces_permissions_warns_partial_cost_coverage_and_app
                         .with_on_refresh(Arc::new(move |win_days, _, _| {
                             refreshed_cb.lock().unwrap().push(win_days);
                         }))
-                        .with_on_apply_template(Arc::new(move |profile, _, _| {
-                            applied_cb.lock().unwrap().push(profile);
-                        }))
                 })
             })
         })
@@ -56,9 +52,52 @@ async fn analytics_view_enforces_permissions_warns_partial_cost_coverage_and_app
 
     assert!(cx.debug_bounds("analytics-access-denied").is_some());
     assert!(cx.debug_bounds("analytics-kpis-grid").is_none());
-    assert!(cx.debug_bounds("analytics-templates-denied").is_some());
+    // Starter templates were relocated out of AnalyticsView into CatalogView (F14).
+    assert!(cx.debug_bounds("analytics-templates-denied").is_none());
+    assert!(cx.debug_bounds("analytics-template-hardware_store").is_none());
 
-    // Offline + analytics_read + inventory_manage + partial cost coverage (< 100%)
+    // Offline + analytics_read + empty ABC/ROP history + 0% cost coverage warning.
+    view.update(&mut cx, |v, cx| {
+        v.replace_data(
+            AnalyticsData {
+                permissions: WorkspacePermissions::owner_all(),
+                is_online: false,
+                loading: false,
+                window_days: 90,
+                kpis: Some(WeeklyKpisVm {
+                    currency: "USD".to_string(),
+                    days_of_inventory_on_hand: None,
+                    category_a_stockout_pct: "0.00".to_string(),
+                    dead_stock_count: 0,
+                    dead_stock_value: "0.00".to_string(),
+                    gmroi: None,
+                    cost_coverage_pct: "0.00".to_string(),
+                }),
+                abc: Some(AbcClassificationVm {
+                    window_days: 90,
+                    currency: "USD".to_string(),
+                    total_consumption_value: "0.00".to_string(),
+                    total_skus: 0,
+                    class_a_count: 0,
+                    class_b_count: 0,
+                    class_c_count: 0,
+                    items: Vec::new(),
+                }),
+                recommendations: Vec::new(),
+                error_banner: None,
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("analytics-offline-notice").is_some());
+    assert!(cx.debug_bounds("analytics-cost-coverage-warning").is_some());
+    assert!(cx.debug_bounds("analytics-kpis-grid").is_some());
+    assert!(cx.debug_bounds("analytics-abc-empty").is_some());
+    assert!(cx.debug_bounds("analytics-rop-empty").is_some());
+
+    // Populate ABC & ROP items and verify online refresh triggers 180-day window.
     let item_id = Uuid::now_v7();
     view.update(&mut cx, |v, cx| {
         v.replace_data(
@@ -120,22 +159,16 @@ async fn analytics_view_enforces_permissions_warns_partial_cost_coverage_and_app
     });
     cx.run_until_parked();
 
-    assert!(cx.debug_bounds("analytics-offline-notice").is_some());
-    assert!(cx.debug_bounds("analytics-cost-coverage-warning").is_some());
-    assert!(cx.debug_bounds("analytics-kpis-grid").is_some());
     assert!(cx.debug_bounds("analytics-abc-card").is_some());
     assert!(cx.debug_bounds("analytics-rop-card").is_some());
+    assert!(cx.debug_bounds("analytics-abc-empty").is_none());
+    assert!(cx.debug_bounds("analytics-rop-empty").is_none());
 
-    // Offline refresh does not invoke online handler; offline Starter Template DOES invoke callback.
-    let btn_tpl = cx.debug_bounds("analytics-template-hardware_store").unwrap().center();
-    cx.simulate_mouse_down(btn_tpl, gpui::MouseButton::Left, gpui::Modifiers::none());
-    cx.simulate_mouse_up(btn_tpl, gpui::MouseButton::Left, gpui::Modifiers::none());
+    // Offline refresh does not invoke online handler.
     let btn_ref = cx.debug_bounds("analytics-refresh-btn").unwrap().center();
     cx.simulate_mouse_down(btn_ref, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.simulate_mouse_up(btn_ref, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
-
-    assert_eq!(applied.lock().unwrap().as_slice(), &[StarterTemplateProfileVm::HardwareStore]);
     assert!(refreshed.lock().unwrap().is_empty());
 
     // Online refresh works for 180-day window.
@@ -148,6 +181,54 @@ async fn analytics_view_enforces_permissions_warns_partial_cost_coverage_and_app
     cx.simulate_mouse_up(btn_180, gpui::MouseButton::Left, gpui::Modifiers::none());
     cx.run_until_parked();
     assert_eq!(refreshed.lock().unwrap().as_slice(), &[180]);
+}
+
+#[gpui::test]
+async fn catalog_view_starter_templates_modal_applies_profile(cx: &mut gpui::TestAppContext) {
+    let applied: Arc<Mutex<Vec<StarterTemplateProfileVm>>> = Arc::new(Mutex::new(Vec::new()));
+    let applied_cb = Arc::clone(&applied);
+    let data = CatalogData {
+        role: WorkspaceRole::Owner,
+        permissions: WorkspacePermissions::owner_all(),
+        ..CatalogData::default()
+    };
+    let window = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |_, cx| {
+                cx.new(|cx| {
+                    CatalogView::new(data, cx).with_on_apply_template(Arc::new(
+                        move |profile, _, _| {
+                            applied_cb.lock().unwrap().push(profile);
+                        },
+                    ))
+                })
+            })
+        })
+        .await
+        .unwrap();
+
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.run_until_parked();
+
+    let btn_tpl = cx.debug_bounds("btn-catalog-templates").unwrap().center();
+    cx.simulate_mouse_down(btn_tpl, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(btn_tpl, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("catalog-templates-modal").is_some());
+    let btn_hw = cx
+        .debug_bounds("catalog-template-hardware_store")
+        .unwrap()
+        .center();
+    cx.simulate_mouse_down(btn_hw, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(btn_hw, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+
+    assert!(cx.debug_bounds("catalog-templates-modal").is_none());
+    assert_eq!(
+        applied.lock().unwrap().as_slice(),
+        &[StarterTemplateProfileVm::HardwareStore]
+    );
 }
 
 #[gpui::test]
@@ -230,9 +311,69 @@ async fn workspace_admin_view_isolates_owner_reveals_token_once_and_handles_rfid
     cx.run_until_parked();
     assert!(cx.debug_bounds("admin-owner-only-denied").is_some());
 
-    // Switch to Owner + online: can create token and copy plaintext secret once.
+    // Switch to Owner + online: test ••• RBAC modal for Member and protection for Owner (F15).
+    let owner_uid = Uuid::now_v7();
     view.update(&mut cx, |v, cx| {
         v.set_shell_context(WorkspaceRole::Owner, WorkspacePermissions::owner_all(), true, cx);
+        v.select_tab(AdminTab::Members, cx);
+        v.set_members(
+            vec![
+                WorkspaceMemberVm {
+                    id: Uuid::now_v7(),
+                    user_id: member_uid,
+                    email: "op@magatzem.local".to_string(),
+                    full_name: "Operador".to_string(),
+                    role: WorkspaceRole::Member,
+                    permissions: WorkspacePermissions::none(),
+                    status: "active".to_string(),
+                    version: 1,
+                },
+                WorkspaceMemberVm {
+                    id: Uuid::now_v7(),
+                    user_id: owner_uid,
+                    email: "owner@magatzem.local".to_string(),
+                    full_name: "Propietario".to_string(),
+                    role: WorkspaceRole::Owner,
+                    permissions: WorkspacePermissions::owner_all(),
+                    status: "active".to_string(),
+                    version: 1,
+                },
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Owner cannot be edited via modal or direct toggle.
+    view.update_in(&mut cx, |v, window, cx| {
+        v.open_member_perms_modal(owner_uid, cx);
+        assert!(v.active_member_menu_user_id().is_none());
+        v.trigger_toggle_member_permission(owner_uid, "inventory_read", window, cx);
+    });
+    assert!(member_updates.lock().unwrap().is_empty());
+
+    // Member opens ••• modal and toggles inventory_read.
+    let menu_btn = cx.debug_bounds("admin-member-menu-0").unwrap().center();
+    cx.simulate_mouse_down(menu_btn, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(menu_btn, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("admin-member-perms-modal").is_some());
+
+    let toggle_btn = cx.debug_bounds("admin-perm-toggle-read").unwrap().center();
+    cx.simulate_mouse_down(toggle_btn, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.simulate_mouse_up(toggle_btn, gpui::MouseButton::Left, gpui::Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(member_updates.lock().unwrap().len(), 1);
+    assert_eq!(member_updates.lock().unwrap()[0].user_id, member_uid);
+    assert!(member_updates.lock().unwrap()[0].permissions.can_read());
+
+    view.update(&mut cx, |v, cx| v.close_member_perms_modal(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("admin-member-perms-modal").is_none());
+
+    // Switch to Tokens tab: can create token and copy plaintext secret once.
+    view.update(&mut cx, |v, cx| {
+        v.select_tab(AdminTab::Tokens, cx);
         v.set_token_name_and_scopes(
             "Arco UHF Norte".to_string(),
             vec!["rfid:ingest".to_string()],

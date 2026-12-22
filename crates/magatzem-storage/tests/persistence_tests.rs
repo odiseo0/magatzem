@@ -10,13 +10,15 @@ use magatzem_core::{
 use magatzem_storage::{
     BatchProjection, CategoryProjection, CycleCountAbcScope, CycleCountProjection,
     CycleCountStatus, DashboardQuery,
-    EnqueueCreateIncidentInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
+    EnqueueCreateCategoryInput, EnqueueCreateIncidentInput, EnqueueCreateItemInput,
+    EnqueueCreateLocationInput, EnqueueCreateSupplierInput, EnqueueCycleCountLineInput,
     EnqueueMovementInput, EnqueueOutboxInput, EnqueueReceiveRestockLineInput,
     EnqueueReceiveRestockOrderInput, EnqueueResolveIncidentInput, EnqueueRestockOrderItemInput,
-    EnqueueSendRestockOrderInput, EnqueueSubmitCycleCountInput, EnqueueUpdateItemInput,
+    EnqueueSendRestockOrderInput, EnqueueSubmitCycleCountInput, EnqueueUpdateCategoryInput,
+    EnqueueUpdateItemInput, EnqueueUpdateLocationInput, EnqueueUpdateSupplierInput,
     EnqueueUpsertRestockOrderInput, EntityStatus, IncidentProjection, IncidentStatus, IncidentType,
     ItemProjection, ItemUomProjection, LocationProjection, META_BOUND_WORKSPACE_ID,
-    META_DEVICE_ID, META_LAST_SSE_EVENT_ID, MediaPurpose, MediaUploadStatus, MovementProjection,
+    META_DEVICE_ID, META_LAST_SSE_EVENT_ID, META_TABLE_PAGE_SIZE, MediaPurpose, MediaUploadStatus, MovementProjection,
     OfflineMediaInput, RestockOrderItemProjection, RestockOrderProjection, RestockOrderStatus,
     RfidTagProjection, SnapshotProjection, StockBalanceProjection, Storage, StorageError,
     SupplierProjection, SyncChangeEntity, SyncReceiptResolution, WorkspaceContextProjection,
@@ -1057,7 +1059,7 @@ fn multi_location_unlocated_zero_stock_and_inactive_batches_remain_consistent() 
 #[test]
 fn schema_version_receipt_workspace_guard_and_duplicate_location_name_tie_breaker() {
     let mut storage = Storage::open_in_memory().unwrap();
-    assert_eq!(storage.schema_version().unwrap(), 5);
+    assert_eq!(storage.schema_version().unwrap(), 6);
 
     let ids = build_fixture_ids();
     seed_workspace_a(&mut storage, &ids);
@@ -2413,9 +2415,9 @@ fn migration_0004_allows_multi_batch_fefo_splits_and_rfid_bursts_per_operation()
         assert!(matches!(dup_err, StorageError::Sqlite(_)));
     }
 
-    // Reopen from disk to ensure rows and v4 index survive restart (current schema v5).
+    // Reopen from disk to ensure rows and v4 index survive restart (current schema v6).
     let reopened = Storage::open(&temp.path).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 5);
+    assert_eq!(reopened.schema_version().unwrap(), 6);
     drop(reopened);
 
     let raw = rusqlite::Connection::open(&temp.path).unwrap();
@@ -2544,6 +2546,8 @@ fn t02_transfers_offline_entity_chaining_batches_templates_and_rfid_fold_across_
                 min_stock: 2,
                 par_level: 10,
                 safety_stock_days: 5,
+                ordering_cost: None,
+                holding_cost_annual: None,
                 preferred_supplier_id: Some(offline_sup),
                 default_location_id: Some(offline_loc_src),
                 asset_status: None,
@@ -2759,6 +2763,8 @@ fn t02_transfers_offline_entity_chaining_batches_templates_and_rfid_fold_across_
                 min_stock: 1,
                 par_level: 1,
                 safety_stock_days: 0,
+                ordering_cost: None,
+                holding_cost_annual: None,
                 preferred_supplier_id: None,
                 default_location_id: Some(ids.loc_a1),
                 asset_status: Some(AssetStatus::Operational),
@@ -3059,9 +3065,15 @@ fn t06_cycle_count_folding_expirable_guard_and_incidents_with_photo() {
             workspace_id: ids.ws_a,
             incident_id,
             status: IncidentStatus::Resolved,
-            notes: Some("Merma separada".to_string()),
+            resolution_note: Some("Merma separada".to_string()),
         })
         .unwrap();
+
+    let resolved_list = reopened.query_incidents(ids.ws_a).unwrap();
+    let resolved = resolved_list.iter().find(|i| i.id == incident_id).unwrap();
+    assert_eq!(resolved.status, IncidentStatus::Resolved);
+    assert_eq!(resolved.resolution_note.as_deref(), Some("Merma separada"));
+    assert_eq!(resolved.notes.as_deref(), created.notes.as_deref());
 
     let dash_after = reopened
         .query_dashboard_bundle(&DashboardQuery {
@@ -3120,11 +3132,16 @@ fn t09_restock_suggestions_draft_sent_blind_receiving_and_reopen_persistence() {
                 min_stock: Some(10),
                 par_level: Some(20),
                 safety_stock_days: None,
-                preferred_supplier_id: Some(sup_op.entity_id),
+                ordering_cost: None,
+                holding_cost_annual: None,
+                preferred_supplier_id: Some(Some(sup_op.entity_id)),
                 default_location_id: None,
                 asset_status: None,
                 maintenance_notes: None,
                 next_maintenance_date: None,
+                last_unit_cost: None,
+                last_sale_price: None,
+                currency: None,
                 notes: None,
                 status: None,
                 uoms: None,
@@ -3153,9 +3170,9 @@ fn t09_restock_suggestions_draft_sent_blind_receiving_and_reopen_persistence() {
             .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
                 workspace_id: ids.ws_a,
                 order_id: None,
-                supplier_id: Some(sup_op.entity_id),
+                supplier_id: Some(Some(sup_op.entity_id)),
                 blind_receiving: Some(true),
-                notes: Some("Pedido urgente".to_string()),
+                notes: Some(Some("Pedido urgente".to_string())),
                 status: Some(RestockOrderStatus::Draft),
                 expected_version: None,
                 items: Some(vec![
@@ -3455,4 +3472,1077 @@ fn t05_projects_categories_level_position_and_resolution_note() {
         )
         .unwrap();
     assert_eq!(storage.list_categories(ids.ws_a, true).unwrap().len(), 1);
+}
+
+#[test]
+fn t11_restock_receive_discrepancy_uses_deterministic_uuid_resolves_offline_and_enforces_manage() {
+    let temp = TempDb::new("t11-restock-discrepancy-resolve");
+    let ids = build_fixture_ids();
+
+    let (order_id, recv_op_id, disc_inc_id, original_note) = {
+        let mut storage = Storage::open(&temp.path).unwrap();
+        seed_workspace_a(&mut storage, &ids);
+
+        let draft_op = storage
+            .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id: None,
+                supplier_id: None,
+                blind_receiving: Some(true),
+                notes: None,
+                status: Some(RestockOrderStatus::Draft),
+                expected_version: None,
+                items: Some(vec![EnqueueRestockOrderItemInput {
+                    id: None,
+                    item_id: ids.item_gloves,
+                    requested_qty: 10,
+                    destination_location_id: Some(ids.loc_a1),
+                    unit_cost: None,
+                    currency: None,
+                    batch_code: None,
+                    expires_at: None,
+                }]),
+            })
+            .unwrap();
+        let order_id = draft_op.entity_id;
+
+        storage
+            .enqueue_send_restock_order(EnqueueSendRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+            })
+            .unwrap();
+
+        let recv_op = storage
+            .enqueue_receive_restock_order(EnqueueReceiveRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id,
+                expected_version: None,
+                lines: vec![EnqueueReceiveRestockLineInput {
+                    order_item_id: None,
+                    item_id: Some(ids.item_gloves),
+                    destination_location_id: Some(ids.loc_a1),
+                    counted_qty: 7, // discrepancy -3
+                    batch_code: None,
+                    expires_at: None,
+                    unit_cost: None,
+                    currency: None,
+                    capture_method: Some(CaptureMethod::Manual),
+                }],
+            })
+            .unwrap();
+
+        let outbox_row = storage
+            .list_outbox_pending()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.operation_id == recv_op.operation_id)
+            .unwrap();
+        let payload_json: serde_json::Value =
+            serde_json::from_str(&outbox_row.payload_json).unwrap();
+        let wire_inc_id_str = payload_json["lines"][0]["discrepancyIncidentId"]
+            .as_str()
+            .expect("discrepancyIncidentId must be populated on discrepancy");
+        let wire_inc_id = Uuid::parse_str(wire_inc_id_str).unwrap();
+        assert_eq!(wire_inc_id.get_version_num(), 7);
+
+        let disc = storage
+            .query_incidents(ids.ws_a)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.id == wire_inc_id)
+            .expect("discrepancy incident must fold with matching wire UUIDv7");
+        let note = disc.notes.clone().expect("Spanish discrepancy note");
+        assert!(note.contains("Recepción a ciegas"));
+        assert!(note.contains("-3"));
+
+        // Downgrade role permissions to inventory_use only -> resolving must fail with ForbiddenPermission(inventory_manage).
+        storage
+            .apply_sync_changes(
+                ids.ws_a,
+                &[SyncChangeEntity::UpsertWorkspaceContext(WorkspaceContextProjection {
+                    workspace_id: ids.ws_a,
+                    name: "Almacén Central".to_string(),
+                    time_zone: "UTC".to_string(),
+                    default_currency: "EUR".to_string(),
+                    role: WorkspaceRole::Member,
+                    permissions: WorkspacePermissions {
+                        inventory_read: PermissionGrant::Granted,
+                        inventory_use: PermissionGrant::Granted,
+                        inventory_manage: PermissionGrant::None,
+                        analytics_read: PermissionGrant::None,
+                    },
+                    updated_at: "2026-12-20T10:00:00Z".to_string(),
+                })],
+                99,
+                "2026-12-20T10:00:00Z",
+            )
+            .unwrap();
+
+        let forbidden = storage
+            .enqueue_resolve_incident(EnqueueResolveIncidentInput {
+                workspace_id: ids.ws_a,
+                incident_id: wire_inc_id,
+                status: IncidentStatus::Resolved,
+                resolution_note: Some("No autorizado".to_string()),
+            })
+            .unwrap_err();
+        assert!(matches!(
+            forbidden,
+            StorageError::ForbiddenPermission {
+                permission: "inventory_manage"
+            }
+        ));
+
+        // Restore inventory_manage permission and resolve offline discrepancy BEFORE sync.
+        storage
+            .apply_sync_changes(
+                ids.ws_a,
+                &[SyncChangeEntity::UpsertWorkspaceContext(WorkspaceContextProjection {
+                    workspace_id: ids.ws_a,
+                    name: "Almacén Central".to_string(),
+                    time_zone: "UTC".to_string(),
+                    default_currency: "EUR".to_string(),
+                    role: WorkspaceRole::Owner,
+                    permissions: WorkspacePermissions::owner_all(),
+                    updated_at: "2026-12-20T10:01:00Z".to_string(),
+                })],
+                100,
+                "2026-12-20T10:01:00Z",
+            )
+            .unwrap();
+
+        let res_op = storage
+            .enqueue_resolve_incident(EnqueueResolveIncidentInput {
+                workspace_id: ids.ws_a,
+                incident_id: wire_inc_id,
+                status: IncidentStatus::Resolved,
+                resolution_note: Some("Proveedor enviará 3 cajas mañana".to_string()),
+            })
+            .unwrap();
+
+        let res_outbox = storage
+            .list_outbox_pending()
+            .unwrap()
+            .into_iter()
+            .find(|o| o.operation_id == res_op.operation_id)
+            .unwrap();
+        assert!(
+            res_outbox.depends_on.contains(&recv_op.operation_id),
+            "ResolveIncident on unsynced restock_receive discrepancy must depend on ReceiveRestockOrder op"
+        );
+        let res_payload: serde_json::Value = serde_json::from_str(&res_outbox.payload_json).unwrap();
+        assert!(res_payload.get("notes").is_none());
+        assert_eq!(
+            res_payload["resolutionNote"].as_str(),
+            Some("Proveedor enviará 3 cajas mañana")
+        );
+
+        (order_id, recv_op.operation_id, wire_inc_id, note)
+    };
+
+    // Reopen SQLite from disk and verify original Spanish note + resolution_note survive.
+    let mut reopened = Storage::open(&temp.path).unwrap();
+    let inc = reopened
+        .query_incidents(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == disc_inc_id)
+        .unwrap();
+    assert_eq!(inc.status, IncidentStatus::Resolved);
+    assert_eq!(inc.notes.as_deref(), Some(original_note.as_str()));
+    assert_eq!(
+        inc.resolution_note.as_deref(),
+        Some("Proveedor enviará 3 cajas mañana")
+    );
+
+    // Also verify post-sync resolution (incident projected into incidents_view with the same UUIDv7).
+    let synced_inc_id = Uuid::now_v7();
+    reopened
+        .apply_sync_changes(
+            ids.ws_a,
+            &[SyncChangeEntity::UpsertIncident(IncidentProjection {
+                id: synced_inc_id,
+                workspace_id: ids.ws_a,
+                incident_type: IncidentType::QuantityMismatch,
+                item_id: Some(ids.item_gloves),
+                location_id: Some(ids.loc_a1),
+                restock_order_id: Some(order_id),
+                batch_id: None,
+                scan_session_id: None,
+                unknown_epc: None,
+                photo_media_id: None,
+                notes: Some("Recepción a ciegas: diferencia de cantidad (contado 7 vs solicitado 10, diferencia -3).".to_string()),
+                resolution_note: None,
+                status: IncidentStatus::Open,
+                actor_user_id: None,
+                resolved_by_user_id: None,
+                created_at: "2026-12-20T10:02:00Z".to_string(),
+                resolved_at: None,
+            })],
+            101,
+            "2026-12-20T10:02:00Z",
+        )
+        .unwrap();
+    let _ = recv_op_id;
+    reopened
+        .enqueue_resolve_incident(EnqueueResolveIncidentInput {
+            workspace_id: ids.ws_a,
+            incident_id: synced_inc_id,
+            status: IncidentStatus::Dismissed,
+            resolution_note: None,
+        })
+        .unwrap();
+    let dismissed = reopened
+        .query_incidents(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == synced_inc_id)
+        .unwrap();
+    assert_eq!(dismissed.status, IncidentStatus::Dismissed);
+    assert!(dismissed.notes.as_deref().unwrap().contains("-3"));
+    assert!(dismissed.resolution_note.is_none());
+}
+
+#[test]
+fn query_supplier_name_folds_view_and_offline_intents() {
+    let temp = TempDb::new("query-supplier-name");
+    let ids = build_fixture_ids();
+    let mut storage = Storage::open(&temp.path).unwrap();
+    seed_workspace_a(&mut storage, &ids);
+
+    let offline_sup_id = Uuid::now_v7();
+    assert_eq!(
+        storage
+            .query_supplier_name(ids.ws_a, offline_sup_id)
+            .unwrap(),
+        None
+    );
+
+    let created = storage
+        .enqueue_create_supplier(EnqueueCreateSupplierInput {
+            workspace_id: ids.ws_a,
+            id: Some(offline_sup_id),
+            name: "Distribuidora Alfa".to_string(),
+            phone_code: None,
+            phone: None,
+            email: None,
+            avg_lead_time_days: Some(2),
+            notes: None,
+        })
+        .unwrap();
+    assert_eq!(
+        storage
+            .query_supplier_name(ids.ws_a, offline_sup_id)
+            .unwrap()
+            .as_deref(),
+        Some("Distribuidora Alfa")
+    );
+
+    // UpdateSupplier intent must override the earlier CreateSupplier name.
+    storage
+        .enqueue_update_supplier(EnqueueUpdateSupplierInput {
+            workspace_id: ids.ws_a,
+            supplier_id: offline_sup_id,
+            expected_version: 1,
+            name: Some("Distribuidora Beta".to_string()),
+            phone_code: None,
+            phone: None,
+            email: None,
+            avg_lead_time_days: None,
+            notes: None,
+            status: None,
+        })
+        .unwrap();
+    let _ = created;
+    assert_eq!(
+        storage
+            .query_supplier_name(ids.ws_a, offline_sup_id)
+            .unwrap()
+            .as_deref(),
+        Some("Distribuidora Beta")
+    );
+
+    // Synced supplier in suppliers_view resolves cleanly when no intents exist.
+    let synced_sup_id = Uuid::now_v7();
+    storage
+        .apply_sync_changes(
+            ids.ws_a,
+            &[SyncChangeEntity::UpsertSupplier(SupplierProjection {
+                id: synced_sup_id,
+                workspace_id: ids.ws_a,
+                name: "Suministros View".to_string(),
+                phone_code: None,
+                phone: None,
+                email: None,
+                avg_lead_time_days: Some(5),
+                notes: None,
+                status: EntityStatus::Active,
+                version: 1,
+                updated_at: "2026-12-21T10:00:00Z".to_string(),
+            })],
+            120,
+            "2026-12-21T10:00:00Z",
+        )
+        .unwrap();
+    assert_eq!(
+        storage
+            .query_supplier_name(ids.ws_a, synced_sup_id)
+            .unwrap()
+            .as_deref(),
+        Some("Suministros View")
+    );
+    // Workspace isolation: ws_b must not see ws_a's supplier.
+    assert_eq!(
+        storage
+            .query_supplier_name(ids.ws_b, synced_sup_id)
+            .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn t12_t14_categories_crud_rename_folding_and_location_hierarchy_cycle_check() {
+    let temp = TempDb::new("t12-t14-cats-locs");
+    let ids = build_fixture_ids();
+    let mut storage = Storage::open(&temp.path).unwrap();
+    seed_workspace_a(&mut storage, &ids);
+
+    // 1. Offline CreateCategory + Unicode case-insensitive duplicate guard + UTF-8 byte length limit.
+    let create_cat = storage
+        .enqueue_create_category(EnqueueCreateCategoryInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            name: "Óptica".to_string(),
+        })
+        .unwrap();
+    let dup = storage.enqueue_create_category(EnqueueCreateCategoryInput {
+        workspace_id: ids.ws_a,
+        id: None,
+        name: "óptica".to_string(),
+    });
+    assert!(matches!(dup, Err(StorageError::InvalidInput { .. })));
+    let over_120_bytes = "é".repeat(61); // 61 chars, 122 UTF-8 bytes
+    assert!(over_120_bytes.chars().count() < 120 && over_120_bytes.len() > 120);
+    assert!(matches!(
+        storage.enqueue_create_category(EnqueueCreateCategoryInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            name: over_120_bytes,
+        }),
+        Err(StorageError::InvalidInput { .. })
+    ));
+
+    // 2. Rename category offline -> chains depends_on, bumps affected item version,
+    //    and subsequent UpdateItem chains onto UpdateCategory!
+    let gloves = storage
+        .query_catalog_items(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == ids.item_gloves)
+        .unwrap();
+    let orig_gloves_version = gloves.version;
+    let old_cat = storage
+        .enqueue_create_category(EnqueueCreateCategoryInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            name: gloves.category.clone(),
+        })
+        .unwrap();
+    let rename_cat = storage
+        .enqueue_update_category(EnqueueUpdateCategoryInput {
+            workspace_id: ids.ws_a,
+            category_id: old_cat.entity_id,
+            expected_version: 1,
+            name: Some("EPP Renombrado".to_string()),
+            status: None,
+        })
+        .unwrap();
+    let rename_outbox = storage
+        .get_outbox_entry(rename_cat.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(rename_outbox.depends_on.contains(&old_cat.operation_id));
+    assert_eq!(rename_outbox.action, "UpdateCategory");
+    assert!(
+        storage
+            .query_catalog_categories(ids.ws_a)
+            .unwrap()
+            .iter()
+            .any(|c| c.id == create_cat.entity_id && c.name == "Óptica")
+    );
+    let gloves_after = storage
+        .query_catalog_items(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == ids.item_gloves)
+        .unwrap();
+    assert_eq!(gloves_after.category, "EPP Renombrado");
+    assert_eq!(gloves_after.version, orig_gloves_version + 1);
+
+    // Chronological safety: creating a NEW category with the old name + item in it must NOT fold to "EPP Renombrado".
+    let recreated_old_cat = storage
+        .enqueue_create_category(EnqueueCreateCategoryInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            name: gloves.category.clone(),
+        })
+        .unwrap();
+    let new_item_in_old = storage
+        .enqueue_create_item(EnqueueCreateItemInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            sku: Some("CHR-01".to_string()),
+            barcode: None,
+            qr_token: None,
+            name: "Item cronológico".to_string(),
+            photo_media_id: None,
+            item_kind: ItemKind::Consumable,
+            category: gloves.category.clone(),
+            base_unit: CountingUnit::Unit,
+            pack_size_note: None,
+            min_stock: 1,
+            par_level: 2,
+            safety_stock_days: 0,
+            ordering_cost: Some("10".to_string()),
+            holding_cost_annual: Some("1,5".to_string()),
+            preferred_supplier_id: None,
+            default_location_id: None,
+            asset_status: None,
+            maintenance_notes: None,
+            next_maintenance_date: None,
+            last_unit_cost: Some("5".to_string()),
+            last_sale_price: Some("012.50".to_string()),
+            currency: Some("eur".to_string()),
+            notes: None,
+            uoms: Vec::new(),
+        })
+        .unwrap();
+    let new_item_outbox = storage
+        .get_outbox_entry(new_item_in_old.operation_id)
+        .unwrap()
+        .unwrap();
+    assert!(new_item_outbox.depends_on.contains(&recreated_old_cat.operation_id));
+    let chron_item = storage
+        .query_catalog_items(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == new_item_in_old.entity_id)
+        .unwrap();
+    assert_eq!(chron_item.category, gloves.category);
+    assert_eq!(chron_item.ordering_cost.as_deref(), Some("10.00"));
+    assert_eq!(chron_item.holding_cost_annual.as_deref(), Some("1.50"));
+    assert_eq!(chron_item.last_unit_cost.as_deref(), Some("5.00"));
+    assert_eq!(chron_item.last_sale_price.as_deref(), Some("12.50"));
+    assert_eq!(chron_item.currency.as_deref(), Some("EUR"));
+
+    // 3. Exact decimal validation + currency coherence rejects non-canonical/negative/zero holding cost.
+    for bad in ["-1.00", "-0", "12.505", "1e3", "abc", "+5.00", "12..50", "12."] {
+        assert!(
+            storage
+                .enqueue_update_item(EnqueueUpdateItemInput {
+                    workspace_id: ids.ws_a,
+                    item_id: ids.item_gloves,
+                    expected_version: gloves_after.version,
+                    sku: None,
+                    barcode: None,
+                    name: None,
+                    photo_media_id: None,
+                    category: None,
+                    base_unit: None,
+                    pack_size_note: None,
+                    min_stock: None,
+                    par_level: None,
+                    safety_stock_days: None,
+                    ordering_cost: None,
+                    holding_cost_annual: None,
+                    preferred_supplier_id: None,
+                    default_location_id: None,
+                    asset_status: None,
+                    maintenance_notes: None,
+                    next_maintenance_date: None,
+                    last_unit_cost: Some(Some(bad.to_string())),
+                    last_sale_price: None,
+                    currency: Some(Some("EUR".to_string())),
+                    notes: None,
+                    status: None,
+                    uoms: None,
+                })
+                .is_err(),
+            "expected error for bad money input {bad}"
+        );
+    }
+    assert!(
+        storage
+            .enqueue_update_item(EnqueueUpdateItemInput {
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                expected_version: gloves_after.version,
+                sku: None,
+                barcode: None,
+                name: None,
+                photo_media_id: None,
+                category: None,
+                base_unit: None,
+                pack_size_note: None,
+                min_stock: None,
+                par_level: None,
+                safety_stock_days: None,
+                ordering_cost: None,
+                holding_cost_annual: Some(Some("0.00".to_string())),
+                preferred_supplier_id: None,
+                default_location_id: None,
+                asset_status: None,
+                maintenance_notes: None,
+                next_maintenance_date: None,
+                last_unit_cost: None,
+                last_sale_price: None,
+                currency: Some(Some("EUR".to_string())),
+                notes: None,
+                status: None,
+                uoms: None,
+            })
+            .is_err()
+    );
+    // Incoherent money without currency / currency without money rejected.
+    assert!(
+        storage
+            .enqueue_update_item(EnqueueUpdateItemInput {
+                workspace_id: ids.ws_a,
+                item_id: ids.item_gloves,
+                expected_version: gloves_after.version,
+                sku: None,
+                barcode: None,
+                name: None,
+                photo_media_id: None,
+                category: None,
+                base_unit: None,
+                pack_size_note: None,
+                min_stock: None,
+                par_level: None,
+                safety_stock_days: None,
+                ordering_cost: None,
+                holding_cost_annual: None,
+                preferred_supplier_id: None,
+                default_location_id: None,
+                asset_status: None,
+                maintenance_notes: None,
+                next_maintenance_date: None,
+                last_unit_cost: Some(Some("4.50".to_string())),
+                last_sale_price: None,
+                currency: None,
+                notes: None,
+                status: None,
+                uoms: None,
+            })
+            .is_err()
+    );
+
+    // 4. Optional cost fields on UpdateItem persist, chain depends_on onto UpdateCategory, and can be cleared to null.
+    let upd_cost = storage
+        .enqueue_update_item(EnqueueUpdateItemInput {
+            workspace_id: ids.ws_a,
+            item_id: ids.item_gloves,
+            expected_version: gloves_after.version,
+            sku: None,
+            barcode: None,
+            name: None,
+            photo_media_id: None,
+            category: None,
+            base_unit: None,
+            pack_size_note: None,
+            min_stock: None,
+            par_level: None,
+            safety_stock_days: None,
+            ordering_cost: Some(Some("20".to_string())),
+            holding_cost_annual: Some(Some("2,5".to_string())),
+            preferred_supplier_id: None,
+            default_location_id: None,
+            asset_status: None,
+            maintenance_notes: None,
+            next_maintenance_date: None,
+            last_unit_cost: Some(Some("4,5".to_string())),
+            last_sale_price: Some(Some("7.90".to_string())),
+            currency: Some(Some("eur".to_string())),
+            notes: None,
+            status: None,
+            uoms: None,
+        })
+        .unwrap();
+    let upd_cost_outbox = storage.get_outbox_entry(upd_cost.operation_id).unwrap().unwrap();
+    assert!(upd_cost_outbox.depends_on.contains(&rename_cat.operation_id));
+
+    let gloves_cost = storage
+        .query_catalog_items(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == ids.item_gloves)
+        .unwrap();
+    assert_eq!(gloves_cost.ordering_cost.as_deref(), Some("20.00"));
+    assert_eq!(gloves_cost.holding_cost_annual.as_deref(), Some("2.50"));
+    assert_eq!(gloves_cost.last_unit_cost.as_deref(), Some("4.50"));
+    assert_eq!(gloves_cost.last_sale_price.as_deref(), Some("7.90"));
+    assert_eq!(gloves_cost.currency.as_deref(), Some("EUR"));
+
+    // Clear all costs & currency + UOMs -> emits explicit JSON nulls and chains depends_on onto upd_cost.
+    let clear_cost = storage
+        .enqueue_update_item(EnqueueUpdateItemInput {
+            workspace_id: ids.ws_a,
+            item_id: ids.item_gloves,
+            expected_version: gloves_cost.version,
+            sku: None,
+            barcode: None,
+            name: None,
+            photo_media_id: None,
+            category: None,
+            base_unit: None,
+            pack_size_note: None,
+            min_stock: None,
+            par_level: None,
+            safety_stock_days: None,
+            ordering_cost: Some(None),
+            holding_cost_annual: Some(None),
+            preferred_supplier_id: None,
+            default_location_id: None,
+            asset_status: None,
+            maintenance_notes: None,
+            next_maintenance_date: None,
+            last_unit_cost: Some(None),
+            last_sale_price: Some(None),
+            currency: Some(None),
+            notes: None,
+            status: None,
+            uoms: Some(Vec::new()),
+        })
+        .unwrap();
+    let clear_outbox = storage.get_outbox_entry(clear_cost.operation_id).unwrap().unwrap();
+    assert!(clear_outbox.depends_on.contains(&upd_cost.operation_id));
+    let clear_json: serde_json::Value = serde_json::from_str(&clear_outbox.payload_json).unwrap();
+    assert_eq!(clear_json.get("lastUnitCost"), Some(&serde_json::Value::Null));
+    assert_eq!(clear_json.get("currency"), Some(&serde_json::Value::Null));
+    assert_eq!(clear_json.get("uoms"), Some(&serde_json::json!([])));
+
+    // 5. Hierarchical locations offline + cycle rejection + clearing parent_id to null + reopen persistence!
+    let wh = storage
+        .enqueue_create_location(EnqueueCreateLocationInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            parent_id: None,
+            name: "Almacén Central".to_string(),
+            code: "ALM-CEN".to_string(),
+            location_type: LocationType::Warehouse,
+            location_role: Some(LocationRole::Reserve),
+            qr_token: None,
+            rfid_epc: None,
+            map_x: None,
+            map_y: None,
+        })
+        .unwrap();
+    let p3 = storage
+        .enqueue_create_location(EnqueueCreateLocationInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            parent_id: Some(wh.entity_id),
+            name: "Pasillo 3".to_string(),
+            code: "P03".to_string(),
+            location_type: LocationType::Aisle,
+            location_role: Some(LocationRole::PickFace),
+            qr_token: None,
+            rfid_epc: None,
+            map_x: None,
+            map_y: None,
+        })
+        .unwrap();
+    let e6 = storage
+        .enqueue_create_location(EnqueueCreateLocationInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            parent_id: Some(p3.entity_id),
+            name: "Estante 6".to_string(),
+            code: "P03-E06".to_string(),
+            location_type: LocationType::Rack,
+            location_role: Some(LocationRole::PickFace),
+            qr_token: None,
+            rfid_epc: None,
+            map_x: None,
+            map_y: None,
+        })
+        .unwrap();
+    let p3_outbox = storage.get_outbox_entry(p3.operation_id).unwrap().unwrap();
+    assert!(p3_outbox.depends_on.contains(&wh.operation_id));
+
+    // Self-parent and 3-node cycle rejected.
+    assert!(matches!(
+        storage.enqueue_update_location(EnqueueUpdateLocationInput {
+            workspace_id: ids.ws_a,
+            location_id: wh.entity_id,
+            expected_version: 1,
+            parent_id: Some(Some(wh.entity_id)),
+            name: None,
+            code: None,
+            location_type: None,
+            location_role: None,
+            rfid_epc: None,
+            status: None,
+        }),
+        Err(StorageError::InvalidInput { .. })
+    ));
+    let cyc = storage.enqueue_update_location(EnqueueUpdateLocationInput {
+        workspace_id: ids.ws_a,
+        location_id: wh.entity_id,
+        expected_version: 1,
+        parent_id: Some(Some(e6.entity_id)),
+        name: None,
+        code: None,
+        location_type: None,
+        location_role: None,
+        rfid_epc: None,
+        status: None,
+    });
+    assert!(matches!(cyc, Err(StorageError::InvalidInput { .. })));
+
+    // Clear parent_id back to root -> emits explicit "parentId": null.
+    let unparent = storage
+        .enqueue_update_location(EnqueueUpdateLocationInput {
+            workspace_id: ids.ws_a,
+            location_id: p3.entity_id,
+            expected_version: 1,
+            parent_id: Some(None),
+            name: None,
+            code: None,
+            location_type: None,
+            location_role: None,
+            rfid_epc: None,
+            status: None,
+        })
+        .unwrap();
+    let unparent_outbox = storage.get_outbox_entry(unparent.operation_id).unwrap().unwrap();
+    let unparent_json: serde_json::Value =
+        serde_json::from_str(&unparent_outbox.payload_json).unwrap();
+    assert_eq!(unparent_json.get("parentId"), Some(&serde_json::Value::Null));
+
+    // Drop and reopen SQLite from disk to verify real persistence.
+    drop(storage);
+    let reopened = Storage::open(&temp.path).unwrap();
+    let reopened_gloves = reopened
+        .query_catalog_items(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|i| i.id == ids.item_gloves)
+        .unwrap();
+    assert_eq!(reopened_gloves.category, "EPP Renombrado");
+    assert_eq!(reopened_gloves.last_unit_cost, None);
+    assert_eq!(reopened_gloves.currency, None);
+    let reopened_uoms = reopened.query_catalog_item_uoms(ids.ws_a).unwrap();
+    assert!(
+        reopened_uoms
+            .get(&ids.item_gloves)
+            .is_none_or(Vec::is_empty),
+        "explicit uoms: [] must clear local UOMs"
+    );
+    assert!(reopened.query_workspace_default_currency(ids.ws_a).unwrap().is_some());
+    let reopened_p3 = reopened
+        .query_catalog_locations(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|l| l.id == p3.entity_id)
+        .unwrap();
+    assert_eq!(reopened_p3.parent_id, None);
+}
+
+#[test]
+fn t15_t16_restock_draft_edit_clear_cancel_and_page_size_persistence() {
+    let temp = TempDb::new("t15-t16-restock-cancel-pagesize");
+    let ids = build_fixture_ids();
+    let mut storage = Storage::open(&temp.path).unwrap();
+    seed_workspace_a(&mut storage, &ids);
+
+    // Create supplier + draft order with supplier and notes.
+    let sup = storage
+        .enqueue_create_supplier(EnqueueCreateSupplierInput {
+            workspace_id: ids.ws_a,
+            id: None,
+            name: "Proveedor Fase 5".to_string(),
+            phone_code: Some("+34".to_string()),
+            phone: Some("600111222".to_string()),
+            email: None,
+            avg_lead_time_days: Some(3),
+            notes: None,
+        })
+        .unwrap();
+    let draft = storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: None,
+            supplier_id: Some(Some(sup.entity_id)),
+            blind_receiving: Some(true),
+            notes: Some(Some("Nota inicial".to_string())),
+            status: Some(RestockOrderStatus::Draft),
+            expected_version: None,
+            items: Some(vec![EnqueueRestockOrderItemInput {
+                id: None,
+                item_id: ids.item_gloves,
+                requested_qty: 6,
+                destination_location_id: Some(ids.loc_a1),
+                unit_cost: Some("3.00".to_string()),
+                currency: Some("EUR".to_string()),
+                batch_code: None,
+                expires_at: None,
+            }]),
+        })
+        .unwrap();
+    let order_id = draft.entity_id;
+
+    // Edit draft: change qty, toggle blind_receiving off, and explicitly clear supplier_id + notes.
+    let edited = storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: Some(order_id),
+            supplier_id: Some(None),
+            blind_receiving: Some(false),
+            notes: Some(None),
+            status: Some(RestockOrderStatus::Draft),
+            expected_version: Some(1),
+            items: Some(vec![EnqueueRestockOrderItemInput {
+                id: None,
+                item_id: ids.item_gloves,
+                requested_qty: 12,
+                destination_location_id: Some(ids.loc_a1),
+                unit_cost: Some("3.00".to_string()),
+                currency: Some("EUR".to_string()),
+                batch_code: None,
+                expires_at: None,
+            }]),
+        })
+        .unwrap();
+    let edit_entry = storage.get_outbox_entry(edited.operation_id).unwrap().unwrap();
+    let edit_json: serde_json::Value = serde_json::from_str(&edit_entry.payload_json).unwrap();
+    assert_eq!(edit_json.get("supplierId"), Some(&serde_json::Value::Null));
+    assert_eq!(edit_json.get("notes"), Some(&serde_json::Value::Null));
+
+    let folded = storage
+        .query_restock_orders(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.order.id == order_id)
+        .unwrap();
+    assert_eq!(folded.order.supplier_id, None);
+    assert_eq!(folded.order.notes, None);
+    assert!(!folded.order.blind_receiving);
+    assert_eq!(folded.order.version, 2);
+    assert_eq!(folded.items[0].requested_qty, 12);
+
+    // Cancel Draft succeeds.
+    storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: Some(order_id),
+            supplier_id: None,
+            blind_receiving: None,
+            notes: None,
+            status: Some(RestockOrderStatus::Cancelled),
+            expected_version: Some(2),
+            items: None,
+        })
+        .unwrap();
+    let cancelled_draft = storage
+        .query_restock_orders(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.order.id == order_id)
+        .unwrap();
+    assert_eq!(cancelled_draft.order.status, RestockOrderStatus::Cancelled);
+
+    // Create + Send a second order, reject cancel with patch fields, accept cancel with omitted fields.
+    let draft2 = storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: None,
+            supplier_id: Some(Some(sup.entity_id)),
+            blind_receiving: Some(true),
+            notes: None,
+            status: Some(RestockOrderStatus::Draft),
+            expected_version: None,
+            items: Some(vec![EnqueueRestockOrderItemInput {
+                id: None,
+                item_id: ids.item_gloves,
+                requested_qty: 4,
+                destination_location_id: Some(ids.loc_a1),
+                unit_cost: None,
+                currency: None,
+                batch_code: None,
+                expires_at: None,
+            }]),
+        })
+        .unwrap();
+    let sent_id = draft2.entity_id;
+    storage
+        .enqueue_send_restock_order(EnqueueSendRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: sent_id,
+            expected_version: Some(1),
+        })
+        .unwrap();
+
+    let bad_cancel = storage.enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+        workspace_id: ids.ws_a,
+        order_id: Some(sent_id),
+        supplier_id: None,
+        blind_receiving: None,
+        notes: Some(Some("no permitido".to_string())),
+        status: Some(RestockOrderStatus::Cancelled),
+        expected_version: Some(2),
+        items: None,
+    });
+    assert!(bad_cancel.is_err(), "Sent order cancel with patch fields must be rejected");
+
+    storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: Some(sent_id),
+            supplier_id: None,
+            blind_receiving: None,
+            notes: None,
+            status: Some(RestockOrderStatus::Cancelled),
+            expected_version: Some(2),
+            items: None,
+        })
+        .unwrap();
+    let cancelled_sent = storage
+        .query_restock_orders(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.order.id == sent_id)
+        .unwrap();
+    assert_eq!(cancelled_sent.order.status, RestockOrderStatus::Cancelled);
+
+    // Reject cancelling a Received order.
+    let draft3 = storage
+        .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: None,
+            supplier_id: None,
+            blind_receiving: Some(false),
+            notes: None,
+            status: Some(RestockOrderStatus::Draft),
+            expected_version: None,
+            items: Some(vec![EnqueueRestockOrderItemInput {
+                id: None,
+                item_id: ids.item_gloves,
+                requested_qty: 2,
+                destination_location_id: Some(ids.loc_a1),
+                unit_cost: None,
+                currency: None,
+                batch_code: None,
+                expires_at: None,
+            }]),
+        })
+        .unwrap();
+    let recv_id = draft3.entity_id;
+    storage
+        .enqueue_send_restock_order(EnqueueSendRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: recv_id,
+            expected_version: Some(1),
+        })
+        .unwrap();
+    let recv_order = storage
+        .query_restock_orders(ids.ws_a)
+        .unwrap()
+        .into_iter()
+        .find(|o| o.order.id == recv_id)
+        .unwrap();
+    storage
+        .enqueue_receive_restock_order(EnqueueReceiveRestockOrderInput {
+            workspace_id: ids.ws_a,
+            order_id: recv_id,
+            expected_version: Some(recv_order.order.version),
+            lines: vec![EnqueueReceiveRestockLineInput {
+                order_item_id: Some(recv_order.items[0].id),
+                item_id: Some(ids.item_gloves),
+                destination_location_id: Some(ids.loc_a1),
+                counted_qty: 2,
+                batch_code: None,
+                expires_at: None,
+                unit_cost: None,
+                currency: None,
+                capture_method: None,
+            }],
+        })
+        .unwrap();
+    let bad_recv_cancel = storage.enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+        workspace_id: ids.ws_a,
+        order_id: Some(recv_id),
+        supplier_id: None,
+        blind_receiving: None,
+        notes: None,
+        status: Some(RestockOrderStatus::Cancelled),
+        expected_version: Some(3),
+        items: None,
+    });
+    assert!(bad_recv_cancel.is_err(), "Received order cannot be cancelled");
+
+    // Persist META_TABLE_PAGE_SIZE across SQLite reopen.
+    storage.set_local_meta(META_TABLE_PAGE_SIZE, "50").unwrap();
+    drop(storage);
+    let reopened = Storage::open(&temp.path).unwrap();
+    assert_eq!(
+        reopened.get_local_meta(META_TABLE_PAGE_SIZE).unwrap().as_deref(),
+        Some("50")
+    );
+
+    // UTF-8 notes > 2000 bytes (even < 2000 chars) are rejected to match Go MaxNotesBytes.
+    let mut storage = reopened;
+    let utf8_notes = "é".repeat(1001); // 1001 chars, 2002 UTF-8 bytes
+    assert!(
+        storage
+            .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id: None,
+                supplier_id: None,
+                blind_receiving: Some(true),
+                notes: Some(Some(utf8_notes)),
+                status: Some(RestockOrderStatus::Draft),
+                expected_version: None,
+                items: Some(vec![EnqueueRestockOrderItemInput {
+                    id: None,
+                    item_id: ids.item_gloves,
+                    requested_qty: 1,
+                    destination_location_id: Some(ids.loc_a1),
+                    unit_cost: None,
+                    currency: None,
+                    batch_code: None,
+                    expires_at: None,
+                }]),
+            })
+            .is_err(),
+        "notes exceeding 2000 UTF-8 bytes must be rejected"
+    );
+
+    // Unpaired batch_code without expires_at is rejected.
+    assert!(
+        storage
+            .enqueue_upsert_restock_order(EnqueueUpsertRestockOrderInput {
+                workspace_id: ids.ws_a,
+                order_id: None,
+                supplier_id: None,
+                blind_receiving: Some(true),
+                notes: None,
+                status: Some(RestockOrderStatus::Draft),
+                expected_version: None,
+                items: Some(vec![EnqueueRestockOrderItemInput {
+                    id: None,
+                    item_id: ids.item_gloves,
+                    requested_qty: 1,
+                    destination_location_id: Some(ids.loc_a1),
+                    unit_cost: None,
+                    currency: None,
+                    batch_code: Some("LOT-ONLY".to_string()),
+                    expires_at: None,
+                }]),
+            })
+            .is_err(),
+        "batch_code without expires_at must be rejected"
+    );
 }
